@@ -1,0 +1,12 @@
+/target
+/dist
+/.agents
+/.aws
+/.codex
+**/*.rs.bk
+*.kate-swp
+*.swp
+*.swo
+*~
+*.tmp
+.DS_Store

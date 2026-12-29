@@ -1,0 +1,15 @@
+# VIUI Vision & Definition of Done
+
+VIUI exists to deliver a **fully PC-native, completely reverse-engineered, themeable UI layer** with a clean toggle back to the stock UI.
+
+Every custom screen or replacement — whether built-in or scripted in Luau — follows these five non-negotiable standards:
+
+1. **Disassemble First, Bind 1:1 to Engine ViewModels:** Locate and reverse-engineer the stock screen's own `fwui` ViewModel, controller, data structures, and action paths before writing UI code — tracing the full call chain through to real engine state mutation rather than stopping at a helper signature. Never guess struct offsets, never approximate engine rules with heuristics or name-matching, and never ship partial placeholders as finished work. Never drive custom tabs, lists, or adjustable controls with synthetic key-stepping loops; if an initial binding lookup fails, stop and reverse-engineer the real owning controller.
+2. **Completely Hide the Stock UI When Replaced:** When a custom screen (or a Luau render hook returning `true`) is active, suppress the stock `fwui` page cleanly via `hk_update_color` (`0x00FF_FFFF` alpha) and UI-thread dirty propagation (`mark_scene_slot_dirty`). Never draw a floating card over visible stock UI and call it replaced.
+3. **PC-Native, Immediate & Hardlock-Free:** Every replaced screen must support real PC interaction — direct mouse hover/click, continuous press-and-hold or drag adjustment, scroll wheel, keyboard navigation, and clean `Esc` back — driving the engine's own real actions and state transitions without inheriting stock menu transition/fade delays or multi-tick debounce pacing, while preserving a clean toggle back to **Stock UI**. Never capture or trap `Esc` or dismissal input inside a modal or overlay without a verified native dismiss path for that surface variant and an automatic fallback to native input if dismissal stalls.
+4. **Built-In Rust Stock Base Layer First, Luau Showcase Themes Second:** Every replaced screen, sub-menu, and modal **must** first have a complete, native-grade built-in Rust implementation (the **Stock VIUI theme**) covering 100% of functionality. Only after the Stock Rust base layer is solid do Luau hooks expose the exact same owned, pointer-free ViewModel snapshots and validated actions to sandboxed packs — with themes like `ink-blade` and `survival-cross` serving as PoC showcase packs proving the Luau theming API works end-to-end.
+5. **Behavior- & Screenshot-Verified Definition of Done:** Passing unit tests, console flags, or JSON dumps alone does **not** mean a screen is done, and static screenshots verify visuals only. A replacement is complete only after **both** real DP-2 screenshot inspection and live behavioral verification confirm:
+   - zero stock UI leaking through,
+   - zero clipped or overlapping text,
+   - every primary interaction (navigation, selection, continuous value adjustment, primary/destructive actions, confirm/cancel, and `Esc` exit) proves real native engine state mutation live — any unmoved value, dead control, or unexpected stock prompt in logs is an automatic failure,
+   - clean exit (`rc=0`) and zero log faults.

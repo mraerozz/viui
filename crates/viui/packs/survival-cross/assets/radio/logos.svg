@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <symbol id="default" viewBox="0 0 32 32">
+    <path fill="none" stroke="#fff" stroke-width="3" d="M7 3Q-2 13 7 23M12 7Q6 13 12 19M25 3q9 10 0 20M20 7q6 6 0 12"/>
+    <path fill="#fff" d="m16 13 5 17H11z"/>
+    <circle fill="#fff" cx="16" cy="13" r="3"/>
+  </symbol>
+  <symbol id="st_53504f54" viewBox="0 0 32 32">
+    <path fill="#fff" d="M1 13h3v7H1zm6-5h3v17H7zm6-5h5l11 6v6L18 9v14a6 5 0 1 1-5-5z"/>
+  </symbol>
+  <symbol id="off" viewBox="0 0 32 32">
+    <path fill="#fff" d="M1 12h6l8-7v22l-8-7H1zm17 0 3-3 4 4 4-4 3 3-4 4 4 4-3 3-4-4-4 4-3-3 4-4z"/>
+  </symbol>
+</svg>

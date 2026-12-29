@@ -1,0 +1,7 @@
+name = "VIUI"
+version = "0.2.0"
+author = "mraerozz"
+description = "Customize all UI elements in-game and with Luau. Built from the ground up for PC + Keyboard on PengVIn."
+library = "libviui.so"
+enabled = false
+abi = "1.6"

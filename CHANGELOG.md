@@ -1,0 +1,21 @@
+# Changelog
+
+## v0.2.0
+
+### Editor, packs and gallery
+
+- The minimap selection frame now uses the live map bounds (live-verified at 16:9 `2560×1440`; unit-tested at 16:9 and 21:9, with live 21:9 and in-vehicle radar checks still pending).
+- Luau wheel hooks can read `ctx.wheel.color_icons` when the `wheel_color_icons` setting changes.
+- `viui-showcase` v0.1.10 and `survival-cross` v0.2.12 support white silhouettes and full-color native icons. Switch live with `mod.viui.weapon icons <mono|color|toggle>`.
+- The [gallery](README.md) has 15 verified captures (8 Stock + 7 Showcase). New views show in-vehicle quick select, the Vehicle Control Panel and the Ink & Blade Pause Command Hub. The Command Hub is the fourth Launcher preview.
+- `Shift+F8` toggles the HUD Layout & Theme Editor. Use `Shift+F9` for the Vehicle Control Panel, `F10` for the PC Radio Interface and `Shift+F10` for the PC Weapon Hotbar. Set HUD visibility (`Dynamic`, `Always On` or `Off`) in the Pause Command Center or PengVIn Mod Options.
+- Tap `Tab` to draw or holster. Hold it for the wheel, where `R` switches Weapons/Items and `E` activates an item or takes an ammo pack in trunk context. Use `Esc` to open Pause, go back or close. Switch theme packs from Pause pack controls or `mod.viui.pack <id>`. Use `Q` / `E` for tabs or stations, arrow keys to navigate or adjust, `Enter` to confirm and `Delete` to remove a selected save (direct in scripted menus; button uses confirmation). Press `X` for in-vehicle quick select.
+
+### Highlights
+- **Independent Modular HUD Widgets:** Split legacy `hud_vitals` into 4 completely independent, movable, resizable, and toggleable bars: `hud_health`, `hud_armor`, `hud_focus`, and `hud_stamina` (with automatic backward-compatible `layout.toml` migration).
+- **Full Standalone Menu Replacement (`11/11` transition hooks):** Seamless zero-flash transition curtain, bounded in-menu streaming warm-pinning, instant local `Game` tab, unified `Help` / `Save/Load` / `Settings` / `PengVIn` / `Alert` / `Photo Studio` screens, and one-click `Stock UI` fallback. Zero dependency on any external menu-mouse mod.
+- **Universal Keyboard Navigation (`Q`/`E` + Arrow Keys):** Consistent `[Q]` / `[E]` tab switching and full `Up` / `Down` / `Left` / `Right` / `Enter` / `Esc` navigation across every built-in Stock screen and via `ctx.keys` for Luau packs.
+- **Custom Radio Interface (`on_render_radio`):** Full Luau radio hook exposing `ctx.radio` (live stations, active state, track progress, favorites), `d.radio_logo(...)`, and validated `viui.actions.radio_*` controls with Stock `RadioPanel` fallback.
+- **All-in-One Flagship Pack (`viui-showcase`):** Combines the Ink & Blade menus, Survival Cross weapon/item/trunk cross & minimal HUD, and a neon/retro-modern car stereo Radio Deck into one self-contained hot-reloadable pack (while keeping `ink-blade` and `survival-cross` as focused examples).
+- **Incremental Asset & Font Prewarming:** Bounded per-frame prewarming of pack PNGs, bundled TTF fonts, SVG icons, and sliced/UV canvas textures before menus open.
+- **Minimap Inner Target Frame:** Verified `fwuiMinimap` inner target frame geometry with rounded `VignetteMask` corner insets and clean `Brackets` / `DoubleBevel` / `NeonGlow` styles.

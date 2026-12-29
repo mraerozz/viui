@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_ROOT"
+
+echo "[preflight 1/5] Checking repository mod.toml has enabled = false..."
+if ! grep -Eq '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*false[[:space:]]*$' mod.toml; then
+  echo "ERROR: repo mod.toml must contain 'enabled = false'!" >&2
+  exit 1
+fi
+
+echo "[preflight 2/5] Running static native catalog & ABI annotation check..."
+python3 scripts/check_native_abis.py
+
+echo "[preflight 3/5] Current git status & diff summary..."
+git status --short
+git diff --stat
+
+echo "[preflight 4/5] Running throttled offline tests & release build (RUSTFLAGS=-D warnings)..."
+REMAP_RUSTFLAGS="-D warnings --remap-path-prefix=${HOME}=/build --remap-path-prefix=${REPO_ROOT}=/src"
+REMAP_CFLAGS="-ffile-prefix-map=${HOME}=/build -ffile-prefix-map=${REPO_ROOT}=/src"
+RUSTFLAGS="${REMAP_RUSTFLAGS}" CFLAGS="${REMAP_CFLAGS}" CXXFLAGS="${REMAP_CFLAGS}" nice -n 19 ionice -c 3 cargo test --offline --locked -j 4
+RUSTFLAGS="${REMAP_RUSTFLAGS}" CFLAGS="${REMAP_CFLAGS}" CXXFLAGS="${REMAP_CFLAGS}" nice -n 19 ionice -c 3 cargo build --release --offline --locked -j 4
+
+echo "[preflight 5/5] Writing .git/viui-preflight.stamp..."
+python3 - <<'PY'
+import hashlib, pathlib, subprocess
+
+root = pathlib.Path(".").resolve()
+h = hashlib.sha256()
+
+head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root)
+h.update(b"HEAD\0")
+h.update(head)
+
+diff = subprocess.check_output(
+    ["git", "diff", "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock", "mod.toml"],
+    cwd=root,
+)
+h.update(b"\0DIFF\0")
+h.update(diff)
+
+untracked = subprocess.check_output(
+    ["git", "ls-files", "--others", "--exclude-standard", "--", "crates"],
+    cwd=root,
+    text=True,
+).splitlines()
+for rel in sorted(untracked):
+    p = root / rel
+    if p.is_file():
+        h.update(b"\0UNTRACKED\0")
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+
+stamp = h.hexdigest()
+(root / ".git" / "viui-preflight.stamp").write_text(stamp + "\n", encoding="utf-8")
+print(f"preflight: OK (stamp={stamp[:12]})")
+PY
