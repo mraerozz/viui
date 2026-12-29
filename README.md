@@ -147,3 +147,7 @@ The ZIP and SHA-256 checksum appear in `dist/`. The repository keeps `enabled = 
 - [Luau pack guide](docs/LUAU_PACK_GUIDE.md) — hook reference and starter code
 - [Showcase packs](docs/SHOWCASE_PACKS.md) — pack versions, controls and gallery
 - [Changelog](CHANGELOG.md) — release highlights
+
+## Contact
+
+Discord: mraerozz
