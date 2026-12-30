@@ -827,7 +827,20 @@ impl PackManager {
         self.extra_dirs.push(dir);
         let active_id = self.active_pack().manifest.id.clone();
         let preferred = self.desired_pack_id.clone().unwrap_or(active_id);
+        // Preserve only editor-owned state. Rescanned resources and scripts stay current.
+        let edited: Vec<_> = self.packs.iter().filter(|p| p.dirty)
+            .map(|p| (p.dir.clone(), p.manifest.id.clone(), p.theme.clone(), p.layout.clone()))
+            .collect();
         self.scan_all(Some(&preferred));
+        for (dir, id, theme, layout) in edited {
+            if let Some(pack) = self.packs.iter_mut()
+                .find(|p| p.dir == dir && p.manifest.id == id)
+            {
+                pack.theme = theme;
+                pack.layout = layout;
+                pack.dirty = true;
+            }
+        }
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -851,14 +864,15 @@ impl PackManager {
     }
 
     pub fn select_pack(&mut self, index: usize) -> bool {
-        if index >= self.packs.len() || index == self.active_index {
+        let Some(pack) = self.packs.get(index) else { return false };
+        let id = pack.manifest.id.clone();
+        self.desired_pack_id = Some(id.clone());
+        self.write_active_pack_id(&id);
+        if index == self.active_index {
             return false;
         }
         self.active_index = index;
         self.generation = self.generation.wrapping_add(1);
-        let id = self.packs[index].manifest.id.clone();
-        self.desired_pack_id = Some(id.clone());
-        self.write_active_pack_id(&id);
         true
     }
 
@@ -1104,13 +1118,18 @@ impl PackManager {
     }
 
     fn write_active_pack_id(&self, id: &str) {
-        let _ = fs::create_dir_all(&self.data_dir);
+        if let Err(err) = self.persist_active_pack_id(id) {
+            eprintln!("viui: cannot persist active pack {id}: {err}");
+        }
+    }
+
+    fn persist_active_pack_id(&self, id: &str) -> Result<(), String> {
+        fs::create_dir_all(&self.data_dir).map_err(|e| e.to_string())?;
         let payload = ActivePackFile {
             active_pack: id.to_owned(),
         };
-        if let Ok(text) = toml::to_string_pretty(&payload) {
-            let _ = write_atomic(&self.data_dir.join("active_pack.toml"), text.as_bytes());
-        }
+        let text = toml::to_string_pretty(&payload).map_err(|e| e.to_string())?;
+        write_atomic(&self.data_dir.join("active_pack.toml"), text.as_bytes())
     }
 }
 
@@ -2034,6 +2053,47 @@ version = "1""#).unwrap();
     }
 
     #[test]
+    fn addon_rescan_preserves_unsaved_editor_changes() {
+        let root = std::env::temp_dir().join(format!("viui_dirty_{}", std::process::id()));
+        let mut mgr = PackManager::new(root.join("data"));
+        let addon = root.join("addon");
+        fs::create_dir_all(&addon).unwrap();
+        mgr.active_pack_mut().theme.accent = "#123456FF".into();
+        mgr.active_pack_mut().layout.elements[0].scale = 1.75;
+        assert!(mgr.add_search_dir(addon));
+        assert!(mgr.active_pack().dirty);
+        assert_eq!(mgr.active_pack().theme.accent, "#123456FF");
+        assert_eq!(mgr.active_pack().layout.elements[0].scale, 1.75);
+    }
+
+    #[test]
+    fn reselecting_fallback_supersedes_missing_addon() {
+        let root = std::env::temp_dir().join(format!("viui_reselect_{}", std::process::id()));
+        let data = root.join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("active_pack.toml"), r#"active_pack = "late""#).unwrap();
+        let mut mgr = PackManager::new(data);
+        let mut manifest = mgr.active_pack().manifest.clone();
+        let fallback = manifest.id.clone();
+        mgr.select_pack(mgr.active_index());
+        assert_eq!(mgr.read_active_pack_id(), Some(fallback.clone()));
+        manifest.id = "late".into();
+        let addon = root.join("addon");
+        write_pack_dir(&addon.join("late"), &manifest, &ThemePack::stock(), &HudLayout::default()).unwrap();
+        assert!(mgr.add_search_dir(addon));
+        assert_eq!(mgr.active_pack().manifest.id, fallback);
+    }
+
+    #[test]
+    fn active_pack_write_reports_failed_rename() {
+        let root = std::env::temp_dir().join(format!("viui_write_error_{}", std::process::id()));
+        fs::create_dir_all(root.join("active_pack.toml")).unwrap();
+        let mgr = PackManager::new(root);
+        let error = mgr.persist_active_pack_id("editorial").unwrap_err();
+        assert!(error.contains("rename") && error.contains("active_pack.toml"));
+    }
+
+    #[test]
     fn late_addon_registration_activates_saved_pack_and_overrides_stale_copy() {
         let root = std::env::temp_dir().join(format!("viui_addon_override_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2073,7 +2133,10 @@ version = "1""#).unwrap();
 
         let mut mgr = PackManager::new(data_dir);
         assert_eq!(mgr.active_pack().manifest.version, "0.1.0");
+        mgr.active_pack_mut().layout.elements[0].scale = 1.75;
         assert!(mgr.add_search_dir(addon_root));
+        assert!(!mgr.active_pack().dirty);
+        assert_eq!(mgr.active_pack().layout.elements[0].scale, 1.0);
         assert_eq!(mgr.active_pack().manifest.id, "my-addon");
         assert_eq!(mgr.active_pack().manifest.name, "Fresh Addon");
         assert_eq!(mgr.active_pack().manifest.version, "0.3.0");

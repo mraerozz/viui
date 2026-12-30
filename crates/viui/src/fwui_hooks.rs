@@ -548,6 +548,8 @@ const ACTION_COUNT_RVA: usize = 0xAB7_7BD4;
 const ACTION_ARRAY_RVA: usize = 0xAB7_7BD8;
 const ACTION_STRIDE: usize = 0x160;
 const ACTION_MAX: usize = 0x4000;
+// ABI verified 0x146191e70 (ActionTable entry 0x30c) & live prompts_dump: wheel E Use/PutOn/Swap action.
+const ACTION_WHEEL_USE: u32 = 0xCA85_6CEC;
 const WHEEL_ACTIONS: [u32; 4] = [0xE71F_89B8, 0x93D6_723F, 0x77E5_6FB3, 0x7BF4_4E8B];
 // ABI verified rico/keyboard_events.rs:1516: hotwire/minigame action hash.
 const HOTWIRE_ACTION: u32 = 0xF742_C141;
@@ -580,6 +582,9 @@ impl ScriptUiEvent {
 
     const TOGGLE: Self = Self::new(0xb841_988c, 0, 0xb2af_b678);
     const HEALTH: Self = Self::new(0xb841_988c, 0, 0x1a7f_217d);
+    // ABI verified 0x141b96760 live trace on 1.0.2.1 (channel=0x2c790e9c, action=0xca856cec 'E'):
+    // kind=0xb841988c, index=0, message_id=0x6281a577, extra=0.
+    const USE_ITEM: Self = Self::new(0xb841_988c, 0, 0x6281_a577);
     const PRIMARY: Self = Self::new(0xb841_988c, 2, 0x2732_313e);
 
     fn tab(index: u32) -> Self { Self::new(0x9847_50e7, index, 0x77d5_b725) }
@@ -916,6 +921,13 @@ pub struct QuickSelectSnapshot {
     pub center_subtitle: String,
     pub stats_lines: Vec<String>,
     pub prompts: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelActivateResult {
+    Dispatched,
+    FocusPending,
+    Rejected,
 }
 
 // A slot number alone does not identify a cycled item or a recycled card.
@@ -3543,7 +3555,14 @@ pub fn normalize_stage_minimap_rect(
     normalized_minimap_rect([x / stage_w, y / stage_h, w / stage_w, h / stage_h])
 }
 
-fn normalized_minimap_rect([x, y, w, h]: [f32; 4]) -> Option<MinimapLiveRect> {
+fn normalized_minimap_rect(native: [f32; 4]) -> Option<MinimapLiveRect> {
+    if !(0.03..=0.75).contains(&native[2]) || !(0.03..=0.75).contains(&native[3]) {
+        return None;
+    }
+    visible_minimap_rect(native, native[2] > 0.32)
+}
+
+fn visible_minimap_rect([x, y, w, h]: [f32; 4], expanded: bool) -> Option<MinimapLiveRect> {
     if ![x, y, w, h].into_iter().all(f32::is_finite) {
         return None;
     }
@@ -3553,12 +3572,12 @@ fn normalized_minimap_rect([x, y, w, h]: [f32; 4]) -> Option<MinimapLiveRect> {
     let clip_y = (-y).max(0.0);
     let nw = (w - clip_x).clamp(0.0, 1.0 - nx);
     let nh = (h - clip_y).clamp(0.0, 1.0 - ny);
-    if !(0.03..=0.75).contains(&nw) || !(0.03..=0.75).contains(&nh) {
+    if nw < 0.03 || nh < 0.03 {
         return None;
     }
     Some(MinimapLiveRect {
         norm: [nx, ny, nw, nh],
-        expanded: nw > 0.32,
+        expanded,
     })
 }
 
@@ -3668,18 +3687,21 @@ fn minimap_frame_rect(
     layout: Option<([f32; 4], [f32; 4])>,
 ) -> Option<(MinimapLiveRect, &'static str)> {
     if let Some((original, moved)) = layout {
-        if let Some([x, y, w, h]) = target.filter(|&t| normalized_minimap_rect(t).is_some()) {
+        let wrapper = normalized_minimap_rect(original)?;
+        if let Some([x, y, w, h]) = target
+            && let Some(native) = normalized_minimap_rect([x, y, w, h])
+        {
             let sx = moved[2] / original[2];
             let sy = moved[3] / original[3];
-            if let Some(live) = normalized_minimap_rect([
+            if let Some(live) = visible_minimap_rect([
                 moved[0] + (x - original[0]) * sx,
                 moved[1] + (y - original[1]) * sy,
                 w * sx, h * sy,
-            ]) {
+            ], native.expanded) {
                 return Some((live, "layout_target"));
             }
         }
-        return normalized_minimap_rect(moved).map(|live| (live, "layout"));
+        return visible_minimap_rect(moved, wrapper.expanded).map(|live| (live, "layout"));
     }
     [(target, "target"), (wrapper, minimap_move_source()), (node, "node")]
         .into_iter()
@@ -7330,6 +7352,57 @@ impl BindingTable {
     }
 }
 
+fn quick_select_accepted(called: bool, ret: u32) -> bool {
+    called && ret != 0
+}
+
+pub const WEAPON_WHEEL_TYPE: u32 = 0x9010_666b;
+
+// ABI verified 0x1540f00/0x1540fd0/0x15415b0: managed handle resolution and callback-based field traversal.
+// Keep the handle opaque. The console has no verified script context or typed result callback.
+pub fn wheel_probe(registry: &serde_json::Value, wheel: &QuickSelectSnapshot) -> serde_json::Value {
+    use serde_json::json;
+    let type_id = format!("{WEAPON_WHEEL_TYPE:#010x}");
+    let vt = format!("{RVA_SCRIPT_BINDING_OBJ_VT:#x}");
+    let binding = registry["objects"].as_array().and_then(|rows| rows.iter().find(|row| {
+        row["source_key"] == "0xaae9639c" && row["obj_source_key"] == "0xaae9639c"
+            && row["vtbl_rva"] == vt && row["type_id"] == type_id
+    }));
+    let reflected = registry["types"].as_array()
+        .and_then(|rows| rows.iter().find(|row| row["type_id"] == type_id))
+        .and_then(|row| row["fields"].as_array());
+    let fields = [
+        ("_currentWeaponIndex", "0xe744678c"),
+        ("_tabIndex", "0x57a72ee3"),
+        ("_isCurrentTabWeapon", "0x19425199"),
+        ("_isCurrentTabItem", "0x6000da26"),
+        ("_currentItemIndex", "0x246c13cc"),
+        ("_dropPromptEnabled", "0xd99c9328"),
+        ("_usePromptEnabled", "0x7309617c"),
+    ].map(|(name, key)| {
+        let descriptor = reflected.and_then(|rows| rows.iter().find(|row| row["field_key"] == key));
+        json!({ "name": name, "key": key, "descriptor": descriptor })
+    });
+    let selected = wheel.selected_slot.and_then(|i| wheel.slots.get(i));
+    json!({
+        "weapon_wheel_root": {
+            "name": "WeaponWheelRoot",
+            "binding": binding.map(|row| json!({
+                "source_key": row["source_key"], "vtbl_rva": row["vtbl_rva"], "type_id": row["type_id"],
+                "handle_present": row["managed_handle"].as_str().is_some_and(|h| h != "0x0"),
+            })),
+            "registry_truncated": registry["truncated"],
+            "fields": fields,
+            "values_deferred": "Managed field reads require a verified script context and result callback unavailable in this console probe.",
+        },
+        "quick_select": {
+            "tab": format!("{:?}", wheel.tab), "selected_slot": wheel.selected_slot,
+            "can_accept": selected.is_some_and(|slot| slot.can_accept),
+            "prompts": wheel.prompts, "center_title": wheel.center_title,
+        },
+    })
+}
+
 impl HookBridge {
     /// Title thread only (outside the script tick, runtime lock, and scene manager lock).
     pub fn dump_binding_registry(
@@ -10059,21 +10132,43 @@ impl HookBridge {
         None
     }
 
+    // ABI verified 0x14501bdd0 / 0x1441cc45f: 0x160 stride, hash +0x128, enabled bit 1 at +0x158.
+    fn is_action_enabled(mem: Memory, action_hash: u32) -> bool {
+        Self::any_action_active(mem, &[action_hash])
+    }
+
+    // ABI verified 0x141b96760: queue, QUICK_SELECT_CHANNEL, 24-byte event for the focused card.
+    pub fn activate_or_focus_wheel_item(&self, mem: Memory, target: QuickSelectTarget) -> WheelActivateResult {
+        use WheelActivateResult::*;
+        if !vehicle_menu::is_weapon_page(self.read_quick_select_header(mem)) {
+            return Rejected;
+        }
+        let wheel = self.read_quick_select(mem);
+        if !wheel.open || wheel.target(target.index) != Some(target) {
+            return Rejected;
+        }
+        if wheel.selected_slot != Some(target.index) {
+            return if self.focus_quick_select_slot(mem, target.node) { FocusPending } else { Rejected };
+        }
+        let ok = if Self::is_action_enabled(mem, ACTION_WHEEL_USE) {
+            enqueue_ui_event(mem, QUICK_SELECT_CHANNEL, ScriptUiEvent::USE_ITEM)
+        } else {
+            self.activate_quick_select_slot(mem, target.node)
+        };
+        if ok { Dispatched } else { Rejected }
+    }
+
     pub fn wheel_event(&self, mem: Memory, action: crate::weapon_panel::QuickSelectAction) -> bool {
         use crate::weapon_panel::QuickSelectAction::*;
-        if !vehicle_menu::is_weapon_page(self.read_quick_select_header(mem)) { return false; }
         let event = match action {
             ToggleTab => ScriptUiEvent::TOGGLE,
             UseHealth => ScriptUiEvent::HEALTH,
             ActivateItem(target) => {
-                let wheel = self.read_quick_select(mem);
-                // Re-verify the exact live slot identity, then focus and check the native accept gate.
-                return wheel.open
-                    && wheel.target(target.index) == Some(target)
-                    && self.activate_quick_select_slot(mem, target.node);
+                return self.activate_or_focus_wheel_item(mem, target) == WheelActivateResult::Dispatched;
             }
         };
-        enqueue_ui_event(mem, QUICK_SELECT_CHANNEL, event)
+        vehicle_menu::is_weapon_page(self.read_quick_select_header(mem))
+            && enqueue_ui_event(mem, QUICK_SELECT_CHANNEL, event)
     }
 
     pub fn activate_quick_select_slot(&self, mem: Memory, node: usize) -> bool {
@@ -10085,7 +10180,11 @@ impl HookBridge {
                 accept_gate(mem, comp).computed_stock_gate.then_some(comp)
             })
         });
-        component.is_some_and(|comp| Self::invoke_accept(mem, base, comp).0)
+        component.is_some_and(|comp| {
+            // ABI verified 0x232cc00: (RCX=comp, EDX=flags=8) -> EAX (nonzero=accepted)
+            let (called, ret) = Self::invoke_accept(mem, base, comp);
+            quick_select_accepted(called, ret)
+        })
     }
 
     pub fn vehicle_event(&self, mem: Memory, menu: &VehicleMenuSnapshot, action: vehicle_menu::MenuAction) -> bool {
@@ -11507,14 +11606,6 @@ impl HookBridge {
                 saved_center_title = snap.center_title.clone();
                 saved_center_subtitle = snap.center_subtitle.clone();
                 snap.bind_selection(selection_evidence);
-                if let Some(index) = snap.selected_slot {
-                    let slot = &mut snap.slots[index];
-                    slot.can_accept = find_row_accept(mem, slot.node_ptr, 0, &mut 0, &|comp| {
-                        accept_gate(mem, comp).computed_stock_gate.then_some(())
-                    })
-                    .is_some();
-                }
-
                 // Bottom-left Medicine quick-use cards sorted left-to-right ([F], [G]).
                 med_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
                 med_icon_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -11578,21 +11669,23 @@ impl HookBridge {
             if let Some(prev) = snap.selected_slot {
                 snap.slots[prev].item_name.clear();
                 snap.slots[prev].subtitle.clear();
-                snap.slots[prev].can_accept = false;
             }
             snap.center_title = saved_center_title;
             snap.center_subtitle = saved_center_subtitle;
             snap.bind_selection(1 << fc_idx);
-            let slot = &mut snap.slots[fc_idx];
-            if is_canonical_ptr(slot.node_ptr) {
-                let node = slot.node_ptr;
-                slot.can_accept = with_fwui_manager(mem, base, |_| {
+        }
+        for slot in &mut snap.slots {
+            slot.can_accept = false;
+        }
+        if let Some(index) = snap.selected_slot {
+            let slot = &mut snap.slots[index];
+            let node = slot.node_ptr;
+            slot.can_accept = Self::is_action_enabled(mem, ACTION_WHEEL_USE)
+                || with_fwui_manager(mem, base, |_| {
                     find_row_accept(mem, node, 0, &mut 0, &|comp| {
                         accept_gate(mem, comp).computed_stock_gate.then_some(())
                     })
-                })
-                .is_some();
-            }
+                }).is_some();
         }
         // Localized tab/slot markers affect activation. On a cold cache, resolve
         // hashes outside the lock and take one fresh snapshot without retaining nodes.
@@ -12677,6 +12770,48 @@ mod tests {
     }
 
     #[test]
+    fn quick_select_requires_successful_call_and_nonzero_accept() {
+        assert!(!quick_select_accepted(false, 1));
+        assert!(!quick_select_accepted(true, 0));
+        assert!(quick_select_accepted(true, 2));
+    }
+
+    #[test]
+    fn wheel_probe_matches_managed_metadata_without_exposing_handles() {
+        use serde_json::json;
+        let mut registry = json!({
+            "objects": [{
+                "source_key": "0xaae9639c", "obj_source_key": "0xaae9639c",
+                "vtbl_rva": "0x61ab800", "type_id": "0x9010666b", "managed_handle": "0xabc123"
+            }],
+            "types": [{"type_id": "0x9010666b", "fields": [
+                {"field_key": "0x7309617c", "displacement": 12, "type_meta": "0x1"}
+            ]}]
+        });
+        let mut wheel = QuickSelectSnapshot {
+            tab: QuickSelectTab::Items, selected_slot: Some(2), center_title: "Item".into(),
+            prompts: vec!["Use".into()], ..Default::default()
+        };
+        wheel.slots[2].can_accept = true;
+        let report = wheel_probe(&registry, &wheel);
+        let root = &report["weapon_wheel_root"];
+        assert_eq!(root["binding"]["handle_present"], true);
+        assert!(!report.to_string().contains("0xabc123"));
+        assert_eq!(root["fields"].as_array().unwrap().len(), 7);
+        assert!(root["fields"][0]["descriptor"].is_null());
+        assert_eq!(root["fields"][6]["descriptor"]["displacement"], 12);
+        assert_eq!(report["quick_select"], json!({
+            "tab": "Items", "selected_slot": 2, "center_title": "Item",
+            "prompts": ["Use"], "can_accept": true
+        }));
+        for key in ["source_key", "obj_source_key", "vtbl_rva", "type_id"] {
+            let saved = registry["objects"][0][key].take();
+            assert!(wheel_probe(&registry, &wheel)["weapon_wheel_root"]["binding"].is_null());
+            registry["objects"][0][key] = saved;
+        }
+    }
+
+    #[test]
     fn bindings_dump_arguments() {
         assert_eq!(parse_bindings_dump_args(&[]), Ok((None, false)));
         assert_eq!(parse_bindings_dump_args(&["all"]), Ok((None, true)));
@@ -13082,8 +13217,24 @@ mod tests {
         for (v, expected) in live.norm.into_iter().zip([0.38, 0.18, 0.33, 0.33]) {
             assert!((v - expected).abs() < 1e-5);
         }
-        assert!(live.expanded);
-        assert_eq!(minimap_frame_rect(None, None, None, layout).unwrap().0.norm, moved);
+        assert!(!live.expanded);
+        let fallback = minimap_frame_rect(None, None, None, layout).unwrap().0;
+        assert_eq!(fallback.norm, moved);
+        assert!(!fallback.expanded);
+    }
+
+    #[test]
+    fn expanded_minimap_survives_double_scale_and_screen_clipping() {
+        let native = [0.01, 0.4, 0.390625, 0.35];
+        for (x, expected) in [(0.01, 0.78125), (0.75, 0.25)] {
+            let moved = [x, 0.1, 0.78125, 0.7];
+            for target in [Some(native), None] {
+                let (live, _) = minimap_frame_rect(target, None, None, Some((native, moved))).unwrap();
+                assert!(live.expanded);
+                assert_eq!(live.norm[2], expected);
+            }
+            assert!(minimap_frame_rect(None, None, None, Some((moved, native))).is_none());
+        }
     }
 
     #[test]
@@ -13253,6 +13404,8 @@ mod tests {
     #[test]
     fn script_event_layout_and_publishers() {
         use std::mem::{offset_of, size_of};
+        assert_eq!(ACTION_WHEEL_USE, 0xca85_6cec);
+        assert_eq!(ScriptUiEvent::USE_ITEM, ScriptUiEvent::new(0xb841_988c, 0, 0x6281_a577));
         assert_eq!(size_of::<ScriptUiEvent>(), 24);
         assert_eq!([offset_of!(ScriptUiEvent, kind), offset_of!(ScriptUiEvent, index),
             offset_of!(ScriptUiEvent, message_id), offset_of!(ScriptUiEvent, pad0),
@@ -13260,6 +13413,7 @@ mod tests {
         assert_eq!(QUICK_SELECT_CHANNEL, 0x2c790e9c);
         for (event, kind, index, msg) in [
             (ScriptUiEvent::TOGGLE, 0xb841988c, 0, 0xb2afb678),
+            (ScriptUiEvent::USE_ITEM, 0xb841988c, 0, 0x6281a577),
             (ScriptUiEvent::HEALTH, 0xb841988c, 0, 0x1a7f217d),
             (ScriptUiEvent::PRIMARY, 0xb841988c, 2, 0x2732313e),
             (ScriptUiEvent::tab(1), 0x984750e7, 1, 0x77d5b725),

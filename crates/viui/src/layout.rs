@@ -583,11 +583,11 @@ pub fn transform_sf_viewport(
         };
         vp.left = orig.left
             .saturating_add(
-                (((px + elem.offset_x) * orig.buf_w as f32) - (px * new_w as f32)).round() as i32,
+                (px * (orig.width as f32 - new_w as f32) + elem.offset_x * orig.buf_w as f32).round() as i32,
             );
         vp.top = orig.top
             .saturating_add(
-                (((py + elem.offset_y) * orig.buf_h as f32) - (py * new_h as f32)).round() as i32,
+                (py * (orig.height as f32 - new_h as f32) + elem.offset_y * orig.buf_h as f32).round() as i32,
             );
         vp.width = new_w;
         vp.height = new_h;
@@ -732,6 +732,9 @@ mod tests {
             scale: 1.0,
             aspect: 1.0,
         };
+        let inset = SfViewport { left: 80, top: 40, width: 800, height: 400, ..base };
+        let scaled = transform_sf_viewport(inset, &elem, Some([0.25, 0.5]));
+        assert_eq!((scaled.left, scaled.top), (80 - 50 + 320, 40 - 50 - 216));
         let sf = transform_sf_viewport(base, &elem, Some(pivot));
         assert_eq!(sf.width, 1600);
         assert_eq!(sf.height, 900);

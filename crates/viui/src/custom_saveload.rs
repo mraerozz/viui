@@ -195,7 +195,7 @@ impl CustomSaveLoadMenu {
         };
         let row = self.confirm_row(page);
         // Reject Enter or clicks that predate the first frame of the host dialog.
-        if row.is_some() && kind == Delete && !self.confirm_rendered {
+        if row.is_some() && !self.confirm_rendered {
             return SaveLoadUiAction::None;
         }
         self.clear_confirm();
@@ -613,17 +613,15 @@ mod tests {
             menu.clear_confirm();
             assert_eq!(menu.accept_confirm(&page), None);
             menu.open_confirm(&page, delete);
-            if delete {
-                assert_eq!(menu.accept_confirm(&page), None);
-                assert!(menu.has_confirm());
-                menu.render_confirm(
-                    &crate::svg_atlas::tests::test_overlay(),
-                    &mut CustomFontCache::default(),
-                    PointerFrame::default(),
-                    &crate::theme::ThemePack::default().resolve(),
-                    &page,
-                );
-            }
+            assert_eq!(menu.accept_confirm(&page), None);
+            assert!(menu.has_confirm());
+            menu.render_confirm(
+                &crate::svg_atlas::tests::test_overlay(),
+                &mut CustomFontCache::default(),
+                PointerFrame::default(),
+                &crate::theme::ThemePack::default().resolve(),
+                &page,
+            );
             assert_eq!(menu.accept_confirm(&page), result);
             assert!(!menu.has_confirm());
         }

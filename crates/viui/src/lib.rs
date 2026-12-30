@@ -306,6 +306,31 @@ fn wheel_changed(old: &QuickSelectSnapshot, new: &QuickSelectSnapshot) -> bool {
     old.open != new.open || old.tab != new.tab || old.scene != new.scene
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingWheelActivate {
+    target: fwui_hooks::QuickSelectTarget,
+    frames_left: u8,
+}
+
+fn tick_pending_wheel_activate(
+    pending: &mut Option<PendingWheelActivate>,
+    qs: &QuickSelectSnapshot,
+) -> Option<fwui_hooks::QuickSelectTarget> {
+    let request = pending.as_mut()?;
+    let target = request.target;
+    // target() includes the tab, scene, card, texture and cycle identity.
+    if !qs.open || request.frames_left == 0 || qs.target(target.index) != Some(target) {
+        *pending = None;
+        return None;
+    }
+    if qs.selected_slot == Some(target.index) {
+        *pending = None;
+        return qs.slots[target.index].can_accept.then_some(target);
+    }
+    request.frames_left -= 1;
+    None
+}
+
 struct WheelActivation {
     target: fwui_hooks::QuickSelectTarget,
 }
@@ -646,6 +671,7 @@ struct RuntimeState {
     pending_qs_focus_slot: Option<usize>,
     pending_qs_activation: Option<Request<WheelActivation>>,
     wheel_generation: u64,
+    pending_wheel_activate: Option<PendingWheelActivate>,
     pending_wheel: Option<(u64, QuickSelectAction)>,
     pending_vehicle: Option<(u64, vehicle_menu::MenuAction)>,
     pending_replace_esc_sync: bool,
@@ -1107,8 +1133,9 @@ fn request_saveload_action(
 }
 
 fn saveload_key(
-    menu: &mut CustomSaveLoadMenu, page: &SaveLoadSnapshot, vk: u8, builtin: bool,
+    menu: &mut CustomSaveLoadMenu, page: &SaveLoadSnapshot, vk: u8, script_modal: bool,
 ) -> Option<SaveLoadExecRequest> {
+    if script_modal { return None; }
     if menu.has_confirm() {
         match vk {
             VK_ESCAPE => menu.clear_confirm(),
@@ -1122,9 +1149,7 @@ fn saveload_key(
         VK_UP if idx > 1 => Some(SaveLoadExecRequest::Select(idx - 2)),
         VK_DOWN if idx < page.slot_count => Some(SaveLoadExecRequest::Select(idx)),
         VK_DELETE => queued_saveload_action(menu.open_confirm(page, true)),
-        VK_RETURN if builtin => queued_saveload_action(menu.open_confirm(page, false)),
-        VK_RETURN => idx.checked_sub(1).and_then(|i| page.slots.get(i as usize))
-            .filter(|r| r.can_action).map(|r| SaveLoadExecRequest::ConfirmPrimary(r.physical_slot)),
+        VK_RETURN => queued_saveload_action(menu.open_confirm(page, false)),
         _ => None,
     }
 }
@@ -1943,6 +1968,7 @@ impl NativeMod for ViuiMod {
                 pending_qs_focus_slot: None,
                 pending_qs_activation: None,
                 wheel_generation: 0,
+                pending_wheel_activate: None,
                 pending_wheel: None,
                 pending_vehicle: None,
                 pending_replace_esc_sync: false,
@@ -2294,6 +2320,7 @@ impl NativeMod for ViuiMod {
             rt.custom_pengvin.end_session();
             rt.pending_keys = PendingKeys::default();
             rt.pending_pause = None;
+            rt.pending_wheel_activate = None;
             rt.pending_qs_activation = None;
             rt.pending_qs_focus_slot = None;
             rt.pending_wheel = None;
@@ -2372,6 +2399,7 @@ impl NativeMod for ViuiMod {
         }
         if rt.alert.active {
             rt.pending_pause = None;
+            rt.pending_wheel_activate = None;
             rt.pending_qs_activation = None;
             rt.pending_help_select = None;
             rt.pending_saveload = None;
@@ -2508,6 +2536,7 @@ impl NativeMod for ViuiMod {
         if rt.weapon_panel.open && matches!(raw_qs_page, Some(vehicle_menu::MAIN_PAGE | vehicle_menu::EPISODES_PAGE)) {
             rt.weapon_panel.close();
             rt.quick_select.open = false;
+            rt.pending_wheel_activate = None;
             rt.pending_qs_activation = None;
             rt.pending_qs_focus_slot = None;
             rt.pending_wheel = None;
@@ -2583,49 +2612,69 @@ impl NativeMod for ViuiMod {
             if wheel_changed(&rt.quick_select, &wheel) {
                 self.hooks.clear_quick_select_anchors(QuickSelectOwner::Weapon);
                 rt.wheel_generation = rt.wheel_generation.wrapping_add(1);
+                rt.pending_wheel_activate = None;
                 rt.pending_qs_activation = None;
                 rt.pending_qs_focus_slot = None;
                 rt.pending_wheel = None;
+            }
+            // A new native focus on a third card supersedes the pending click.
+            if let Some(pending) = rt.pending_wheel_activate
+                && let Some(index) = wheel.selected_slot
+                && index != pending.target.index
+                && Some(index) != rt.quick_select.selected_slot
+            {
+                rt.pending_wheel_activate = None;
             }
             enrich_quick_select_slots(&mut wheel, &rt.quick_select, &rt.game_state.weapons);
             rt.quick_select = wheel;
             if rt.quick_select.open {
                 let rs = &mut *rt;
-                if let Some((generation, action)) = rs.pending_wheel.take()
-                    && generation == rs.wheel_generation && !any_pause && !rs.editor.open && !rs.alert.active
+                let blocked = any_pause || rs.editor.open || rs.alert.active;
+                if blocked || rs.pending_wheel.is_some() || rs.pending_qs_focus_slot.is_some()
+                    || rs.pending_qs_activation.is_some()
                 {
-                    self.hooks.wheel_event(mem, action);
+                    rs.pending_wheel_activate = None;
                 }
-                if let Some(idx_1based) = rs.pending_qs_focus_slot.take()
-                    && rs.pending_qs_activation.is_none()
-                    && !any_pause
-                    && !rs.editor.open
-                    && (1..=rs.quick_select.slots.len()).contains(&idx_1based)
-                {
-                    self.hooks.focus_quick_select_slot(mem, rs.quick_select.slots[idx_1based - 1].node_ptr);
+                if let Some(target) = tick_pending_wheel_activate(&mut rs.pending_wheel_activate, &rs.quick_select) {
+                    self.hooks.activate_or_focus_wheel_item(mem, target);
                 }
-                if let Some(req) = rs.pending_qs_activation.take()
-                    && req.current(rs.wheel_generation)
-                    && !rs.alert.active
-                    && !any_pause
-                    && !rs.editor.open
-                {
+                let mut action = rs.pending_wheel.take()
+                    .filter(|(generation, _)| *generation == rs.wheel_generation)
+                    .map(|(_, action)| action);
+                if let Some(req) = rs.pending_qs_activation.take() {
                     let target = req.action.target;
-                    let focused = req.confirmed(rs.wheel_generation, &rs.quick_select);
-                    if rs.quick_select.target(target.index) == Some(target)
-                        && (focused
-                            || self
-                                .hooks
-                                .focus_quick_select_slot(mem, rs.quick_select.slots[target.index].node_ptr))
-                    {
-                        // Re-read the same bound card and its Accept gate after
-                        // focus assignment, just as for a built-in wheel click.
-                        self.hooks
-                            .wheel_event(mem, QuickSelectAction::ActivateItem(target));
+                    let valid = if rs.quick_select.selected_slot == Some(target.index) {
+                        req.confirmed(rs.wheel_generation, &rs.quick_select)
+                    } else {
+                        req.current(rs.wheel_generation) && rs.quick_select.target(target.index) == Some(target)
+                    };
+                    if valid {
+                        action = Some(QuickSelectAction::ActivateItem(target));
+                    }
+                }
+                let focus = rs.pending_qs_focus_slot.take();
+                if !blocked {
+                    match action {
+                        Some(QuickSelectAction::ActivateItem(target)) => {
+                            if self.hooks.activate_or_focus_wheel_item(mem, target)
+                                == fwui_hooks::WheelActivateResult::FocusPending
+                            {
+                                rs.pending_wheel_activate = Some(PendingWheelActivate { target, frames_left: 12 });
+                            }
+                        }
+                        Some(other) => { self.hooks.wheel_event(mem, other); }
+                        None => {
+                            if let Some(idx) = focus
+                                && (1..=rs.quick_select.slots.len()).contains(&idx)
+                            {
+                                self.hooks.focus_quick_select_slot(mem, rs.quick_select.slots[idx - 1].node_ptr);
+                            }
+                        }
                     }
                 }
             } else {
                 rt.pending_qs_focus_slot = None;
+                rt.pending_wheel_activate = None;
                 rt.pending_qs_activation = None;
                 rt.pending_wheel = None;
             }
@@ -2633,6 +2682,7 @@ impl NativeMod for ViuiMod {
             rt.pending_wheel = None;
             rt.quick_select = QuickSelectSnapshot::default();
             rt.pending_qs_focus_slot = None;
+            rt.pending_wheel_activate = None;
             rt.pending_qs_activation = None;
         }
 
@@ -2961,6 +3011,7 @@ impl NativeMod for ViuiMod {
             return;
         };
         self.sync_text(&mut rt);
+        rt.luau.drain_canvases(surface);
         // Drain before any idle/alert/photo early return. A page switch cannot replay a key.
         let mut keys = std::mem::take(&mut rt.pending_keys);
         if rt.editor.open { keys = PendingKeys::default(); }
@@ -3283,6 +3334,7 @@ impl NativeMod for ViuiMod {
             pending_qs_activation,
             wheel_generation,
             pending_pause,
+            pending_wheel_activate,
             pending_wheel,
             pending_vehicle,
             pending_replace_esc_sync,
@@ -3293,6 +3345,7 @@ impl NativeMod for ViuiMod {
             ..
         } = &mut *rt;
         luau.load_pack(&pack_id, &pack_dir, pack_gen, script_source.as_deref());
+        luau.drain_canvases(surface);
         luau.set_frame_widgets(Arc::clone(&layout_clone), radio_panel);
         self.sync_submenu_hooks(luau, custom_help.enabled, custom_saveload.enabled, custom_photo.enabled);
         let mut toggle_photo = false;
@@ -3976,6 +4029,9 @@ impl NativeMod for ViuiMod {
                     weapon_panel::is_trunk_context(&weapon_snap),
                 );
                 self.hooks.publish_artwork(owner, *wheel_generation, frame.anchors);
+                if frame.cancel_activation {
+                    *pending_wheel_activate = None;
+                }
                 if let Some(slot_idx) = frame.focus_slot {
                     *pending_qs_focus_slot = Some(slot_idx + 1);
                 }
@@ -4511,7 +4567,7 @@ impl NativeMod for ViuiMod {
                 if edge {
                     let RuntimeState { custom_saveload, saveload, pending_saveload, .. } = &mut *rt;
                     if current {
-                        *pending_saveload = saveload_key(custom_saveload, saveload, vk, builtin);
+                        *pending_saveload = saveload_key(custom_saveload, saveload, vk, false);
                     } else {
                         custom_saveload.clear_confirm();
                         *pending_saveload = None;
@@ -4524,7 +4580,10 @@ impl NativeMod for ViuiMod {
                 rt.saveload_esc_held = down;
                 return true;
             }
-            if custom && vk != VK_DELETE {
+            let scripted = rt.luau.has_saveload_hook() && custom && current;
+            let script_modal = scripted && edge && matches!(vk, VK_RETURN | VK_DELETE | VK_UP | VK_DOWN)
+                && rt.luau.saveload_has_confirm() != Ok(false);
+            if custom && !matches!(vk, VK_DELETE | VK_RETURN) && !script_modal {
                 rt.pending_keys.record(KeyOwner::SaveLoad, vk, down, repeats);
             }
             if vk == VK_ESCAPE {
@@ -4535,11 +4594,10 @@ impl NativeMod for ViuiMod {
                 rt.custom_saveload.clear_confirm();
                 return dismiss;
             }
-            let scripted = rt.luau.has_saveload_hook() && custom && current;
             if (builtin || scripted) && matches!(vk, VK_UP | VK_DOWN | VK_RETURN | VK_DELETE) {
                 if current && edge && rt.pending_saveload.is_none() {
                     let RuntimeState { custom_saveload, saveload, pending_saveload, .. } = &mut *rt;
-                    *pending_saveload = saveload_key(custom_saveload, saveload, vk, builtin);
+                    *pending_saveload = saveload_key(custom_saveload, saveload, vk, script_modal);
                 }
                 return true;
             }
@@ -4762,6 +4820,7 @@ unsafe extern "C" fn on_enabled_change(user: usize, _id: ConfigId, value: bool) 
                 rt.drawer = PauseDrawer::default();
                 rt.clear_game_capture();
                 rt.settings_option_cache.clear();
+                rt.pending_wheel_activate = None;
                 rt.pending_qs_activation = None;
                 rt.editor.close();
                 rt.vehicle_panel.close();
@@ -4965,6 +5024,7 @@ fn enrich_quick_select_slots(
         {
             qs.slots[i].item_name.clear();
             qs.slots[i].subtitle.clear();
+            qs.slots[i].can_accept = false;
             qs.selected_slot = None;
             qs.center_title.clear();
             qs.center_subtitle.clear();
@@ -6470,10 +6530,13 @@ fn register_console_commands(host: Host) {
 
     let _ = host.register_command(
         "wheel_probe",
-        "Return cached read-only inventory/category/scene summary for wheel binding research.",
+        "Read WeaponWheelRoot metadata, quick-select state and cached wheel inventory diagnostics.",
         "[]",
         |_args| {
             with_live(|m| {
+                let registry = m.hooks.dump_binding_registry(
+                    m.host.memory(), Some(fwui_hooks::WEAPON_WHEEL_TYPE), false,
+                );
                 let scenes = m.hooks.dump_scene_summary(m.host.memory());
                 let prompts = m.hooks.inspect_prompts(m.host.memory());
                 let rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
@@ -6523,7 +6586,10 @@ fn register_console_commands(host: Host) {
                         })
                     })
                     .collect();
-                Ok(serde_json::json!({
+                let probe = fwui_hooks::wheel_probe(&registry, &rt.quick_select);
+                let report = serde_json::json!({
+                    "quick_select": probe["quick_select"],
+                    "weapon_wheel_root": probe["weapon_wheel_root"],
                     "ped_inv_id": gs.wheel_probe_ped_inv_id,
                     "raw_count": gs.wheel_probe_raw_count,
                     "active_char_hash": format!("{:#010x}", gs.weapons.active_char_hash),
@@ -6550,8 +6616,15 @@ fn register_console_commands(host: Host) {
                     },
                     "items": gs.wheel_probe_items,
                     "scenes": scenes,
-                })
-                .to_string())
+                });
+                let text = report.to_string();
+                if text.len() > 56_000 {
+                    // Keep the binding and selection readable even with a large inventory.
+                    let mut compact = probe;
+                    compact["inventory_truncated"] = serde_json::json!(true);
+                    return Ok(compact.to_string());
+                }
+                Ok(text)
             })
         },
     );
@@ -7064,6 +7137,26 @@ mod tests {
     }
 
     #[test]
+    fn scripted_enter_respects_both_modal_owners() {
+        let mut page = delete_test_page();
+        let mut menu = CustomSaveLoadMenu::default();
+        for action in ["load", "overwrite", "save"] {
+            page.slots[0].action = action;
+            page.slots[0].can_action = true;
+            assert_eq!(saveload_key(&mut menu, &page, VK_RETURN, true), None);
+            assert!(!menu.has_confirm());
+            let request = saveload_key(&mut menu, &page, VK_RETURN, false);
+            assert_eq!(request, (action == "save").then_some(SaveLoadExecRequest::ConfirmPrimary(15)));
+            if action != "save" {
+                assert!(menu.has_confirm());
+                assert_eq!(saveload_key(&mut menu, &page, VK_RETURN, false), None);
+                assert!(menu.has_confirm());
+                menu.clear_confirm();
+            }
+        }
+    }
+
+    #[test]
     fn scripted_delete_key_requires_host_dialog_and_escape_cancels() {
         let page = delete_test_page();
         let mut menu = CustomSaveLoadMenu::default();
@@ -7429,6 +7522,58 @@ mod tests {
         assert_eq!(edges, [(VK_Q, true), (VK_Q, false)].repeat(2));
         assert!(!press_key(&mut pending, VK_Q, |_, _| false));
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn pending_wheel_activation_waits_then_fires_once() {
+        let mut qs = QuickSelectSnapshot {
+            open: true,
+            tab: QuickSelectTab::Items,
+            selected_slot: Some(1),
+            ..Default::default()
+        };
+        qs.slots[2].occupied = true;
+        qs.slots[2].node_ptr = 0x30000;
+        let target = qs.target(2).unwrap();
+        let mut pending = Some(PendingWheelActivate { target, frames_left: 12 });
+        assert_eq!(tick_pending_wheel_activate(&mut pending, &qs), None);
+        assert_eq!(pending.unwrap().frames_left, 11);
+        qs.selected_slot = Some(2);
+        qs.slots[2].can_accept = true;
+        assert_eq!(tick_pending_wheel_activate(&mut pending, &qs), Some(target));
+        assert_eq!(pending, None);
+        assert_eq!(tick_pending_wheel_activate(&mut pending, &qs), None);
+    }
+
+    #[test]
+    fn pending_wheel_activation_cancels_stale_expired_or_blocked_targets() {
+        let mut qs = QuickSelectSnapshot {
+            open: true,
+            tab: QuickSelectTab::Items,
+            selected_slot: Some(2),
+            ..Default::default()
+        };
+        qs.slots[2].occupied = true;
+        qs.slots[2].node_ptr = 0x30000;
+        qs.slots[2].can_accept = true;
+        let target = qs.target(2).unwrap();
+        let cancelled = |wheel: &QuickSelectSnapshot, frames_left| {
+            let mut pending = Some(PendingWheelActivate { target, frames_left });
+            assert_eq!(tick_pending_wheel_activate(&mut pending, wheel), None);
+            assert_eq!(pending, None);
+        };
+        cancelled(&qs, 0);
+        qs.open = false;
+        cancelled(&qs, 12);
+        qs.open = true;
+        qs.tab = QuickSelectTab::Weapons;
+        cancelled(&qs, 12);
+        qs.tab = QuickSelectTab::Items;
+        qs.slots[2].node_ptr = 0x40000;
+        cancelled(&qs, 12);
+        qs.slots[2].node_ptr = 0x30000;
+        qs.slots[2].can_accept = false;
+        cancelled(&qs, 12);
     }
 
     #[test]

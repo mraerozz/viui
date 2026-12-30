@@ -29,6 +29,12 @@ enum DragMode {
         origin_offset: [f32; 2],
     },
     ResizeElement(usize),
+    ResizeMinimap {
+        idx: usize,
+        origin_ptr: [f32; 2],
+        base_size: [f32; 2],
+        scale: f32,
+    },
     MoveDock,
     Slider(SliderKind),
 }
@@ -185,6 +191,17 @@ impl HudThemeEditor {
                     }
                 }
             }
+            DragMode::ResizeMinimap { idx, origin_ptr, base_size, scale } if pointer.left_down => {
+                let next = minimap_drag_scale(scale, base_size, [
+                    pointer.x - origin_ptr[0], pointer.y - origin_ptr[1],
+                ]);
+                if packs.active_pack().layout.elements.get(idx)
+                    .is_some_and(|elem| elem.id == "minimap" && elem.scale != next)
+                {
+                    packs.active_pack_mut().layout.elements[idx].scale = next;
+                    out.pack_changed = true;
+                }
+            }
             DragMode::ResizeElement(idx) if pointer.left_down && (pointer.dx != 0.0 || pointer.dy != 0.0) => {
                 let pack = packs.active_pack_mut();
                 if let Some(elem) = pack.layout.elements.get_mut(idx) {
@@ -229,7 +246,17 @@ impl HudThemeEditor {
             if pointer.left_pressed && !pointer_in_dock && self.drag == DragMode::None {
                 if hovered_handle {
                     self.selected_elem = idx;
-                    self.drag = DragMode::ResizeElement(idx);
+                    self.drag = if elem.id == "minimap" && elem.visible && live_minimap_rect.is_some() {
+                        let scale = elem.scale.clamp(0.45, 2.0);
+                        DragMode::ResizeMinimap {
+                            idx,
+                            origin_ptr: [pointer.x, pointer.y],
+                            base_size: [rect.w / scale, rect.h / scale],
+                            scale,
+                        }
+                    } else {
+                        DragMode::ResizeElement(idx)
+                    };
                 } else if hovered_box {
                     self.selected_elem = idx;
                     let elem_now = &packs.active_pack().layout.elements[idx];
@@ -413,7 +440,7 @@ impl HudThemeEditor {
             }
 
             if is_sel || hovered_box || hovered_handle {
-                let h_col = if hovered_handle || matches!(self.drag, DragMode::ResizeElement(i) if i == idx) {
+                let h_col = if hovered_handle || matches!(self.drag, DragMode::ResizeElement(i) | DragMode::ResizeMinimap { idx: i, .. } if i == idx) {
                     crate::ui_kit::BONE
                 } else {
                     theme.text_muted
@@ -1268,6 +1295,11 @@ fn draw_snap_grid(surface: &Overlay, sw: f32, sh: f32, theme: &ResolvedTheme) {
     }
 }
 
+fn minimap_drag_scale(start: f32, [w, h]: [f32; 2], [dx, dy]: [f32; 2]) -> f32 {
+    // The corner moves half the size change because radar scales around its center.
+    (start + dx / w + dy / h).clamp(0.45, 2.0)
+}
+
 fn editor_gizmo_rect(
     elem: &HudElementLayout,
     live_minimap_rect: Option<Rect>,
@@ -1285,6 +1317,33 @@ fn editor_gizmo_rect(
 mod tests {
     use super::*;
     use crate::layout::HudLayout;
+
+    #[test]
+    fn minimap_resize_tracks_corner_from_captured_size() {
+        let root = std::env::temp_dir().join(format!("viui_resize_{}", std::process::id()));
+        let mut packs = PackManager::new(root);
+        let surface = crate::svg_atlas::tests::test_overlay();
+        let mut fonts = CustomFontCache::default();
+        for [w, h] in [[240., 180.], [480., 300.]] {
+            let mut editor = HudThemeEditor { open: true, ..Default::default() };
+            let elem = packs.active_pack_mut().layout.elements.iter_mut().find(|e| e.id == "minimap").unwrap();
+            elem.scale = 1.5;
+            elem.visible = true;
+            let rect = Rect::new(40., 380., w, h);
+            for delta in [0., 0.1, 0.2, -0.1] {
+                let pointer = PointerFrame {
+                    x: rect.x + w - 5. + w * delta / 3.,
+                    y: rect.y + h - 5. + h * delta / 3.,
+                    left_pressed: delta == 0., left_down: true, ..Default::default()
+                };
+                // Only the initial frame has a live sample.
+                editor.render_and_interact(&surface, &mut fonts, pointer, &mut packs, &[], false,
+                    pointer.left_pressed.then_some(rect));
+                let scale = packs.active_pack().layout.find("minimap").unwrap().scale;
+                assert!((scale - 1.5 - delta).abs() < 1e-5, "{scale} at {delta}");
+            }
+        }
+    }
 
     #[test]
     fn packs_tab_can_select_beyond_the_first_page_and_return_to_editorial() {

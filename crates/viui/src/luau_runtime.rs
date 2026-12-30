@@ -11,6 +11,7 @@
 //! - `on_render_game(ctx) -> bool`, optionally followed by a mouse capture rect `{x,y,w,h}`
 //! - `on_render_help(ctx) -> bool`
 //! - `on_render_saveload(ctx) -> bool`
+//! - `on_saveload_has_confirm() -> bool` (blocks host activation while a scripted dialog is open)
 //! - `on_saveload_dismiss_confirm() -> bool` (true consumes Back inside a scripted dialog)
 //! - `on_render_alert(ctx) -> bool`
 //! - `on_render_photo(ctx) -> bool`
@@ -210,17 +211,21 @@ impl ScopedDrawState {
         }
     }
 
+    fn drain_canvases(&self, surface: &Overlay) {
+        if let Ok(mut pending) = self.pending_destroy_canvases.lock() {
+            for id in pending.drain(..) {
+                surface.canvas_destroy(id);
+            }
+        }
+    }
+
     fn release_canvas_images(&self, surface: Option<&Overlay>) {
         if let Ok(mut map) = self.canvas_images.lock() {
             if let Some(ov) = surface {
                 for (_, img) in map.drain() {
                     ov.canvas_destroy(img.canvas_id);
                 }
-                if let Ok(mut pending) = self.pending_destroy_canvases.lock() {
-                    for id in pending.drain(..) {
-                        ov.canvas_destroy(id);
-                    }
-                }
+                self.drain_canvases(ov);
             } else if let Ok(mut pending) = self.pending_destroy_canvases.lock() {
                 for (_, img) in map.drain() {
                     pending.push(img.canvas_id);
@@ -464,11 +469,7 @@ impl<'a> OverlayGuard<'a> {
         fonts: Option<&'a mut CustomFontCache>,
         atlas: &'a mut SvgAtlasCache,
     ) -> Self {
-        if let Ok(mut pending) = state.pending_destroy_canvases.lock() {
-            for id in pending.drain(..) {
-                surface.canvas_destroy(id);
-            }
-        }
+        state.drain_canvases(surface);
         state.clip_depth.store(0, Ordering::Release);
         state
             .overlay_ptr
@@ -1160,14 +1161,26 @@ impl LuauRuntime {
         )
     }
 
+    pub fn drain_canvases(&self, surface: &Overlay) {
+        self.draw_state.drain_canvases(surface);
+    }
+
     /// Optional pack-local dismissal. No drawing or native actions are authorized here.
     pub fn dismiss_saveload_confirm(&mut self) -> Result<bool, ()> {
+        self.saveload_modal_hook("on_saveload_dismiss_confirm")
+    }
+
+    pub fn saveload_has_confirm(&mut self) -> Result<bool, ()> {
+        self.saveload_modal_hook("on_saveload_has_confirm")
+    }
+
+    fn saveload_modal_hook(&mut self, name: &str) -> Result<bool, ()> {
         let Some(lua) = self.lua.as_ref().filter(|_| self.has_saveload_hook()) else {
             return Ok(false);
         };
         self.interrupt_ticks.store(0, Ordering::Relaxed);
         let previous_fx = self.wheel_fx();
-        let result = lua.globals().get::<Option<Function>>("on_saveload_dismiss_confirm")
+        let result = lua.globals().get::<Option<Function>>(name)
             .and_then(|hook| match hook {
                 Some(f) => f.call::<Value>(()).map(|result| matches!(result, Value::Boolean(true))),
                 None => Ok(false),
@@ -1178,7 +1191,7 @@ impl LuauRuntime {
             *fx = previous_fx;
         }
         result.map_err(|err| {
-            self.last_error = Some(format!("on_saveload_dismiss_confirm: {err}"));
+            self.last_error = Some(format!("{name}: {err}"));
         })
     }
 
@@ -5703,6 +5716,46 @@ mod tests {
     }
 
     #[test]
+    fn switching_to_scriptless_pack_drains_canvas_without_render_hook() {
+        let mut rt = LuauRuntime::default();
+        rt.load_pack("ink-blade", Path::new("."), 1, Some("return true"));
+        rt.draw_state.canvas_images.lock().unwrap().insert(
+            "image".into(), CachedCanvasImage { canvas_id: 42, w: 1, h: 1 },
+        );
+        rt.load_pack("editorial", Path::new("."), 2, None);
+        assert!(rt.lua.is_none());
+        assert_eq!(*rt.draw_state.pending_destroy_canvases.lock().unwrap(), [42]);
+        static DESTROYED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn destroy(_: usize, id: u32) {
+            DESTROYED.fetch_add(id as usize, Ordering::Relaxed);
+        }
+        let mut surface = crate::svg_atlas::tests::test_overlay();
+        surface.canvas_destroy = destroy;
+        rt.drain_canvases(&surface);
+        rt.drain_canvases(&surface);
+        assert_eq!(DESTROYED.load(Ordering::Relaxed), 42);
+        assert!(rt.draw_state.pending_destroy_canvases.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn ink_blade_ready_without_selection_disables_both_actions() {
+        let mut rt = instrumented_ink("");
+        let page = SaveLoadSnapshot {
+            active: true, vm_attached: true, ready: true, mode: "load", ..Default::default()
+        };
+        for x in [1015., 1105.] {
+            let result = rt.render_saveload(
+                &crate::svg_atlas::tests::test_overlay(), &mut CustomFontCache::default(),
+                &mut SvgAtlasCache::default(), FrameTiming::default(),
+                PointerFrame { x, y: 689., left_pressed: true, ..Default::default() },
+                &test_theme(), page.clone(),
+            );
+            assert_eq!(result, (true, vec![]), "{:?}", rt.last_error);
+            assert!(rt.last_error.is_none());
+        }
+    }
+
+    #[test]
     fn ink_blade_saveload_freezes_rows_and_routes_clicks_and_scrolling() {
         use crate::fwui_hooks::SaveLoadSlotSnapshot;
         let script = concat!(
@@ -5814,7 +5867,7 @@ mod tests {
         let loading = SaveLoadSnapshot { active: true, ..Default::default() };
         click(&loading, 0., 0., 0, None);
         click(&page, 200., 158., 0, Some(LuauAction::SaveLoadSelect(1)));
-        // Destructive/load/overwrite actions open the in-panel confirm dialog first.
+        // Load/overwrite actions open the in-panel confirm dialog first.
         // Legend at 720p: rx=1248, Esc Back (~68), gap 18.67, LOAD button (~90.67) -> center ~1105, y=689.
         click(&page, 1105., 689., 0, None);
         // Cancel button (right half of centered dialog at 1280x720) dismisses without firing.
@@ -5822,9 +5875,10 @@ mod tests {
         // Re-open load confirm and click Confirm button (left half of centered dialog).
         click(&page, 1105., 689., 0, None);
         click(&page, 546., 413., 0, Some(LuauAction::SaveLoadConfirm(15)));
-        // Delete confirm flow.
-        click(&page, 1015., 689., 0, None);
-        click(&page, 546., 413., 0, Some(LuauAction::SaveLoadDelete(15)));
+        // Only the host asks for delete confirmation.
+        click(&page, 1015., 689., 0, Some(LuauAction::SaveLoadDelete(15)));
+        // The former confirm button area belongs to the underlying list again.
+        click(&page, 546., 413., 0, Some(LuauAction::SaveLoadSelect(6)));
         click(&page, 900., 230., -12000, None);
         click(&page, 200., 175., -120, Some(LuauAction::SaveLoadSelect(2)));
         click(&loading, 0., 0., 0, None);
@@ -6005,7 +6059,9 @@ mod tests {
     #[test]
     fn ink_blade_ui_back_dismisses_one_scripted_confirmation() {
         let mut rt = instrumented_ink("save_view.confirm = { kind = 'load', slot = 2 }");
+        assert_eq!(rt.saveload_has_confirm(), Ok(true));
         assert_eq!(rt.dismiss_saveload_confirm(), Ok(true));
+        assert_eq!(rt.saveload_has_confirm(), Ok(false));
         assert_eq!(rt.dismiss_saveload_confirm(), Ok(false));
         assert!(rt.draw_state.drain_actions().is_empty());
     }

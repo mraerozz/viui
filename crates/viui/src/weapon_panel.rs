@@ -872,6 +872,7 @@ impl WeaponPanel {
             self.qs_hovered_sector = None;
             return frame;
         }
+        let previous_hover = self.qs_hovered_sector;
         frame.anchors.reserve(qs.slots.len()+qs.medicine.len());
         let g = WheelLayout::new(surface);
         let tab = match qs.tab {
@@ -909,6 +910,7 @@ impl WeaponPanel {
         } else if controls {
             self.qs_hovered_sector = None;
         }
+        frame.cancel_activation = pressed || self.qs_hovered_sector != previous_hover;
         let selected = WheelSelection::resolve(qs, trunk);
         let display_selected = self.qs_hovered_sector.or_else(|| selected.as_ref().map(|s| s.target.index));
         if pressed && !controls && let Some(click_idx) = pointer_sector {
@@ -1222,6 +1224,7 @@ pub struct WheelFrame {
     pub anchors: Vec<NativeArtworkAnchor>,
     pub action: Option<QuickSelectAction>,
     pub focus_slot: Option<usize>,
+    pub cancel_activation: bool,
 }
 
 impl WheelFrame {
@@ -2466,6 +2469,13 @@ mod tests {
             click(&qs, x, y),
             Some(QuickSelectAction::ActivateItem(qs.target(7).unwrap()))
         );
+        // An unfocused card's gate is unknown until native focus catches up.
+        qs.slots[7].can_accept = false;
+        assert_eq!(
+            click(&qs, x, y),
+            Some(QuickSelectAction::ActivateItem(qs.target(7).unwrap()))
+        );
+        qs.slots[7].can_accept = true;
         // Clicking an empty Items wedge dispatches nothing.
         let (ex, ey) = g.art_center(1);
         assert_eq!(click(&qs, ex, ey), None);
@@ -2476,6 +2486,13 @@ mod tests {
             Some(QuickSelectAction::ActivateItem(qs.selection().unwrap()))
         );
         qs.slots[7].can_accept = false;
+        assert_eq!(click(&qs, x, y), None);
+
+        qs.tab = QuickSelectTab::Weapons;
+        assert_eq!(click(&qs, x, y), None);
+        qs.slots[7].can_accept = true;
+        assert_eq!(click(&qs, x, y), Some(QuickSelectAction::ActivateItem(qs.selection().unwrap())));
+        qs.selected_slot = Some(1);
         assert_eq!(click(&qs, x, y), None);
     }
 
@@ -2531,6 +2548,7 @@ mod tests {
             false,
         );
         assert_eq!(f1.focus_slot, Some(2));
+        assert!(f1.cancel_activation);
         // Stationary at sector 2 does not re-emit focus.
         let f2 = panel.render_from_quick_select(
             &ov,
@@ -2545,6 +2563,7 @@ mod tests {
             false,
         );
         assert_eq!(f2.focus_slot, None);
+        assert!(!f2.cancel_activation);
     }
 
     #[test]
