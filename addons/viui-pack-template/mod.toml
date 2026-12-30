@@ -1,0 +1,8 @@
+name = "VIUI Pack — Starter Template"
+version = "0.3.0"
+author = "mraerozz"
+description = "Minimal standalone addon mod template showing how to ship a hot-reloadable Luau pack requiring VIUI."
+library = "libviui_pack_template.so"
+enabled = false
+abi = "1.6"
+requires = ["viui"]

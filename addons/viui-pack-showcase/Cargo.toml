@@ -1,0 +1,17 @@
+[package]
+name = "viui-pack-showcase"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Flagship Luau UI pack addon for VIUI: corner HUD, cross weapon selector, ink-wash menus, and neon car stereo."
+
+[lib]
+name = "viui_pack_showcase"
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "../../vendor/pengvin-mod" }
+
+[lints]
+workspace = true

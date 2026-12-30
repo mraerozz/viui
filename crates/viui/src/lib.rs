@@ -5119,6 +5119,8 @@ unsafe extern "C" fn on_evt_register_pack_dir(user: usize, _name: Utf8, payload:
             if let Ok(mut rt) = m.rt.lock()
                 && rt.packs.add_search_dir(PathBuf::from(&reg.dir))
             {
+                rt.pending_pack_sync = true;
+                rt.pending_theme_broadcast = true;
                 m.host.log(
                     LogLevel::Info,
                     &format!("viui: added plugin pack dir '{}' ({})", reg.dir, reg.plugin_id),
@@ -6942,7 +6944,8 @@ mod tests {
     fn prewarm_resets_for_id_or_generation_only() {
         let surface = svg_atlas::tests::test_overlay();
         let atlas = svg_atlas::SvgAtlasCache::default();
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../addons/viui-pack-ink-blade/packs/ink-blade");
         let mut warm = PackPrewarmer::default();
         for (id, generation) in [("a", 1), ("b", 1), ("b", 2)] {
             assert!(warm.sync(&surface, id, generation, &dir, &atlas));

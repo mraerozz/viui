@@ -1290,8 +1290,11 @@ mod tests {
     fn packs_tab_can_select_beyond_the_first_page_and_return_to_editorial() {
         let root = std::env::temp_dir().join(format!("viui_editor_paging_{}", std::process::id()));
         let mut packs = PackManager::new(root);
-        packs.export_active_as("z-extra", "Extra").unwrap();
-        assert!(packs.select_pack(0));
+        for extra in ["f-pack", "g-pack", "h-pack", "z-extra"] {
+            packs.export_active_as(extra, extra).unwrap();
+        }
+        let editorial_idx = packs.packs().iter().position(|p| p.manifest.id == "editorial").unwrap();
+        assert!(packs.select_pack(editorial_idx));
         let mut editor = HudThemeEditor::default();
         let ov = crate::svg_atlas::tests::test_overlay();
         let mut render = |wheel, click, packs: &mut PackManager| {

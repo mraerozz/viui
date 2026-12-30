@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.3.0
+
+- **Framework-First Architecture + Standalone Addon Packs (`requires = ["viui"]`):**
+  - Core `libviui.so` now ships only the 5 built-in presets (`editorial`, `vice-midnight`, `vice-crimson`, `vice-amber`, `stock`) and core assets (`crates/viui/assets/`).
+  - Extracted `viui-pack-showcase`, `viui-pack-ink-blade`, and `viui-pack-survival-cross` into standalone pure-Rust PengVIn addon mods under `addons/` (zero external crates.io dependencies) plus `addons/viui-pack-template` for modders.
+  - `PackManager` now persists `desired_pack_id` across late addon registration and prioritizes plugin-registered pack directories over stale pre-v0.3 copies.
+- **Weapon Wheel Mouse Selection & Click Fixes:**
+  - Read authoritative `FocusController` selection outside the `fwuiManager` lock and prevent shared parents from poisoning `tab_focus` fallback.
+  - Sync mouse hover to native focus only on pointer motion, capture LMB clicks without blocking PengVIn's native cursor/scroll cycling, fix 1-frame activation lag drops, and strengthen monochrome/color selection contrast.
+- **Per-Meter Dynamic Vitals & Non-Overlapping Placement:**
+  - Split `show_vitals` into independent `show_health`, `show_armor`, `show_focus`, and `show_stamina` flags (keeping `show_vitals_dynamic` compatible and exposing per-meter flags to Luau `ctx.hud`).
+  - Hid empty `0%` armor bars, idle focus bars, minor `199/200` HP pins, and full-stamina jogging triggers.
+  - Moved unmodified default vitals flush to the right of the minimap, bottom-aligned with dynamic radar tracking and bottom-up compaction.
+- **Coastal Wayfinding Stock UI Redesign (Waves 1–4):**
+  - Unified editorial design language across Pause, Settings, PengVIn options, Save/Load, Help, Alert, Photo Studio, Radio, Vehicle Panel, Weapon Hotbar, and `Shift+F8` HUD Studio Editor.
+- **Docs & Packaging:**
+  - Added `docs/LUAU_COOKBOOK.md`, refreshed store banner and screenshots, updated `scripts/preflight.sh` and `scripts/package_release.sh --addons`.
+
 ## v0.2.0
 
 ### Editor, packs and gallery

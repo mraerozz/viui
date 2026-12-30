@@ -4,11 +4,17 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "[preflight 1/5] Checking repository mod.toml has enabled = false..."
+echo "[preflight 1/5] Checking repository mod.toml files have enabled = false..."
 if ! grep -Eq '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*false[[:space:]]*$' mod.toml; then
   echo "ERROR: repo mod.toml must contain 'enabled = false'!" >&2
   exit 1
 fi
+for addon_toml in addons/*/mod.toml; do
+  if [[ -f "${addon_toml}" ]] && ! grep -Eq '^[[:space:]]*enabled[[:space:]]*=[[:space:]]*false[[:space:]]*$' "${addon_toml}"; then
+    echo "ERROR: ${addon_toml} must contain 'enabled = false'!" >&2
+    exit 1
+  fi
+done
 
 echo "[preflight 2/5] Running static native catalog & ABI annotation check..."
 python3 scripts/check_native_abis.py

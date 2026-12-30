@@ -1,0 +1,27 @@
+fwui_tint_enabled = true
+fwui_tint_strength = 0.78
+fwui_bg_tint = "#0E1113FF"
+fwui_accent = "#C8D4CEFF"
+hud_widget_backgrounds = false
+wanted_style = "stars"
+wanted_active_color = "#F0F2F2FF"
+wanted_flash_color = "#C8D4CEFF"
+surface_bg = "#0E1113E8"
+surface_alt = "#202629EB"
+surface_border = "#FFFFFF28"
+accent = "#C8D4CEFF"
+accent_soft = "#C8D4CE33"
+text_primary = "#F0F2F2FF"
+text_muted = "#A3AEACFF"
+danger = "#CC9489FF"
+success = "#ACC2B2FF"
+corner_radius = 2.0
+
+[minimap_frame]
+style = "brackets"
+thickness = 3.0
+padding = 3.0
+corner_radius = 0.0
+corner_length = 22.0
+accent_ticks = true
+accent_color = "#E9E9E9FF"

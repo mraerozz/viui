@@ -1619,8 +1619,6 @@ impl WheelLayout {
             let outer_w = if slot.monochrome { 4.5 } else { 5.0 };
             self.arc(ov, angle, self.outer - outer_w * s, t.accent.with_alpha(1.), true);
             let inner_w = if slot.monochrome { 2.5 } else { 3.0 };
-            let (vertices, indices) = self.arc_mesh(angle, self.inner, t.accent.with_alpha(0.92), false);
-            let _ = (vertices, indices);
             self.arc_band(ov, angle, self.inner, self.inner + inner_w * s, t.accent.with_alpha(0.92));
         } else if slot.occupied {
             self.arc(ov, angle, self.outer - 1.5 * s, BONE.with_alpha(0.24), false);

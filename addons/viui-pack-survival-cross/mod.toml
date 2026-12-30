@@ -1,0 +1,8 @@
+name = "VIUI Pack — Survival Cross"
+version = "0.3.0"
+author = "mraerozz"
+description = "Minimalist shoulder-anchored cross weapon/item selector and segmented corner HUD addon pack for VIUI."
+library = "libviui_pack_survival_cross.so"
+enabled = false
+abi = "1.6"
+requires = ["viui"]

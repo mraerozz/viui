@@ -39,7 +39,7 @@ impl Rect {
 }
 
 pub(crate) const DISPLAY: &str = "__viui_display__";
-const DISPLAY_BYTES: &[u8] = include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf");
+const DISPLAY_BYTES: &[u8] = include_bytes!("../assets/NotoSans-CondensedMedium.ttf");
 
 fn font_px(px: f32) -> u32 {
     px.round().clamp(10.0, 120.0) as u32

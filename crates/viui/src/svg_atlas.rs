@@ -582,19 +582,19 @@ pub(crate) mod tests {
         let logos = ["default", "st_53504f54", "off"];
         for (xml, ids) in [
             (
-                include_str!("../packs/ink-blade/assets/icons.svg"),
+                include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/icons.svg"),
                 &icons[..],
             ),
             (
-                include_str!("../packs/survival-cross/assets/icons.svg"),
+                include_str!("../../../addons/viui-pack-survival-cross/packs/survival-cross/assets/icons.svg"),
                 &icons[..],
             ),
             (
-                include_str!("../packs/ink-blade/assets/radio/logos.svg"),
+                include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/radio/logos.svg"),
                 &logos[..],
             ),
             (
-                include_str!("../packs/survival-cross/assets/radio/logos.svg"),
+                include_str!("../../../addons/viui-pack-survival-cross/packs/survival-cross/assets/radio/logos.svg"),
                 &logos[..],
             ),
         ] {
@@ -761,7 +761,8 @@ pub(crate) mod tests {
     fn one_canvas_reuses_buckets_and_resets_on_reload() {
         let surface = test_overlay();
         let mut cache = SvgAtlasCache::default();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../addons/viui-pack-ink-blade/packs/ink-blade");
         cache.sync_pack(&surface, &dir, 1, None, None);
         assert_eq!((cache.icon_count(), cache.radio_logo_count()), (14, 3));
         for w in [18.0, 24.0, 25.0] {
@@ -793,7 +794,8 @@ pub(crate) mod tests {
     fn shelves_wrap_and_recycle_without_a_second_live_canvas() {
         let surface = test_overlay();
         let mut cache = SvgAtlasCache::default();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/survival-cross");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../addons/viui-pack-survival-cross/packs/survival-cross");
         cache.sync_pack(&surface, &dir, 1, None, None);
         for id in ["star", "diamond", "radio", "armor", "medkit"] {
             assert!(cache.draw_icon(&surface, id, 0., 0., 384., 384., [1.; 4]));

@@ -3628,8 +3628,8 @@ mod tests {
     #[test]
     fn showcase_photo_uses_typed_prompt_and_keeps_save_and_back_physical() {
         let mut rt = LuauRuntime::default();
-        rt.load_pack("viui-showcase", &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/viui-showcase"),
-            1, Some(include_str!("../packs/viui-showcase/ui.luau")));
+        rt.load_pack("viui-showcase", &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/viui-pack-showcase/packs/viui-showcase"),
+            1, Some(include_str!("../../../addons/viui-pack-showcase/packs/viui-showcase/ui.luau")));
         let page = PhotoTelemetrySnapshot {
             active: true,
             prompts: vec![crate::fwui_hooks::PhotoPromptSnapshot {
@@ -3652,8 +3652,8 @@ mod tests {
     #[test]
     fn showcase_standalone_tabs_and_vehicle_commands() {
         let mut rt = LuauRuntime::default();
-        rt.load_pack("viui-showcase", &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/viui-showcase"),
-            1, Some(include_str!("../packs/viui-showcase/ui.luau")));
+        rt.load_pack("viui-showcase", &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/viui-pack-showcase/packs/viui-showcase"),
+            1, Some(include_str!("../../../addons/viui-pack-showcase/packs/viui-showcase/ui.luau")));
         let mut panel = RadioPanel::new(Path::new("."));
         panel.open = true;
         rt.set_frame_widgets(Arc::new(HudLayout::default()), &panel);
@@ -3688,8 +3688,8 @@ mod tests {
     #[test]
     fn showcase_deck_keys_do_not_tune_on_tab_entry() {
         let mut rt = LuauRuntime::default();
-        rt.load_pack("viui-showcase", &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/viui-showcase"),
-            1, Some(include_str!("../packs/viui-showcase/ui.luau")));
+        rt.load_pack("viui-showcase", &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/viui-pack-showcase/packs/viui-showcase"),
+            1, Some(include_str!("../../../addons/viui-pack-showcase/packs/viui-showcase/ui.luau")));
         let mut panel = RadioPanel::new(Path::new("."));
         panel.open = true;
         rt.set_frame_widgets(Arc::new(HudLayout::default()), &panel);
@@ -3725,8 +3725,8 @@ mod tests {
     fn showcase_routes_native_tabs_and_primary_and_yields_unmapped_gestures() {
         use VehicleMenuTab::*;
         let mut rt = LuauRuntime::default();
-        rt.load_pack("viui-showcase", &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/viui-showcase"),
-            1, Some(include_str!("../packs/viui-showcase/ui.luau")));
+        rt.load_pack("viui-showcase", &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/viui-pack-showcase/packs/viui-showcase"),
+            1, Some(include_str!("../../../addons/viui-pack-showcase/packs/viui-showcase/ui.luau")));
         for (tab,x,y,wheel) in [
             (Radio, 460., 125., 0),
             (Vehicle, 620., 125., 0),
@@ -3801,9 +3801,9 @@ mod tests {
         let mut rt = LuauRuntime::default();
         rt.load_pack(
             "viui-showcase",
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/viui-showcase"),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/viui-pack-showcase/packs/viui-showcase"),
             1,
-            Some(include_str!("../packs/viui-showcase/ui.luau")),
+            Some(include_str!("../../../addons/viui-pack-showcase/packs/viui-showcase/ui.luau")),
         );
         assert!(rt.has_radio_hook() && rt.hooks.vehicle_menu, "{:?}", rt.last_error);
         for tab in [Vehicle, Radio, OnDemand, Episodes] {
@@ -4033,7 +4033,7 @@ mod tests {
             ).set_mode(mlua::ChunkMode::Text)
             .exec()
             .unwrap();
-            lua.load(include_str!("../packs/survival-cross/ui.luau")).set_mode(mlua::ChunkMode::Text)
+            lua.load(include_str!("../../../addons/viui-pack-survival-cross/packs/survival-cross/ui.luau")).set_mode(mlua::ChunkMode::Text)
                 .exec()
                 .unwrap();
             lua.load(setup).set_mode(mlua::ChunkMode::Text).exec().unwrap();
@@ -4200,7 +4200,7 @@ mod tests {
                     text(font, x, y, label, ...)
                 end
                 "#,
-                include_str!("../packs/survival-cross/ui.luau"),
+                include_str!("../../../addons/viui-pack-survival-cross/packs/survival-cross/ui.luau"),
                 r#"
                 local render = on_render_wheel
                 function on_render_wheel(ctx)
@@ -4230,7 +4230,7 @@ mod tests {
             let mut rt = LuauRuntime::default();
             rt.load_pack(
                 "survival-cross",
-                &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/survival-cross"),
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons/viui-pack-survival-cross/packs/survival-cross"),
                 1,
                 Some(script),
             );
@@ -5447,22 +5447,8 @@ mod tests {
     // Font metrics affect hit targets. Render the installed pack, including
     // shared assets that are intentionally absent from its source directory.
     fn installed_ink_dir() -> PathBuf {
-        struct TestPacks(PathBuf);
-        impl Drop for TestPacks {
-            fn drop(&mut self) {
-                std::fs::remove_dir_all(&self.0).unwrap();
-            }
-        }
-        thread_local! {
-            static PACKS: TestPacks = {
-                let root = std::env::temp_dir().join(format!(
-                    "viui_ink_{}_{:?}", std::process::id(), std::thread::current().id(),
-                ));
-                crate::theme::PackManager::new(root.clone());
-                TestPacks(root)
-            };
-        }
-        PACKS.with(|packs| packs.0.join("packs/ink-blade"))
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../addons/viui-pack-ink-blade/packs/ink-blade")
     }
 
     fn ink_blade_runtime() -> LuauRuntime {
@@ -5471,7 +5457,7 @@ mod tests {
             "ink-blade",
             &installed_ink_dir(),
             1,
-            Some(include_str!("../packs/ink-blade/ui.luau")),
+            Some(include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/ui.luau")),
         );
         assert!(rt.last_error.is_none(), "err={:?}", rt.last_error);
         rt
@@ -5510,7 +5496,7 @@ mod tests {
                 line(x, y, x2, y2, color, ...)
             end
             "#,
-            include_str!("../packs/ink-blade/ui.luau"),
+            include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/ui.luau"),
             r#"
             local render = on_render_settings
             function on_render_settings(ctx)
@@ -5626,7 +5612,7 @@ mod tests {
                 draw(font, x, y, label, size, color, align)
             end
             "#,
-            include_str!("../packs/ink-blade/ui.luau"),
+            include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/ui.luau"),
             r#"
             local render = on_render_pause
             function on_render_pause(ctx)
@@ -5892,7 +5878,7 @@ mod tests {
                 draw(font, x, y, text, size, color, align)
             end
             "#,
-            include_str!("../packs/ink-blade/ui.luau"),
+            include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/ui.luau"),
             r#"
             local render = on_render_saveload
             function on_render_saveload(ctx)
@@ -6050,7 +6036,7 @@ mod tests {
         let mut rt = LuauRuntime::default();
         let script = format!(
             "local viui = table.clone(viui)\nviui.draw = table.clone(viui.draw)\n{}\n{checks}",
-            include_str!("../packs/ink-blade/ui.luau"),
+            include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/ui.luau"),
         );
         rt.load_pack(
             "ink-blade",
@@ -6240,7 +6226,7 @@ mod tests {
 
     #[test]
     fn ink_blade_standalone_loads_all_nine_hooks_and_instant_game_tab() {
-        let edited = format!("-- user tweak\n{}", include_str!("../packs/ink-blade/ui.luau"));
+        let edited = format!("-- user tweak\n{}", include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/ui.luau"));
         let mut rt = LuauRuntime::default();
         rt.load_pack(
             "ink-blade",
@@ -6340,7 +6326,7 @@ mod tests {
                 draw_text(font, x, y, text, size, color, align)
             end
             "#,
-            include_str!("../packs/ink-blade/ui.luau"),
+            include_str!("../../../addons/viui-pack-ink-blade/packs/ink-blade/ui.luau"),
             r#"
             local render = on_render_help
             function on_render_help(ctx)
@@ -6644,7 +6630,7 @@ mod tests {
             "survival-cross",
             Path::new("/tmp"),
             1,
-            Some(include_str!("../packs/survival-cross/ui.luau")),
+            Some(include_str!("../../../addons/viui-pack-survival-cross/packs/survival-cross/ui.luau")),
         );
         assert!(rt.last_error.is_none(), "err={:?}", rt.last_error);
         assert!(rt.has_wheel_hook());

@@ -11585,8 +11585,11 @@ impl HookBridge {
             snap.bind_selection(1 << fc_idx);
             let slot = &mut snap.slots[fc_idx];
             if is_canonical_ptr(slot.node_ptr) {
-                slot.can_accept = find_row_accept(mem, slot.node_ptr, 0, &mut 0, &|comp| {
-                    accept_gate(mem, comp).computed_stock_gate.then_some(())
+                let node = slot.node_ptr;
+                slot.can_accept = with_fwui_manager(mem, base, |_| {
+                    find_row_accept(mem, node, 0, &mut 0, &|comp| {
+                        accept_gate(mem, comp).computed_stock_gate.then_some(())
+                    })
                 })
                 .is_some();
             }

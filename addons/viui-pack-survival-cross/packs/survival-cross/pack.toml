@@ -1,0 +1,5 @@
+id = "survival-cross"
+name = "Survival Cross (Luau)"
+author = "mraerozz"
+version = "0.2.12"
+description = "Hot-reloadable Luau cross-style weapon/item selector and segmented corner HUD."

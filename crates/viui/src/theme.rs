@@ -465,6 +465,7 @@ impl ThemePack {
         }
     }
 
+    #[cfg(test)]
     pub fn survival_cross() -> Self {
         Self {
             minimap_frame: MinimapFrameConfig {
@@ -502,6 +503,7 @@ impl ThemePack {
         }
     }
 
+    #[cfg(test)]
     pub fn ink_blade() -> Self {
         Self {
             fwui_tint_enabled: false,
@@ -741,28 +743,26 @@ struct ActivePackFile {
 }
 
 pub(crate) const CROSS_FILES: &[(&str, &[u8])] = &[
-    ("NotoSans-Condensed.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-Condensed.ttf")),
-    ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf")),
-    ("pistol.png", include_bytes!("../packs/survival-cross/assets/pistol.png")),
-    ("revolver.png", include_bytes!("../packs/survival-cross/assets/revolver.png")),
-    ("shotgun.png", include_bytes!("../packs/survival-cross/assets/shotgun.png")),
-    ("rifle.png", include_bytes!("../packs/survival-cross/assets/rifle.png")),
-    ("smg.png", include_bytes!("../packs/survival-cross/assets/smg.png")),
-    ("sniper.png", include_bytes!("../packs/survival-cross/assets/sniper.png")),
-    ("explosive.png", include_bytes!("../packs/survival-cross/assets/explosive.png")),
-    ("melee.png", include_bytes!("../packs/survival-cross/assets/melee.png")),
-    ("unarmed.png", include_bytes!("../packs/survival-cross/assets/unarmed.png")),
-    ("equipment.png", include_bytes!("../packs/survival-cross/assets/equipment.png")),
-    ("medkit.png", include_bytes!("../packs/survival-cross/assets/medkit.png")),
-    ("boost.png", include_bytes!("../packs/survival-cross/assets/boost.png")),
-    ("mask.png", include_bytes!("../packs/survival-cross/assets/mask.png")),
-    ("hat.png", include_bytes!("../packs/survival-cross/assets/hat.png")),
-    ("glasses.png", include_bytes!("../packs/survival-cross/assets/glasses.png")),
-    ("outfit.png", include_bytes!("../packs/survival-cross/assets/outfit.png")),
-    ("armor.png", include_bytes!("../packs/survival-cross/assets/armor.png")),
-    ("smokes.png", include_bytes!("../packs/survival-cross/assets/smokes.png")),
-    ("gear.png", include_bytes!("../packs/survival-cross/assets/gear.png")),
-    ("accessory.png", include_bytes!("../packs/survival-cross/assets/accessory.png")),
+    ("pistol.png", include_bytes!("../assets/pistol.png")),
+    ("revolver.png", include_bytes!("../assets/revolver.png")),
+    ("shotgun.png", include_bytes!("../assets/shotgun.png")),
+    ("rifle.png", include_bytes!("../assets/rifle.png")),
+    ("smg.png", include_bytes!("../assets/smg.png")),
+    ("sniper.png", include_bytes!("../assets/sniper.png")),
+    ("explosive.png", include_bytes!("../assets/explosive.png")),
+    ("melee.png", include_bytes!("../assets/melee.png")),
+    ("unarmed.png", include_bytes!("../assets/unarmed.png")),
+    ("equipment.png", include_bytes!("../assets/equipment.png")),
+    ("medkit.png", include_bytes!("../assets/medkit.png")),
+    ("boost.png", include_bytes!("../assets/boost.png")),
+    ("mask.png", include_bytes!("../assets/mask.png")),
+    ("hat.png", include_bytes!("../assets/hat.png")),
+    ("glasses.png", include_bytes!("../assets/glasses.png")),
+    ("outfit.png", include_bytes!("../assets/outfit.png")),
+    ("armor.png", include_bytes!("../assets/armor.png")),
+    ("smokes.png", include_bytes!("../assets/smokes.png")),
+    ("gear.png", include_bytes!("../assets/gear.png")),
+    ("accessory.png", include_bytes!("../assets/accessory.png")),
 ];
 
 /// Manages folder packs under `<data_dir>/packs/` plus plugin-registered pack directories.
@@ -771,6 +771,7 @@ pub struct PackManager {
     extra_dirs: Vec<PathBuf>,
     packs: Vec<LoadedPack>,
     active_index: usize,
+    desired_pack_id: Option<String>,
     mtimes: HashMap<PathBuf, HashMap<PathBuf, SystemTime>>,
     last_reload_error: Option<String>,
     last_watch_poll: Instant,
@@ -784,6 +785,7 @@ impl PackManager {
             extra_dirs: Vec::new(),
             packs: Vec::new(),
             active_index: 0,
+            desired_pack_id: None,
             mtimes: HashMap::new(),
             last_reload_error: None,
             last_watch_poll: Instant::now(),
@@ -798,10 +800,12 @@ impl PackManager {
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             };
         let explicit = mgr.read_active_pack_id();
+        mgr.desired_pack_id = explicit.clone();
         mgr.ensure_builtin_packs();
         let fallback = if fresh { "editorial" } else { "vice-midnight" };
         mgr.scan_all(Some(explicit.as_deref().unwrap_or(fallback)));
         if fresh && mgr.active_pack().manifest.id == "editorial" {
+            mgr.desired_pack_id = Some("editorial".into());
             mgr.write_active_pack_id("editorial");
         }
         mgr
@@ -822,7 +826,8 @@ impl PackManager {
         }
         self.extra_dirs.push(dir);
         let active_id = self.active_pack().manifest.id.clone();
-        self.scan_all(Some(&active_id));
+        let preferred = self.desired_pack_id.clone().unwrap_or(active_id);
+        self.scan_all(Some(&preferred));
         self.generation = self.generation.wrapping_add(1);
         true
     }
@@ -852,6 +857,7 @@ impl PackManager {
         self.active_index = index;
         self.generation = self.generation.wrapping_add(1);
         let id = self.packs[index].manifest.id.clone();
+        self.desired_pack_id = Some(id.clone());
         self.write_active_pack_id(&id);
         true
     }
@@ -907,6 +913,7 @@ impl PackManager {
         }
         self.scan_all(Some(&sanitized));
         self.generation = self.generation.wrapping_add(1);
+        self.desired_pack_id = Some(sanitized.clone());
         self.write_active_pack_id(&sanitized);
         Ok(dir)
     }
@@ -1017,142 +1024,14 @@ impl PackManager {
             };
             let _ = write_pack_dir(&dir, &manifest, &theme, &HudLayout::default());
         }
-
-        // Seed built-in Luau showcase pack (`survival-cross`).
-        let cross_dir = root.join("survival-cross");
-        {
-            let manifest = PackManifest {
-                id: "survival-cross".into(),
-                name: "Survival Cross (Luau)".into(),
-                author: "mraerozz".into(),
-                version: "0.2.12".into(),
-                description: "Hot-reloadable Luau cross-style weapon/item selector showcase.".into(),
-            };
-            if let Err(err) = seed_showcase(
-                &cross_dir,
-                &manifest,
-                &ThemePack::survival_cross(),
-                include_bytes!("../packs/survival-cross/ui.luau"),
-                CROSS_FILES,
-            ) {
-                eprintln!("Failed to seed survival-cross: {err}");
-            }
-        }
-
-        // Seed built-in ink-wash Luau showcase pack (`ink-blade`).
-        let ink_dir = root.join("ink-blade");
-        {
-            let manifest = PackManifest {
-                id: "ink-blade".into(),
-                name: "Ink & Blade (Luau)".into(),
-                author: "mraerozz".into(),
-                version: "0.2.10".into(),
-                description: "Dark ink-wash & torn paper ESC Pause and Settings Luau showcase.".into(),
-            };
-            const INK_FILES: &[(&str, &[u8])] = &[
-                ("NotoSerif-Regular.ttf", include_bytes!("../packs/ink-blade/assets/NotoSerif-Regular.ttf")),
-                ("NotoSans-Condensed.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-Condensed.ttf")),
-                ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf")),
-                ("brush_row.png", include_bytes!("../packs/ink-blade/assets/brush_row.png")),
-                ("brush_row_l.png", include_bytes!("../packs/ink-blade/assets/brush_row_l.png")),
-                ("brush_row_m.png", include_bytes!("../packs/ink-blade/assets/brush_row_m.png")),
-                ("brush_row_r.png", include_bytes!("../packs/ink-blade/assets/brush_row_r.png")),
-                ("brush_tab.png", include_bytes!("../packs/ink-blade/assets/brush_tab.png")),
-                ("icon_tab_frame.png", include_bytes!("../packs/ink-blade/assets/icon_tab_frame.png")),
-                ("ink_mist.png", include_bytes!("../packs/ink-blade/assets/ink_mist.png")),
-                ("ink_seal.png", include_bytes!("../packs/ink-blade/assets/ink_seal.png")),
-                ("ink_emblem.png", include_bytes!("../packs/ink-blade/assets/ink_emblem.png")),
-                ("cat_controls.png", include_bytes!("../packs/ink-blade/assets/cat_controls.png")),
-                ("cat_controller.png", include_bytes!("../packs/ink-blade/assets/cat_controller.png")),
-                ("cat_gameplay.png", include_bytes!("../packs/ink-blade/assets/cat_gameplay.png")),
-                ("cat_display.png", include_bytes!("../packs/ink-blade/assets/cat_display.png")),
-                ("cat_ui.png", include_bytes!("../packs/ink-blade/assets/cat_ui.png")),
-                ("cat_camera.png", include_bytes!("../packs/ink-blade/assets/cat_camera.png")),
-                ("cat_audio.png", include_bytes!("../packs/ink-blade/assets/cat_audio.png")),
-                ("cat_access.png", include_bytes!("../packs/ink-blade/assets/cat_access.png")),
-                ("glyph_mouse_lmb.png", include_bytes!("../packs/ink-blade/assets/glyph_mouse_lmb.png")),
-                ("glyph_mouse_rmb.png", include_bytes!("../packs/ink-blade/assets/glyph_mouse_rmb.png")),
-                ("glyph_mouse_scroll.png", include_bytes!("../packs/ink-blade/assets/glyph_mouse_scroll.png")),
-                ("glyph_mouse_move.png", include_bytes!("../packs/ink-blade/assets/glyph_mouse_move.png")),
-            ];
-            if let Err(err) = seed_showcase(
-                &ink_dir,
-                &manifest,
-                &ThemePack::ink_blade(),
-                include_bytes!("../packs/ink-blade/ui.luau"),
-                INK_FILES,
-            ) {
-                eprintln!("Failed to seed ink-blade: {err}");
-            }
-        }
-
-        // Seed unified all-in-one flagship showcase pack (`viui-showcase`).
-        let showcase_dir = root.join("viui-showcase");
-        {
-            let manifest: PackManifest = toml::from_str(include_str!("../packs/viui-showcase/pack.toml"))
-                .expect("bundled showcase manifest");
-            const SHOWCASE_FILES: &[(&str, &[u8])] = &[
-                ("NotoSerif-Regular.ttf", include_bytes!("../packs/ink-blade/assets/NotoSerif-Regular.ttf")),
-                ("NotoSans-Condensed.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-Condensed.ttf")),
-                ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf")),
-                ("brush_row.png", include_bytes!("../packs/ink-blade/assets/brush_row.png")),
-                ("brush_row_l.png", include_bytes!("../packs/ink-blade/assets/brush_row_l.png")),
-                ("brush_row_m.png", include_bytes!("../packs/ink-blade/assets/brush_row_m.png")),
-                ("brush_row_r.png", include_bytes!("../packs/ink-blade/assets/brush_row_r.png")),
-                ("brush_tab.png", include_bytes!("../packs/ink-blade/assets/brush_tab.png")),
-                ("icon_tab_frame.png", include_bytes!("../packs/ink-blade/assets/icon_tab_frame.png")),
-                ("ink_mist.png", include_bytes!("../packs/ink-blade/assets/ink_mist.png")),
-                ("ink_seal.png", include_bytes!("../packs/ink-blade/assets/ink_seal.png")),
-                ("ink_emblem.png", include_bytes!("../packs/ink-blade/assets/ink_emblem.png")),
-                ("cat_controls.png", include_bytes!("../packs/ink-blade/assets/cat_controls.png")),
-                ("cat_controller.png", include_bytes!("../packs/ink-blade/assets/cat_controller.png")),
-                ("cat_gameplay.png", include_bytes!("../packs/ink-blade/assets/cat_gameplay.png")),
-                ("cat_display.png", include_bytes!("../packs/ink-blade/assets/cat_display.png")),
-                ("cat_ui.png", include_bytes!("../packs/ink-blade/assets/cat_ui.png")),
-                ("cat_camera.png", include_bytes!("../packs/ink-blade/assets/cat_camera.png")),
-                ("cat_audio.png", include_bytes!("../packs/ink-blade/assets/cat_audio.png")),
-                ("cat_access.png", include_bytes!("../packs/ink-blade/assets/cat_access.png")),
-                ("glyph_mouse_lmb.png", include_bytes!("../packs/ink-blade/assets/glyph_mouse_lmb.png")),
-                ("glyph_mouse_rmb.png", include_bytes!("../packs/ink-blade/assets/glyph_mouse_rmb.png")),
-                ("glyph_mouse_scroll.png", include_bytes!("../packs/ink-blade/assets/glyph_mouse_scroll.png")),
-                ("glyph_mouse_move.png", include_bytes!("../packs/ink-blade/assets/glyph_mouse_move.png")),
-                ("pistol.png", include_bytes!("../packs/survival-cross/assets/pistol.png")),
-                ("revolver.png", include_bytes!("../packs/survival-cross/assets/revolver.png")),
-                ("shotgun.png", include_bytes!("../packs/survival-cross/assets/shotgun.png")),
-                ("rifle.png", include_bytes!("../packs/survival-cross/assets/rifle.png")),
-                ("smg.png", include_bytes!("../packs/survival-cross/assets/smg.png")),
-                ("sniper.png", include_bytes!("../packs/survival-cross/assets/sniper.png")),
-                ("explosive.png", include_bytes!("../packs/survival-cross/assets/explosive.png")),
-                ("melee.png", include_bytes!("../packs/survival-cross/assets/melee.png")),
-                ("unarmed.png", include_bytes!("../packs/survival-cross/assets/unarmed.png")),
-                ("equipment.png", include_bytes!("../packs/survival-cross/assets/equipment.png")),
-                ("medkit.png", include_bytes!("../packs/survival-cross/assets/medkit.png")),
-                ("boost.png", include_bytes!("../packs/survival-cross/assets/boost.png")),
-                ("mask.png", include_bytes!("../packs/survival-cross/assets/mask.png")),
-                ("hat.png", include_bytes!("../packs/survival-cross/assets/hat.png")),
-                ("glasses.png", include_bytes!("../packs/survival-cross/assets/glasses.png")),
-                ("outfit.png", include_bytes!("../packs/survival-cross/assets/outfit.png")),
-                ("armor.png", include_bytes!("../packs/survival-cross/assets/armor.png")),
-                ("smokes.png", include_bytes!("../packs/survival-cross/assets/smokes.png")),
-                ("gear.png", include_bytes!("../packs/survival-cross/assets/gear.png")),
-                ("accessory.png", include_bytes!("../packs/survival-cross/assets/accessory.png")),
-            ];
-            if let Err(err) = seed_showcase(
-                &showcase_dir,
-                &manifest,
-                &ThemePack::ink_blade(),
-                include_bytes!("../packs/viui-showcase/ui.luau"),
-                SHOWCASE_FILES,
-            ) {
-                eprintln!("Failed to seed viui-showcase: {err}");
-            }
-        }
     }
 
     fn scan_all(&mut self, preferred_id: Option<&str>) {
         self.last_reload_error = None;
-        let mut dirs = vec![self.packs_root()];
-        dirs.extend(self.extra_dirs.iter().cloned());
+        // Scan plugin/addon pack dirs first so standalone `requires = ["viui"]` addons
+        // cleanly supersede any stale pre-v0.3 seeded copy in `<data_dir>/packs/`.
+        let mut dirs: Vec<PathBuf> = self.extra_dirs.clone();
+        dirs.push(self.packs_root());
 
         let mut loaded = Vec::new();
         for root in dirs {
@@ -1282,12 +1161,14 @@ fn copy_assets(src: &Path, dst: &Path) -> std::io::Result<()> {
 }
 
 // Exact bundled releases only. Even a comment is a local edit.
+#[cfg(test)]
 fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf29ce484222325_u64, |sum, &byte| {
         (sum ^ u64::from(byte)).wrapping_mul(0x100000001b3)
     })
 }
 
+#[cfg(test)]
 fn previous_ink_script(fingerprint: (usize, u64)) -> bool {
     matches!(
         fingerprint,
@@ -1307,6 +1188,7 @@ fn previous_ink_script(fingerprint: (usize, u64)) -> bool {
     )
 }
 
+#[cfg(test)]
 fn previous_showcase_script(fingerprint: (usize, u64)) -> bool {
     matches!(
         fingerprint,
@@ -1323,6 +1205,7 @@ fn previous_showcase_script(fingerprint: (usize, u64)) -> bool {
     )
 }
 
+#[cfg(test)]
 fn previous_survival_script(fingerprint: (usize, u64)) -> bool {
     matches!(
         fingerprint,
@@ -1342,7 +1225,7 @@ fn previous_survival_script(fingerprint: (usize, u64)) -> bool {
     )
 }
 
-const OLD_CROSS_THEME: (usize, u64) = (665, 0x0779e8dce554cccc);
+#[cfg(test)]
 const OLD_INK_ASSETS: &[(&str, (usize, u64))] = &[
     ("brush_row.png", (76572, 0xa49faa9b724b2c66)),
     ("brush_tab.png", (24112, 0x4d1e7b761b1c382c)),
@@ -1354,6 +1237,7 @@ const OLD_INK_ASSETS: &[(&str, (usize, u64))] = &[
     ("ink_seal.png", (1569, 0x0e4844d3bc768f1a)),
 ];
 
+#[cfg(test)]
 const OLD_CROSS_ASSETS: &[(&str, (usize, u64))] = &[
     ("accessory.png", (15468, 0x698cb46cf64dd8d1)),
     ("armor.png", (8328, 0x6006711c09a638f6)),
@@ -1397,6 +1281,7 @@ const OLD_CROSS_ASSETS: &[(&str, (usize, u64))] = &[
     ("unarmed.png", (6786, 0xbc1c7fd32be95eab)),
 ];
 
+#[cfg(test)]
 fn seed_asset(
     path: &Path,
     bytes: &[u8],
@@ -1420,146 +1305,22 @@ fn seed_asset(
     write_atomic(path, bytes)
 }
 
-fn seed_showcase(
-    dir: &Path,
-    manifest: &PackManifest,
-    theme: &ThemePack,
-    script: &[u8],
-    assets: &[(&str, &[u8])],
-) -> Result<(), String> {
-    let pack_path = dir.join("pack.toml");
-    let asset_dir = dir.join("assets");
-    if dir.is_symlink() || pack_path.is_symlink() || asset_dir.is_symlink() {
-        return Ok(());
-    }
-    let mut update_manifest = true;
-    let mut legacy_theme_eligible = true;
-    if pack_path.try_exists().map_err(|e| e.to_string())? {
-        let raw = fs::read_to_string(&pack_path).map_err(|e| e.to_string())?;
-        let installed: PackManifest = toml::from_str(&raw).map_err(|e| e.to_string())?;
-        // Do not downgrade newer releases or take over a different pack.
-        let prior = if manifest.id == "viui-showcase" {
-            matches!(installed.version.as_str(), "0.1.0" | "0.1.1" | "0.1.2" | "0.1.3" | "0.1.4" | "0.1.5" | "0.1.6" | "0.1.7" | "0.1.8" | "0.1.9")
-        } else {
-            matches!(
-                installed.version.as_str(),
-                "0.1.0" | "0.2.0" | "0.2.1" | "0.2.2" | "0.2.3" | "0.2.4" | "0.2.5"
-            ) || (manifest.id == "ink-blade"
-                && matches!(installed.version.as_str(), "0.2.6" | "0.2.7" | "0.2.8" | "0.2.9"))
-                || (manifest.id == "survival-cross" && matches!(installed.version.as_str(), "0.2.6" | "0.2.7" | "0.2.8" | "0.2.9" | "0.2.10" | "0.2.11"))
-        };
-        if installed.id != manifest.id {
-            return Ok(());
-        }
-        if !prior {
-            if installed.version == manifest.version {
-                seed_svg_sheets(dir, &manifest.id)?;
-            }
-            return Ok(());
-        }
-        legacy_theme_eligible = !matches!(installed.version.as_str(), "0.2.5" | "0.2.6" | "0.2.7" | "0.2.8" | "0.2.9" | "0.2.10" | "0.2.11");
-        let mut original = manifest.clone();
-        original.version = installed.version;
-        if manifest.id == "viui-showcase" && matches!(original.version.as_str(), "0.1.0" | "0.1.1" | "0.1.2") {
-            // Before 0.1.3 generated manifests inherited the workspace author.
-            original.author = env!("CARGO_PKG_AUTHORS").into();
-        }
-        update_manifest = raw == toml::to_string_pretty(&original).map_err(|e| e.to_string())?;
-    }
-    fs::create_dir_all(&asset_dir).map_err(|e| e.to_string())?;
-    let theme_path = dir.join("theme.toml");
-    // Match the exact generated file, including the earlier serialization without
-    // a frame section. Deserializing alone would discard comments and unknown keys.
-    let cross = manifest.id == "survival-cross";
-    let mut previous = if cross {
-        ThemePack::vice_midnight()
-    } else {
-        theme.clone()
-    };
-    previous.minimap_frame = MinimapFrameConfig::default();
-    let old = toml::to_string_pretty(&previous).map_err(|e| e.to_string())?;
-    let should_write_theme = if theme_path.is_symlink() {
-        false
-    } else if !theme_path.try_exists().map_err(|e| e.to_string())? {
-        true
-    } else if !legacy_theme_eligible {
-        false
-    } else {
-        // Propagate read errors so a transient failure keeps the upgrade retryable.
-        let raw = fs::read_to_string(&theme_path).map_err(|e| e.to_string())?;
-        (cross && (raw.len(), fnv1a64(raw.as_bytes())) == OLD_CROSS_THEME)
-            || raw == old
-            || old
-                .split_once("\n[minimap_frame]")
-                .is_some_and(|(legacy, _)| raw == legacy)
-    };
-    if should_write_theme {
-        let data = toml::to_string_pretty(theme).map_err(|e| e.to_string())?;
-        write_atomic(&theme_path, data.as_bytes())?;
-    }
-    let layout_path = dir.join("layout.toml");
-    if !layout_path.is_symlink() && !layout_path.try_exists().map_err(|e| e.to_string())? {
-        let data = toml::to_string_pretty(&HudLayout::default()).map_err(|e| e.to_string())?;
-        write_atomic(&layout_path, data.as_bytes())?;
-    }
-    let ui = dir.join("ui.luau");
-    let should_write_ui = if ui.is_symlink() {
-        false
-    } else if !ui.try_exists().map_err(|e| e.to_string())? {
-        true
-    } else if manifest.id == "ink-blade" || manifest.id == "survival-cross" || manifest.id == "viui-showcase" {
-        let bytes = fs::read(&ui).map_err(|e| e.to_string())?;
-        if manifest.id == "ink-blade" {
-            previous_ink_script((bytes.len(), fnv1a64(&bytes)))
-        } else if manifest.id == "viui-showcase" {
-            previous_showcase_script((bytes.len(), fnv1a64(&bytes)))
-        } else {
-            previous_survival_script((bytes.len(), fnv1a64(&bytes)))
-        }
-    } else {
-        false
-    };
-    if should_write_ui {
-        write_atomic(&ui, script)?;
-    }
-    let previous_assets: &[&[(&str, (usize, u64))]] = match manifest.id.as_str() {
-        "ink-blade" => &[OLD_INK_ASSETS],
-        "survival-cross" => &[OLD_CROSS_ASSETS],
-        "viui-showcase" => &[OLD_INK_ASSETS, OLD_CROSS_ASSETS],
-        _ => &[],
-    };
-    for (name, bytes) in assets {
-        let prior = previous_assets
-            .iter()
-            .flat_map(|list| list.iter())
-            .filter(|(file, _)| file == name)
-            .map(|(_, checksum)| *checksum);
-        seed_asset(&asset_dir.join(name), bytes, prior)?;
-    }
-    seed_svg_sheets(dir, &manifest.id)?;
-    if !update_manifest {
-        return Ok(());
-    }
-    // A failed write must leave the upgrade eligible for retry.
-    let data = toml::to_string_pretty(manifest).map_err(|e| e.to_string())?;
-    write_atomic(&pack_path, data.as_bytes())
-}
-
 /// Backfill installed packs without overwriting edited sheets or reseeding PNGs.
+#[cfg(test)]
 fn seed_svg_sheets(dir: &Path, id: &str) -> Result<(), String> {
     let (icons, logos): (&[u8], &[u8]) = match id {
         "ink-blade" => (
-            include_bytes!("../packs/ink-blade/assets/icons.svg"),
-            include_bytes!("../packs/ink-blade/assets/radio/logos.svg"),
+            include_bytes!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/icons.svg"),
+            include_bytes!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/radio/logos.svg"),
         ),
         "survival-cross" => (
-            include_bytes!("../packs/survival-cross/assets/icons.svg"),
-            include_bytes!("../packs/survival-cross/assets/radio/logos.svg"),
+            include_bytes!("../../../addons/viui-pack-survival-cross/packs/survival-cross/assets/icons.svg"),
+            include_bytes!("../../../addons/viui-pack-survival-cross/packs/survival-cross/assets/radio/logos.svg"),
         ),
         // Showcase uses the ink Help reader and the cross pack's radio assets.
         "viui-showcase" => (
-            include_bytes!("../packs/ink-blade/assets/icons.svg"),
-            include_bytes!("../packs/survival-cross/assets/radio/logos.svg"),
+            include_bytes!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/icons.svg"),
+            include_bytes!("../../../addons/viui-pack-survival-cross/packs/survival-cross/assets/radio/logos.svg"),
         ),
         _ => return Ok(()),
     };
@@ -1694,11 +1455,11 @@ mod tests {
     fn pack_assets_must_resolve_to_files_inside_assets() {
         let root = std::env::temp_dir().join(format!("viui_paths_{}", std::process::id()));
         let manager = PackManager::new(root.clone());
-        let dir = manager.packs_root().join("ink-blade");
+        let dir = manager.packs_root().join("editorial");
         let assets = dir.join("assets");
         let outside = dir.join("outside");
         fs::write(&outside, b"outside").unwrap();
-        fs::create_dir(assets.join("nested")).unwrap();
+        fs::create_dir_all(assets.join("nested")).unwrap();
         let file = assets.join("nested/icon");
         fs::write(&file, b"inside").unwrap();
         assert_eq!(resolve_pack_asset_file(&dir, "nested/icon"), Some(file.canonicalize().unwrap()));
@@ -1731,19 +1492,23 @@ mod tests {
 
     #[test]
     fn shared_medium_font_is_installed_and_licensed() {
-        let root = std::env::temp_dir().join(format!("viui_fonts_{}", std::process::id()));
-        let manager = PackManager::new(root.clone());
-        let font = include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf");
-        for pack in ["ink-blade", "survival-cross", "viui-showcase"] {
-            let path = manager.packs_root().join(pack).join("assets/NotoSans-CondensedMedium.ttf");
+        let addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons");
+        let font = include_bytes!("../assets/NotoSans-CondensedMedium.ttf");
+        for (addon, pack) in [
+            ("viui-pack-ink-blade", "ink-blade"),
+            ("viui-pack-survival-cross", "survival-cross"),
+            ("viui-pack-showcase", "viui-showcase"),
+        ] {
+            let path = addons.join(addon).join("packs").join(pack).join("assets/NotoSans-CondensedMedium.ttf");
             assert_eq!(fs::read(path).unwrap().as_slice(), font);
+            let addon_notices = fs::read_to_string(addons.join(addon).join("THIRD-PARTY-NOTICES.md")).unwrap();
+            assert!(addon_notices.contains("SIL OPEN FONT LICENSE"));
         }
         let notices = include_str!("../../../THIRD-PARTY-NOTICES.md");
         for name in ["NotoSans-Condensed.ttf", "NotoSans-CondensedMedium.ttf", "NotoSerif-Regular.ttf"] {
             assert!(notices.contains(name));
         }
         assert!(notices.contains("SIL OPEN FONT LICENSE") && notices.contains("Version 1.1"));
-        fs::remove_dir_all(root).unwrap();
     }
 
     const BARS: [&str; 4] = ["hud_health", "hud_armor", "hud_focus", "hud_stamina"];
@@ -1909,9 +1674,9 @@ version="1""#).unwrap();
     fn showcase_asset_refresh_requires_exact_bytes_and_keeps_edits() {
         let root = std::env::temp_dir().join(format!("viui_assets_{}", std::process::id()));
         fs::create_dir_all(&root).unwrap();
-        let old = include_bytes!("../packs/ink-blade/assets/brush_tab.png");
+        let old = include_bytes!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/brush_tab.png");
         let checksum = (old.len(), fnv1a64(old));
-        let replacement = include_bytes!("../packs/ink-blade/assets/icon_tab_frame.png");
+        let replacement = include_bytes!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/icon_tab_frame.png");
         let path = root.join("icon_tab_frame.png");
         seed_asset(&path, old, std::iter::empty()).unwrap();
         seed_asset(&path, replacement, std::iter::once(checksum)).unwrap();
@@ -1925,31 +1690,8 @@ version="1""#).unwrap();
     }
 
     #[test]
-    fn stereo_upgrade_recognizes_generated_manifest_and_preserves_edited_script() {
-        let root = std::env::temp_dir().join(format!("viui_stereo_{}", std::process::id()));
-        let manager = PackManager::new(root.clone());
-        let dir = manager.packs_root().join("viui-showcase");
-        let current = load_pack_dir(&dir).unwrap().manifest;
-        let mut old = current.clone();
-        old.version = "0.1.2".into();
-        old.author = env!("CARGO_PKG_AUTHORS").into();
-        fs::write(dir.join("pack.toml"), toml::to_string_pretty(&old).unwrap()).unwrap();
-        fs::write(dir.join("ui.luau"), "-- user edits").unwrap();
-        let _updated = PackManager::new(root.clone());
-        assert_eq!(load_pack_dir(&dir).unwrap().manifest, current);
-        let mut prior = current.clone();
-        for version in ["0.1.3", "0.1.4"] {
-            prior.version = version.into();
-            fs::write(dir.join("pack.toml"), toml::to_string_pretty(&prior).unwrap()).unwrap();
-            let _updated = PackManager::new(root.clone());
-            assert_eq!(load_pack_dir(&dir).unwrap().manifest, current);
-        }
-        assert_eq!(fs::read_to_string(dir.join("ui.luau")).unwrap(), "-- user edits");
-    }
-
-    #[test]
     fn showcase_release_fingerprints_are_pack_specific() {
-        let manifest: PackManifest = toml::from_str(include_str!("../packs/viui-showcase/pack.toml")).unwrap();
+        let manifest: PackManifest = toml::from_str(include_str!("../../../addons/viui-pack-showcase/packs/viui-showcase/pack.toml")).unwrap();
         assert_eq!(manifest.version, "0.1.10");
         assert!(previous_showcase_script((141762, 0xef6931ef29c7da4b)));
         assert!(previous_showcase_script((142205, 0xdb891da128214ca9)));
@@ -1962,7 +1704,7 @@ version="1""#).unwrap();
         assert!(!previous_showcase_script((136776, 0x2b5587018bbd6d55)));
         assert!(previous_showcase_script((130820, 0x93b85918cf3973bf)));
         assert!(!previous_showcase_script((130820, 0x93b85918cf3973be)));
-        let script = include_bytes!("../packs/viui-showcase/ui.luau");
+        let script = include_bytes!("../../../addons/viui-pack-showcase/packs/viui-showcase/ui.luau");
         assert!(!previous_showcase_script((script.len(), fnv1a64(script))));
         let ink = (91442, 0x39883c30fd403862);
         let cross = (14646, 0x6bd5f183876a7b07);
@@ -1980,228 +1722,6 @@ version="1""#).unwrap();
         assert_eq!(OLD_CROSS_ASSETS.len(), 40);
         assert!(OLD_CROSS_ASSETS.contains(&("pistol.png", (4575, 0x28d11c0a3449fe35))));
         assert!(OLD_CROSS_ASSETS.contains(&("pistol.png", (6969, 0xc3d7d6e416f7a72d))));
-    }
-
-    #[test]
-    fn showcase_ink_027_and_cross_025_preserve_edits_and_skip_newer_packs() {
-        let root = std::env::temp_dir().join(format!("viui_paper_{}", std::process::id()));
-        let manager = PackManager::new(root.clone());
-        for (id, prior, release, asset) in [
-            ("ink-blade", "0.2.8", "0.2.10", "brush_row.png"),
-            ("survival-cross", "0.2.6", "0.2.12", "pistol.png"),
-        ] {
-            let dir = manager.packs_root().join(id);
-            let fresh = load_pack_dir(&dir).unwrap();
-            assert_eq!(fresh.manifest.version, release);
-            let manifest = dir.join("pack.toml");
-            let theme = dir.join("theme.toml");
-            let script = dir.join("ui.luau");
-            let png = dir.join("assets").join(asset);
-            let bundled = fs::read(&png).unwrap();
-            let mut older = fresh.manifest.clone();
-            older.version = prior.into();
-            let raw = toml::to_string_pretty(&older).unwrap();
-            fs::write(&manifest, &raw).unwrap();
-            fs::rename(&script, dir.join("saved.luau")).unwrap();
-            fs::rename(&png, dir.join("saved.png")).unwrap();
-            manager.ensure_builtin_packs();
-            let upgraded = load_pack_dir(&dir).unwrap();
-            assert_eq!(upgraded.manifest, fresh.manifest);
-            assert_eq!(upgraded.script_source, fresh.script_source);
-            assert_eq!(fs::read(&png).unwrap(), bundled);
-
-            let custom_theme = format!("# custom\n{}", fs::read_to_string(&theme).unwrap());
-            fs::write(&theme, &custom_theme).unwrap();
-            fs::write(&script, "-- custom").unwrap();
-            fs::write(&png, b"custom").unwrap();
-            for comments in ["", "# custom\n"] {
-                let installed = format!("{comments}{raw}");
-                fs::write(&manifest, &installed).unwrap();
-                manager.ensure_builtin_packs();
-                if comments.is_empty() {
-                    assert_eq!(load_pack_dir(&dir).unwrap().manifest, fresh.manifest);
-                } else {
-                    assert_eq!(fs::read_to_string(&manifest).unwrap(), installed);
-                }
-                assert_eq!(fs::read_to_string(&theme).unwrap(), custom_theme);
-                assert_eq!(fs::read_to_string(&script).unwrap(), "-- custom");
-                assert_eq!(fs::read(&png).unwrap(), b"custom");
-            }
-
-            older.version = "0.3.0".into();
-            let future = toml::to_string_pretty(&older).unwrap();
-            fs::write(&manifest, &future).unwrap();
-            fs::rename(&script, dir.join("local.luau")).unwrap();
-            fs::rename(dir.join("assets"), dir.join("local-assets")).unwrap();
-            manager.ensure_builtin_packs();
-            assert_eq!(fs::read_to_string(&manifest).unwrap(), future);
-            assert!(!script.exists() && !dir.join("assets").exists());
-            assert_eq!(fs::read_to_string(&theme).unwrap(), custom_theme);
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn ink_025_migration_is_scoped_and_preserves_edited_scripts() {
-        assert!(previous_ink_script((86749, 0x971c88b8113ab8f6)));
-        assert!(!previous_ink_script((86749, 0x971c88b8113ab8f7)));
-        assert!(previous_ink_script((91372, 0xcf00e8ddf8d88821)));
-        assert!(!previous_ink_script((91372, 0xcf00e8ddf8d88822)));
-        let root = std::env::temp_dir().join(format!("viui_ink_026_{}", std::process::id()));
-        let manager = PackManager::new(root.clone());
-        let cross = manager.packs_root().join("survival-cross");
-        let ink = manager.packs_root().join("ink-blade");
-        let current = load_pack_dir(&ink).unwrap();
-        let mut prior = current.manifest.clone();
-        assert_eq!(current.manifest.version, "0.2.10");
-        assert_eq!(load_pack_dir(&cross).unwrap().manifest.version, "0.2.12");
-        let cross_manifest = fs::read(cross.join("pack.toml")).unwrap();
-        // Missing files would be reseeded if the shared migration ran for this version.
-        fs::rename(cross.join("ui.luau"), cross.join("saved.luau")).unwrap();
-        let ui = ink.join("ui.luau");
-        let bundled = include_bytes!("../packs/ink-blade/ui.luau");
-        for (version, edited) in [("0.2.5", false), ("0.2.5", true), ("0.2.6", false), ("0.2.6", true)] {
-            prior.version = version.into();
-            write_pack_dir(&ink, &prior, &current.theme, &current.layout).unwrap();
-            if edited {
-                fs::write(&ui, "-- my script").unwrap();
-            } else {
-                fs::rename(&ui, ink.join("saved.luau")).unwrap();
-            }
-            manager.ensure_builtin_packs();
-            assert_eq!(load_pack_dir(&ink).unwrap().manifest, current.manifest);
-            let expected: &[u8] = if edited { b"-- my script" } else { bundled };
-            assert_eq!(fs::read(&ui).unwrap(), expected);
-            assert_eq!(fs::read(cross.join("pack.toml")).unwrap(), cross_manifest);
-            assert!(!cross.join("ui.luau").exists());
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn showcase_wave_a_upgrade_preserves_comments_and_retries_failed_asset_reads() {
-        let root = std::env::temp_dir().join(format!("viui_wave_a_{}", std::process::id()));
-        let manager = PackManager::new(root.clone());
-        let cross = manager.packs_root().join("survival-cross");
-        let current = load_pack_dir(&cross).unwrap();
-        assert_eq!(current.manifest.version, "0.2.12");
-        let old = ThemePack {
-            minimap_frame: current.theme.minimap_frame.clone(),
-            ..ThemePack::vice_midnight()
-        };
-        let raw = toml::to_string_pretty(&old).unwrap();
-        assert_eq!((raw.len(), fnv1a64(raw.as_bytes())), OLD_CROSS_THEME);
-        let mut manifest = current.manifest.clone();
-        manifest.version = "0.2.4".into();
-        for comment in ["", "# retained\n"] {
-            write_pack_dir(&cross, &manifest, &old, &current.layout).unwrap();
-            let path = cross.join("theme.toml");
-            let installed = format!("{comment}{raw}");
-            fs::write(&path, &installed).unwrap();
-            manager.ensure_builtin_packs();
-            let upgraded = load_pack_dir(&cross).unwrap();
-            assert_eq!(upgraded.manifest, current.manifest);
-            if comment.is_empty() {
-                assert_eq!(upgraded.theme, current.theme);
-            } else {
-                assert_eq!(fs::read_to_string(path).unwrap(), installed);
-            }
-        }
-
-        let ink = manager.packs_root().join("ink-blade");
-        let current = load_pack_dir(&ink).unwrap();
-        assert_eq!(current.manifest.version, "0.2.10");
-        let mut manifest = current.manifest.clone();
-        manifest.version = "0.2.5".into();
-        write_pack_dir(&ink, &manifest, &current.theme, &current.layout).unwrap();
-        let path = ink.join("assets/ink_mist.png");
-        fs::rename(&path, ink.join("original.png")).unwrap();
-        fs::create_dir(&path).unwrap();
-        let result = seed_showcase(
-            &ink,
-            &current.manifest,
-            &current.theme,
-            include_bytes!("../packs/ink-blade/ui.luau"),
-            &[(
-                "ink_mist.png",
-                include_bytes!("../packs/ink-blade/assets/ink_mist.png"),
-            )],
-        );
-        assert!(result.unwrap_err().contains("ink_mist.png"));
-        assert_eq!(load_pack_dir(&ink).unwrap().manifest, manifest);
-        fs::rename(&path, ink.join("unreadable")).unwrap();
-        for (name, _) in OLD_INK_ASSETS {
-            fs::write(ink.join("assets").join(name), b"local art").unwrap();
-        }
-        manager.ensure_builtin_packs();
-        assert_eq!(load_pack_dir(&ink).unwrap().manifest, current.manifest);
-        for (name, _) in OLD_INK_ASSETS {
-            assert_eq!(fs::read(ink.join("assets").join(name)).unwrap(), b"local art");
-        }
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn showcase_upgrade_refreshes_generated_files_and_preserves_user_edits() {
-        let root = std::env::temp_dir().join(format!("viui_upgrade_{}", std::process::id()));
-        let manager = PackManager::new(root.clone());
-        for (id, version, current) in [
-            ("ink-blade", "0.2.2", ThemePack::ink_blade()),
-            ("survival-cross", "0.2.3", ThemePack::survival_cross()),
-        ] {
-            let dir = manager.packs_root().join(id);
-            let fresh = load_pack_dir(&dir).unwrap();
-            assert_eq!(fresh.theme, current);
-            let mut manifest = fresh.manifest.clone();
-            manifest.version = version.into();
-            let previous = if id == "survival-cross" {
-                ThemePack::vice_midnight()
-            } else {
-                ThemePack { minimap_frame: Default::default(), ..current.clone() }
-            };
-            let layout = HudLayout {
-                snap_enabled: false,
-                ..Default::default()
-            };
-            let ui = dir.join("ui.luau");
-            let theme_path = dir.join("theme.toml");
-            let layout_path = dir.join("layout.toml");
-            for legacy in [true, false] {
-                write_pack_dir(&dir, &manifest, &previous, &layout).unwrap();
-                if legacy {
-                    let raw = toml::to_string_pretty(&previous).unwrap();
-                    let before_frame = raw.split_once("\n\n[minimap_frame]").unwrap().0;
-                    fs::write(&theme_path, format!("{before_frame}\n")).unwrap();
-                }
-                fs::rename(&ui, dir.join(format!("old-{legacy}.luau"))).unwrap();
-                manager.ensure_builtin_packs();
-                let upgraded = load_pack_dir(&dir).unwrap();
-                assert_eq!(upgraded.manifest, fresh.manifest);
-                assert_eq!(upgraded.theme, current);
-                assert_eq!(upgraded.layout, layout);
-                assert_eq!(upgraded.script_source, fresh.script_source);
-                if id == "ink-blade" {
-                    assert!(upgraded.script_source.unwrap().contains("p.activity"));
-                }
-            }
-
-            let custom = ThemePack {
-                corner_radius: 17.0,
-                ..previous
-            };
-            write_pack_dir(&dir, &manifest, &custom, &layout).unwrap();
-            let theme_bytes = format!("# custom\n{}", fs::read_to_string(&theme_path).unwrap());
-            let layout_bytes = format!("# custom\n{}", fs::read_to_string(&layout_path).unwrap());
-            fs::write(&theme_path, &theme_bytes).unwrap();
-            fs::write(&layout_path, &layout_bytes).unwrap();
-            fs::write(&ui, "-- edited locally").unwrap();
-            manager.ensure_builtin_packs();
-            assert_eq!(fs::read_to_string(&theme_path).unwrap(), theme_bytes);
-            assert_eq!(fs::read_to_string(&layout_path).unwrap(), layout_bytes);
-            assert_eq!(fs::read_to_string(&ui).unwrap(), "-- edited locally");
-            assert_eq!(load_pack_dir(&dir).unwrap().manifest, fresh.manifest);
-        }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2321,8 +1841,7 @@ version="1""#).unwrap();
         let mut mgr = PackManager::new(root.clone());
         assert_eq!(mgr.active_pack().manifest.id, "editorial");
         assert_eq!(PackManager::new(root.clone()).active_pack().manifest.id, "editorial");
-        for id in ["vice-midnight", "vice-amber", "vice-crimson", "stock", "ink-blade",
-                   "survival-cross", "viui-showcase", "editorial", "stock"] {
+        for id in ["vice-midnight", "vice-amber", "vice-crimson", "stock", "editorial", "stock"] {
             let index = mgr.packs().iter().position(|p| p.manifest.id == id).unwrap();
             assert!(mgr.select_pack(index));
             assert_eq!(mgr.active_pack().manifest.id, id);
@@ -2482,11 +2001,17 @@ version = "1""#).unwrap();
         let root = std::env::temp_dir().join(format!("viui_svg_theme_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let mut mgr = PackManager::new(root.clone());
-        for id in ["ink-blade", "survival-cross", "viui-showcase"] {
-            let assets = mgr.packs_root().join(id).join("assets");
-            assert!(assets.join("icons.svg").is_file());
-            assert!(assets.join("radio/logos.svg").is_file());
+        let src_ink = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../addons/viui-pack-ink-blade/packs/ink-blade");
+        let dst_ink = mgr.packs_root().join("ink-blade");
+        fs::create_dir_all(dst_ink.join("assets/radio")).unwrap();
+        for f in ["pack.toml", "theme.toml", "ui.luau"] {
+            fs::copy(src_ink.join(f), dst_ink.join(f)).unwrap();
         }
+        for f in ["icons.svg", "ink_seal.png", "radio/logos.svg"] {
+            fs::copy(src_ink.join("assets").join(f), dst_ink.join("assets").join(f)).unwrap();
+        }
+        mgr.reload_all();
         let ink = mgr
             .packs()
             .iter()
@@ -2496,8 +2021,9 @@ version = "1""#).unwrap();
         let assets = mgr.active_pack().dir.join("assets");
         fs::write(assets.join("icons.svg"), "<svg/>").unwrap();
         fs::remove_file(assets.join("radio/logos.svg")).unwrap();
-        mgr.ensure_builtin_packs();
+        seed_svg_sheets(&dst_ink, "ink-blade").unwrap();
         assert_eq!(fs::read_to_string(assets.join("icons.svg")).unwrap(), "<svg/>");
+        assert!(assets.join("radio/logos.svg").is_file());
         let copy = mgr.export_active_as("copy", "Copy").unwrap();
         for rel in ["icons.svg", "radio/logos.svg", "ink_seal.png"] {
             assert_eq!(
@@ -2543,5 +2069,70 @@ version = "1""#).unwrap();
             s = s.next();
         }
         assert_eq!(s, WantedIconStyle::Stars);
+    }
+
+    #[test]
+    fn late_addon_registration_activates_saved_pack_and_overrides_stale_copy() {
+        let root = std::env::temp_dir().join(format!("viui_addon_override_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        let stale_dir = data_dir.join("packs/my-addon");
+        let addon_root = root.join("addon_packs");
+        let addon_dir = addon_root.join("my-addon");
+        fs::create_dir_all(&stale_dir).unwrap();
+        fs::create_dir_all(&addon_dir).unwrap();
+        fs::write(data_dir.join("active_pack.toml"), "active_pack = \"my-addon\"\n").unwrap();
+        write_pack_dir(
+            &stale_dir,
+            &PackManifest {
+                id: "my-addon".into(),
+                name: "Stale Copy".into(),
+                author: "old".into(),
+                version: "0.1.0".into(),
+                description: "stale".into(),
+            },
+            &ThemePack::stock(),
+            &HudLayout::default(),
+        )
+        .unwrap();
+        write_pack_dir(
+            &addon_dir,
+            &PackManifest {
+                id: "my-addon".into(),
+                name: "Fresh Addon".into(),
+                author: "new".into(),
+                version: "0.3.0".into(),
+                description: "addon".into(),
+            },
+            &ThemePack::editorial(),
+            &HudLayout::default(),
+        )
+        .unwrap();
+
+        let mut mgr = PackManager::new(data_dir);
+        assert_eq!(mgr.active_pack().manifest.version, "0.1.0");
+        assert!(mgr.add_search_dir(addon_root));
+        assert_eq!(mgr.active_pack().manifest.id, "my-addon");
+        assert_eq!(mgr.active_pack().manifest.name, "Fresh Addon");
+        assert_eq!(mgr.active_pack().manifest.version, "0.3.0");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn all_addon_packs_load_with_theme_and_script() {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons");
+        for (addon, id, accent, frame) in [
+            ("viui-pack-ink-blade", "ink-blade", "#DCD9D0FF", MinimapFrameStyle::VignetteMask),
+            ("viui-pack-showcase", "viui-showcase", "#DCD9D0FF", MinimapFrameStyle::VignetteMask),
+            ("viui-pack-survival-cross", "survival-cross", "#C8D4CEFF", MinimapFrameStyle::Brackets),
+            ("viui-pack-template", "my-pack", "#4BC4D5", MinimapFrameStyle::None),
+        ] {
+            let dir = base.join(addon).join("packs").join(id);
+            let loaded = load_pack_dir(&dir).unwrap_or_else(|e| panic!("load {addon}: {e}"));
+            assert_eq!(loaded.manifest.id, id);
+            assert_eq!(loaded.theme.accent, accent, "{addon} accent mismatch");
+            assert_eq!(loaded.theme.minimap_frame.style, frame, "{addon} minimap frame mismatch");
+            assert!(loaded.script_source.as_deref().is_some_and(|s| !s.is_empty()), "{addon} missing ui.luau");
+        }
     }
 }

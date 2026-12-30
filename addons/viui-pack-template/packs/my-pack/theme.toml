@@ -1,0 +1,11 @@
+name = "Starter Coastal"
+accent = "#4BC4D5"
+surface_bg = "#111110E8"
+surface_alt = "#1C1B19F0"
+surface_border = "#3A3835CC"
+text_primary = "#EFECE6FF"
+text_muted = "#B6B1A8FF"
+danger = "#D95F4FFF"
+success = "#6EBA8CFF"
+corner_radius = 2.0
+hud_widget_backgrounds = false

@@ -1,0 +1,17 @@
+[package]
+name = "viui-pack-ink-blade"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Dark ink-wash and torn-paper Pause, Settings, Help, Save/Load, Alert, and Photo Studio addon pack for VIUI."
+
+[lib]
+name = "viui_pack_ink_blade"
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "../../vendor/pengvin-mod" }
+
+[lints]
+workspace = true

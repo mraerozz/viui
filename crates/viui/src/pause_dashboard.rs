@@ -1198,7 +1198,9 @@ fn pause_columns_drawers_and_all_pack_pages_stay_in_bounds() {
 fn pause_routes_game_and_paginated_pack_clicks_without_replaying_enter() {
     let root = std::env::temp_dir().join(format!("viui_pause_tools_{}", std::process::id()));
     let mut packs = PackManager::new(root);
-    packs.export_active_as("z-extra", "Extra").unwrap();
+    for extra in ["b-pack", "c-pack", "d-pack", "z-extra"] {
+        packs.export_active_as(extra, extra).unwrap();
+    }
     let index = packs
         .packs()
         .iter()

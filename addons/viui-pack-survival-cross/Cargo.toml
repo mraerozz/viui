@@ -1,0 +1,17 @@
+[package]
+name = "viui-pack-survival-cross"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Minimalist shoulder-anchored cross weapon/item selector and segmented corner HUD addon pack for VIUI."
+
+[lib]
+name = "viui_pack_survival_cross"
+crate-type = ["cdylib"]
+
+[dependencies]
+pengvin-mod = { path = "../../vendor/pengvin-mod" }
+
+[lints]
+workspace = true

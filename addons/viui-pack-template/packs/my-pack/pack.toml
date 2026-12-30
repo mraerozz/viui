@@ -1,0 +1,5 @@
+id = "my-pack"
+name = "My Custom Pack (Template)"
+author = "your-name"
+version = "0.1.0"
+description = "Starter hot-reloadable Luau pack demonstrating custom HUD and Pause hooks."

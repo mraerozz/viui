@@ -681,7 +681,8 @@ mod tests {
     #[test]
     fn seek_midpoint_tracks_logo_inset_and_original_layout() {
         let surface = crate::svg_atlas::tests::test_overlay();
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../addons/viui-pack-ink-blade/packs/ink-blade");
         let mut atlas = SvgAtlasCache::default();
         let layout = HudLayout::default();
         let panel_rect = Rect::from_array(
