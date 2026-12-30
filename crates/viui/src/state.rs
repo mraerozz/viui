@@ -116,7 +116,6 @@ const H_IS_SCREEN_FADED_OUT: u64 = 0x20D0_07B8_0AB8_D37F;
 const H_IS_CUTSCENE_PLAYING: u64 = 0x5729_0336_25ED_A6F2;
 const H_IS_GAMEPLAY_CAM_RENDERING: u64 = 0xB7CB_1BED_799F_158E;
 const H_IS_PED_SPRINTING: u64 = 0xD3F0_3E97_A81B_A832;
-const H_IS_PED_RUNNING: u64 = 0xE890_D75D_3AD7_9003;
 const H_INVENTORY_GET_INVENTORY_ID_FROM_PED: u64 = 0x5C09_919C_EC2D_CB5D;
 const H_INVENTORY_GET_INVENTORY_ID_FROM_VEHICLE: u64 = 0xE428_1958_371D_FEEC;
 const H_INVENTORY_CAN_VEHICLE_HAVE_INVENTORY: u64 = 0x3BA6_786D_32DA_C86E;
@@ -762,6 +761,7 @@ struct MeterSample {
     health: i32,
     max_health: i32,
     armor: f32,
+    focus_meter: f32,
     focus_active: bool,
     sprinting: bool,
     // None means native alpha is suppressed or otherwise unavailable.
@@ -771,15 +771,23 @@ struct MeterSample {
 #[derive(Clone, Copy, Default)]
 struct MeterVisibility {
     previous: Option<MeterSample>,
-    vitals_reveal_until: Option<Instant>,
+    health_reveal_until: Option<Instant>,
+    armor_reveal_until: Option<Instant>,
+    focus_reveal_until: Option<Instant>,
     stamina_reveal_until: Option<Instant>,
     last_reason: Option<&'static str>,
+    show_health: bool,
+    show_armor: bool,
+    show_focus: bool,
     show_vitals: bool,
     show_stamina: bool,
 }
 
 impl MeterVisibility {
     fn next(mut self, now: Instant, gameplay_active: bool, sample: MeterSample) -> Self {
+        self.show_health = false;
+        self.show_armor = false;
+        self.show_focus = false;
         self.show_vitals = false;
         self.show_stamina = false;
         if !gameplay_active {
@@ -791,28 +799,54 @@ impl MeterVisibility {
 
         // The first active sample establishes a baseline without flashing vitals.
         if let Some(prev) = self.previous.replace(sample) {
-            let reason = if sample.health != prev.health {
-                Some("health_delta")
-            } else if (sample.armor - prev.armor).abs() > 0.25 {
-                Some("armor_delta")
-            } else if sample.focus_active {
-                Some("focus_active")
-            } else if sample.health < sample.max_health {
-                Some("health_low")
-            } else if prev.native_visible == Some(false) && sample.native_visible == Some(true) {
-                Some("native_edge")
+            let native_edge = prev.native_visible == Some(false) && sample.native_visible == Some(true);
+            let health_ratio = if sample.max_health > 0 {
+                sample.health as f32 / sample.max_health as f32
             } else {
-                None
+                1.0
             };
-            if reason.is_some() {
-                self.last_reason = reason;
-                self.vitals_reveal_until = Some(now + Duration::from_secs(4));
+
+            // Health: reveal on delta (4s), stay on only when genuinely low (<50%), or on native reveal edge.
+            if sample.health != prev.health {
+                self.last_reason = Some("health_delta");
+                self.health_reveal_until = Some(now + Duration::from_secs(4));
+            } else if health_ratio < 0.50 {
+                self.last_reason = Some("health_low");
+                self.health_reveal_until = Some(now + Duration::from_secs(4));
+            } else if native_edge {
+                self.last_reason = Some("native_edge");
+                self.health_reveal_until = Some(now + Duration::from_secs(4));
             }
+
+            // Armor: reveal on armor delta (incl. break to 0), on HP loss while wearing armor,
+            // or on native reveal edge ONLY when armor is actually equipped (> 0.5).
+            if (sample.armor - prev.armor).abs() > 0.25 {
+                self.last_reason = Some("armor_delta");
+                self.armor_reveal_until = Some(now + Duration::from_secs(4));
+            } else if (sample.health < prev.health || native_edge) && sample.armor > 0.5 {
+                self.armor_reveal_until = Some(now + Duration::from_secs(4));
+            }
+
+            // Focus: reveal while active (+3s tail), on meter delta (>0.5), or on native edge when non-empty.
+            if sample.focus_active {
+                self.last_reason = Some("focus_active");
+                self.focus_reveal_until = Some(now + Duration::from_secs(3));
+            } else if (sample.focus_meter - prev.focus_meter).abs() > 0.5 {
+                self.last_reason = Some("focus_delta");
+                self.focus_reveal_until = Some(now + Duration::from_secs(3));
+            } else if native_edge && sample.focus_meter > 0.5 {
+                self.focus_reveal_until = Some(now + Duration::from_secs(4));
+            }
+
             if prev.sprinting && !sample.sprinting {
                 self.stamina_reveal_until = Some(now + Duration::from_secs(2));
             }
         }
-        self.show_vitals = self.vitals_reveal_until.is_some_and(|until| now < until);
+        self.show_health = self.health_reveal_until.is_some_and(|until| now < until);
+        self.show_armor = self.armor_reveal_until.is_some_and(|until| now < until);
+        self.show_focus = sample.focus_active
+            || self.focus_reveal_until.is_some_and(|until| now < until);
+        self.show_vitals = self.show_health || self.show_armor || self.show_focus;
         self.show_stamina = sample.sprinting
             || self.stamina_reveal_until.is_some_and(|until| now < until);
         self
@@ -829,6 +863,9 @@ pub struct HudTelemetrySnapshot {
     pub guard_cutscene: bool,
     pub guard_gameplay_cam: bool,
     pub is_sprinting: bool,
+    pub show_health_dynamic: bool,
+    pub show_armor_dynamic: bool,
+    pub show_focus_dynamic: bool,
     pub show_vitals_dynamic: bool,
     pub vitals_reveal_reason: &'static str,
     pub show_stamina_bar: bool,
@@ -3574,12 +3611,11 @@ impl GameStateProvider {
             0
         };
 
-        let is_running = natives.exists(H_IS_PED_RUNNING)
-            && call_bool(natives, H_IS_PED_RUNNING, &[ped[0], ped[1]]);
         let is_sprinting_native = natives.exists(H_IS_PED_SPRINTING)
             && call_bool(natives, H_IS_PED_SPRINTING, &[ped[0], ped[1]]);
+        // Do not trigger STM during casual jogging at full stamina.
         let is_sprinting =
-            is_sprinting_native || is_running || stamina + 0.5 < max_stamina;
+            is_sprinting_native || (max_stamina > 0.0 && stamina + 1.5 < max_stamina);
 
         let now = Instant::now();
         if !self.hud_prev_initialized && gameplay_active {
@@ -3612,6 +3648,7 @@ impl GameStateProvider {
                 health,
                 max_health,
                 armor,
+                focus_meter,
                 focus_active,
                 sprinting: is_sprinting,
                 native_visible: native_vitals_vis,
@@ -3687,6 +3724,9 @@ impl GameStateProvider {
             guard_cutscene: cutscene,
             guard_gameplay_cam: gameplay_cam,
             is_sprinting,
+            show_health_dynamic: self.meters.show_health,
+            show_armor_dynamic: self.meters.show_armor,
+            show_focus_dynamic: self.meters.show_focus,
             show_vitals_dynamic: self.meters.show_vitals,
             vitals_reveal_reason: self.meters.last_reason.unwrap_or("none"),
             show_stamina_bar: self.meters.show_stamina,
@@ -5239,11 +5279,13 @@ mod tests {
             health: 100,
             max_health: 100,
             armor: 0.0,
+            focus_meter: 0.0,
             focus_active: false,
             sprinting: false,
             native_visible: Some(false),
         };
-        const HURT: MeterSample = MeterSample { health: 75, ..IDLE };
+        const HURT: MeterSample = MeterSample { health: 40, ..IDLE };
+        const SCRATCHED: MeterSample = MeterSample { health: 99, ..IDLE };
         const SPRINT: MeterSample = MeterSample {
             sprinting: true,
             ..IDLE
@@ -5256,19 +5298,30 @@ mod tests {
         #[test]
         fn silent_baseline() {
             let state = baseline(Instant::now());
+            assert!(!state.show_health && !state.show_armor && !state.show_focus);
             assert!(!state.show_vitals && !state.show_stamina);
             assert_eq!(state.last_reason, None);
         }
 
         #[test]
-        fn damage_reveals_immediately() {
+        fn damage_reveals_only_health_and_low_stays_visible() {
             let now = Instant::now();
             let hurt = baseline(now).next(now, true, HURT);
+            assert!(hurt.show_health && !hurt.show_armor && !hurt.show_focus);
             assert!(hurt.show_vitals && !hurt.show_stamina);
             assert_eq!(hurt.last_reason, Some("health_delta"));
             let low = hurt.next(now + Duration::from_secs(5), true, HURT);
-            assert!(low.show_vitals);
+            assert!(low.show_health && !low.show_armor && !low.show_focus);
             assert_eq!(low.last_reason, Some("health_low"));
+        }
+
+        #[test]
+        fn minor_missing_health_hides_after_four_seconds() {
+            let now = Instant::now();
+            let scratched = baseline(now).next(now, true, SCRATCHED);
+            assert!(scratched.show_health && !scratched.show_armor && !scratched.show_focus);
+            let later = scratched.next(now + Duration::from_secs(5), true, SCRATCHED);
+            assert!(!later.show_health && !later.show_vitals);
         }
 
         #[test]
@@ -5280,7 +5333,7 @@ mod tests {
                     .next(now + Duration::from_secs(1), true, IDLE);
             assert!(
                 full.next(now + Duration::from_millis(4999), true, IDLE)
-                    .show_vitals
+                    .show_health
             );
             assert!(
                 !full
@@ -5290,7 +5343,7 @@ mod tests {
         }
 
         #[test]
-        fn native_visibility_requires_an_unsuppressed_edge() {
+        fn native_visibility_requires_unsuppressed_edge_and_hides_empty_armor_and_focus() {
             let now = Instant::now();
             let visible = MeterSample {
                 native_visible: Some(true),
@@ -5308,11 +5361,12 @@ mod tests {
                     .show_vitals
             );
             let mut state = idle.next(now, true, visible);
-            assert!(state.show_vitals);
+            assert!(state.show_health && !state.show_armor && !state.show_focus);
             assert_eq!(state.last_reason, Some("native_edge"));
             for i in 1..=60 {
                 state = state.next(now + Duration::from_millis(i * 100), true, visible);
-                assert_eq!(state.show_vitals, i < 40);
+                assert_eq!(state.show_health, i < 40);
+                assert!(!state.show_armor && !state.show_focus);
             }
         }
 
@@ -5343,43 +5397,46 @@ mod tests {
         }
 
         #[test]
-        fn suspension_hides_both() {
+        fn suspension_hides_all() {
             let now = Instant::now();
             let sample = MeterSample {
                 sprinting: true,
                 ..HURT
             };
             let active = baseline(now).next(now, true, sample);
-            assert!(active.show_vitals && active.show_stamina);
+            assert!(active.show_health && active.show_stamina);
             let paused = active.next(now, false, sample);
             assert!(!paused.show_vitals && !paused.show_stamina);
         }
 
         #[test]
-        fn polling_does_not_renew_deadlines() {
+        fn polling_does_not_renew_deadlines_and_meters_stay_independent() {
             let now = Instant::now();
-            let armor = MeterSample {
+            let armor_tiny = MeterSample {
                 armor: 0.25,
                 ..IDLE
             };
-            let small = baseline(now).next(now, true, armor);
+            let small = baseline(now).next(now, true, armor_tiny);
             assert!(!small.show_vitals);
-            let armor = MeterSample { armor: 1.0, ..IDLE };
+            let armor = MeterSample { armor: 50.0, ..IDLE };
             let changed = small.next(now, true, armor);
+            assert!(changed.show_armor && !changed.show_health && !changed.show_focus);
             assert_eq!(changed.last_reason, Some("armor_delta"));
             let mut state = changed.next(
                 now,
                 true,
                 MeterSample {
                     focus_active: true,
+                    focus_meter: 80.0,
                     ..armor
                 },
             );
+            assert!(state.show_focus && state.show_armor && !state.show_health);
             assert_eq!(state.last_reason, Some("focus_active"));
-            let deadline = state.vitals_reveal_until;
+            let arm_deadline = state.armor_reveal_until;
             for i in 1..=60 {
-                state = state.next(now + Duration::from_millis(i * 150), true, armor);
-                assert_eq!(state.vitals_reveal_until, deadline);
+                state = state.next(now + Duration::from_millis(i * 150), true, MeterSample { focus_meter: 80.0, ..armor });
+                assert_eq!(state.armor_reveal_until, arm_deadline);
                 assert!(!state.show_stamina);
             }
             assert!(!state.show_vitals);

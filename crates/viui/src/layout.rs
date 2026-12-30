@@ -114,8 +114,9 @@ const VITALS: [(&str, &str); 4] = [
 ];
 
 fn vital_box(row: usize) -> [f32; 4] {
-    // Clear the feed's 68px minimum even on a 360px surface. Radar begins at 0.72.
-    [0.022, 0.667 + row as f32 * 0.013, 0.175, 0.0115]
+    // Sit flush to the right of the minimap, bottom-aligned so vehicle/street banners above
+    // the radar never collide with dynamic vital bars.
+    [0.200, 0.870 + row as f32 * 0.021, 0.140, 0.018]
 }
 
 impl HudElementLayout {

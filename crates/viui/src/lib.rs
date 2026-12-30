@@ -3114,8 +3114,8 @@ impl NativeMod for ViuiMod {
             && !rt.radio_panel.open
             && !rt.vehicle_panel.open
             && (rt.editor.open || gameplay);
-        // Share one target sample even when the editor is the only minimap consumer.
-        let live_minimap = if rt.editor.open || show_minimap_view {
+        // Share one target sample across the editor, minimap frame, and dynamic vitals placement.
+        let live_minimap = if rt.editor.open || show_minimap_view || hud_vis {
             self.hooks.live_minimap_rect(1200)
         } else {
             None
@@ -3455,6 +3455,7 @@ impl NativeMod for ViuiMod {
                     &hud_snap,
                     editor.open,
                     wanted_icon_path,
+                    live_minimap.map(|m| m.norm),
                 );
             }
         }
@@ -3975,6 +3976,9 @@ impl NativeMod for ViuiMod {
                     weapon_panel::is_trunk_context(&weapon_snap),
                 );
                 self.hooks.publish_artwork(owner, *wheel_generation, frame.anchors);
+                if let Some(slot_idx) = frame.focus_slot {
+                    *pending_qs_focus_slot = Some(slot_idx + 1);
+                }
                 if let Some(act) = frame.action {
                     *pending_qs_activation = None;
                     *pending_wheel = Some((*wheel_generation, act));
@@ -4688,7 +4692,13 @@ impl NativeMod for ViuiMod {
             return false;
         }
         if let Ok(mut rt) = self.rt.lock() {
-            let live_interactive = self.current_input_mode(&rt) != InputMode::HudPassive;
+            let mode = self.current_input_mode(&rt);
+            if mode == InputMode::HudPassive
+                && self.hooks.quick_select_owner() == QuickSelectOwner::Weapon
+            {
+                return rt.input.on_wheel_click(buttons);
+            }
+            let live_interactive = mode != InputMode::HudPassive;
             rt.input
                 .on_mouse(buttons, dx, dy, wheel, live_interactive)
         } else {

@@ -365,6 +365,8 @@ pub struct WeaponPanel {
     pub tab_action_fired: bool,
     pub last_equipped_weapon: Option<u32>,
     qs_prev_left_down: bool,
+    qs_last_pointer: Option<(f32, f32)>,
+    qs_hovered_sector: Option<usize>,
 }
 
 impl Default for WeaponPanel {
@@ -383,6 +385,8 @@ impl Default for WeaponPanel {
             tab_action_fired: false,
             last_equipped_weapon: None,
             qs_prev_left_down: false,
+            qs_last_pointer: None,
+            qs_hovered_sector: None,
         }
     }
 }
@@ -864,6 +868,8 @@ impl WeaponPanel {
         self.qs_prev_left_down = left_down;
         let mut frame = WheelFrame::default();
         if !qs.open {
+            self.qs_last_pointer = None;
+            self.qs_hovered_sector = None;
             return frame;
         }
         frame.anchors.reserve(qs.slots.len()+qs.medicine.len());
@@ -874,19 +880,57 @@ impl WeaponPanel {
         };
         let (over_tabs, clicked) = g.tabs(surface, fonts, theme, tab, pointer, pressed);
         let switching = clicked.is_some_and(|next| next != tab);
+        if switching {
+            self.qs_hovered_sector = None;
+        }
         let controls = over_tabs || g.footer.contains(pointer.x, pointer.y);
+        // Only sync hover -> native focus when the pointer actually moves so keyboard/gamepad
+        // navigation and cold-open selection are never overwritten by a stationary cursor.
+        let moved = self
+            .qs_last_pointer
+            .is_some_and(|(lx, ly)| (pointer.x - lx).hypot(pointer.y - ly) > 1.5);
+        if self.qs_last_pointer.is_none() || moved {
+            self.qs_last_pointer = Some((pointer.x, pointer.y));
+        }
+        let pointer_sector = if !controls {
+            radial_hover_sector(pointer.x - g.cx, pointer.y - g.cy, g.inner * 0.65, false)
+        } else {
+            None
+        };
+        if moved && !switching {
+            if pointer_sector != self.qs_hovered_sector {
+                self.qs_hovered_sector = pointer_sector;
+                if let Some(idx) = pointer_sector
+                    && qs.selected_slot != Some(idx)
+                {
+                    frame.focus_slot = Some(idx);
+                }
+            }
+        } else if controls {
+            self.qs_hovered_sector = None;
+        }
         let selected = WheelSelection::resolve(qs, trunk);
-        // The native wheel owns release. A pointer is only a click hit test,
-        // never a second source of selection, title, count or equipment.
-        if pressed
-            && !controls
-            && tab == WheelTab::Items
-            && let Some(selection) = &selected
-            && selection.slot.can_accept
-            && radial_hover_sector(pointer.x - g.cx, pointer.y - g.cy, g.inner, false)
-                == Some(selection.target.index)
-        {
-            frame.action = Some(QuickSelectAction::ActivateItem(selection.target));
+        let display_selected = self.qs_hovered_sector.or_else(|| selected.as_ref().map(|s| s.target.index));
+        if pressed && !controls && let Some(click_idx) = pointer_sector {
+            if tab == WheelTab::Items {
+                if let Some(target) = qs.target(click_idx) {
+                    let already_selected_blocked = selected
+                        .as_ref()
+                        .is_some_and(|s| s.target.index == click_idx && !s.slot.can_accept);
+                    if !already_selected_blocked {
+                        frame.action = Some(QuickSelectAction::ActivateItem(target));
+                    }
+                }
+            } else if selected
+                .as_ref()
+                .is_some_and(|s| s.target.index == click_idx && s.slot.can_accept)
+                && let Some(target) = qs.target(click_idx)
+            {
+                frame.action = Some(QuickSelectAction::ActivateItem(target));
+            } else if qs.selected_slot != Some(click_idx) {
+                self.qs_hovered_sector = Some(click_idx);
+                frame.focus_slot = Some(click_idx);
+            }
         }
         for (i, slot) in qs.slots.iter().enumerate() {
             let name = if !slot.item_name.is_empty() {
@@ -919,7 +963,7 @@ impl WeaponPanel {
             {
                 anchor.expected_texture = Some(slot.icon_texture);
             }
-            let selected_is_i = selected.as_ref().is_some_and(|s| s.target.index == i);
+            let selected_is_i = display_selected == Some(i);
             g.sector(
                 surface,
                 fonts,
@@ -1177,6 +1221,7 @@ impl WeaponPanel {
 pub struct WheelFrame {
     pub anchors: Vec<NativeArtworkAnchor>,
     pub action: Option<QuickSelectAction>,
+    pub focus_slot: Option<usize>,
 }
 
 impl WheelFrame {
@@ -1547,13 +1592,16 @@ impl WheelLayout {
         let icon = self.icon(i);
         if slot.monochrome {
             let fill = if slot.occupied && slot.selected {
-                crate::ui_kit::ACTIVE_ROW.with_alpha(0.90)
+                ColorRgba::new(0.24, 0.22, 0.19, 0.94)
             } else if slot.occupied {
                 MATTE.with_alpha(0.86)
             } else {
                 t.surface_bg.with_alpha(0.32)
             };
             self.arc(ov, angle, self.inner, fill, false);
+            if slot.occupied && slot.selected {
+                self.arc(ov, angle, self.inner, t.accent.with_alpha(0.20), false);
+            }
         } else if !slot.occupied {
             // Native color images composite below the overlay; smoke only empty wedges.
             self.arc(ov, angle, self.inner, t.surface_bg.with_alpha(SMOKE_ALPHA), false);
@@ -1568,7 +1616,12 @@ impl WheelLayout {
             1.,
         );
         if slot.selected {
-            self.arc(ov, angle, self.outer - 4. * s, t.accent.with_alpha(1.), true);
+            let outer_w = if slot.monochrome { 4.5 } else { 5.0 };
+            self.arc(ov, angle, self.outer - outer_w * s, t.accent.with_alpha(1.), true);
+            let inner_w = if slot.monochrome { 2.5 } else { 3.0 };
+            let (vertices, indices) = self.arc_mesh(angle, self.inner, t.accent.with_alpha(0.92), false);
+            let _ = (vertices, indices);
+            self.arc_band(ov, angle, self.inner, self.inner + inner_w * s, t.accent.with_alpha(0.92));
         } else if slot.occupied {
             self.arc(ov, angle, self.outer - 1.5 * s, BONE.with_alpha(0.24), false);
         }
@@ -1580,7 +1633,12 @@ impl WheelLayout {
         if !slot.occupied {
             return;
         }
-        if !slot.art.is_some_and(|art| art.draw(ov, icon, t.text_primary)) {
+        let art_tint = if slot.monochrome && !slot.selected {
+            t.text_primary.with_alpha(0.72)
+        } else {
+            t.text_primary
+        };
+        if !slot.art.is_some_and(|art| art.draw(ov, icon, art_tint)) {
             let label = Rect::new(x - 52. * s, y - 17. * s, 104. * s, 34. * s);
             ov.rect(label.x, label.y, label.w, label.h, MATTE.to_array(), 3. * s);
             display(
@@ -1647,6 +1705,43 @@ impl WheelLayout {
 
     fn arc(&self, ov: &Overlay, angle: f32, inner: f32, color: ColorRgba, tick: bool) {
         let (vertices, indices) = self.arc_mesh(angle, inner, color, tick);
+        ov.draw_mesh(0, &vertices, &indices);
+    }
+
+    fn arc_band(&self, ov: &Overlay, angle: f32, inner: f32, outer: f32, color: ColorRgba) {
+        let span = TAU / 16.;
+        let steps = 16;
+        let [r, g, b, a_col] = color.to_array();
+        let mut vertices = Vec::with_capacity((steps + 1) * 2);
+        let mut indices = Vec::with_capacity(steps * 6);
+        for i in 0..=steps {
+            let a = angle - span + (i as f32 / steps as f32) * span * 2.;
+            let (sin, cos) = a.sin_cos();
+            vertices.push(MeshVertex {
+                x: self.cx + cos * inner,
+                y: self.cy + sin * inner,
+                u: 0.,
+                v: 0.,
+                r,
+                g,
+                b,
+                a: a_col,
+            });
+            vertices.push(MeshVertex {
+                x: self.cx + cos * outer,
+                y: self.cy + sin * outer,
+                u: 0.,
+                v: 0.,
+                r,
+                g,
+                b,
+                a: a_col,
+            });
+        }
+        for i in 0..steps as u32 {
+            let base = i * 2;
+            indices.extend([base, base + 1, base + 2, base + 1, base + 3, base + 2]);
+        }
         ov.draw_mesh(0, &vertices, &indices);
     }
 
@@ -2368,7 +2463,14 @@ mod tests {
             ..Default::default()
         };
         let (x, y) = g.art_center(7);
-        assert_eq!(click(&qs, x, y), None);
+        // Clicking an occupied Items wedge dispatches ActivateItem even before native focus catches up.
+        assert_eq!(
+            click(&qs, x, y),
+            Some(QuickSelectAction::ActivateItem(qs.target(7).unwrap()))
+        );
+        // Clicking an empty Items wedge dispatches nothing.
+        let (ex, ey) = g.art_center(1);
+        assert_eq!(click(&qs, ex, ey), None);
         qs.selected_slot = Some(7);
         assert_eq!(click(&qs, g.cx, g.cy - 170.), None);
         assert_eq!(
@@ -2377,6 +2479,74 @@ mod tests {
         );
         qs.slots[7].can_accept = false;
         assert_eq!(click(&qs, x, y), None);
+    }
+
+    #[test]
+    fn wheel_hover_syncs_focus_only_on_pointer_motion() {
+        let ov = crate::svg_atlas::tests::test_overlay();
+        let g = WheelLayout::new(&ov);
+        let mut fonts = CustomFontCache::default();
+        let theme = crate::theme::ThemePack::editorial().resolve();
+        let mut panel = WeaponPanel::default();
+        let mut qs = QuickSelectSnapshot {
+            open: true,
+            tab: QuickSelectTab::Weapons,
+            selected_slot: Some(0),
+            ..Default::default()
+        };
+        qs.slots[0] = QuickSelectSlot {
+            node_ptr: 0x30000,
+            occupied: true,
+            ..Default::default()
+        };
+        qs.slots[2] = QuickSelectSlot {
+            node_ptr: 0x32000,
+            occupied: true,
+            ..Default::default()
+        };
+        let (x0, y0) = g.art_center(2);
+        // First stationary frame establishes baseline without overriding native selection.
+        let f0 = panel.render_from_quick_select(
+            &ov,
+            &mut fonts,
+            PointerFrame { x: x0, y: y0, ..Default::default() },
+            false,
+            &theme,
+            &qs,
+            &PromptsBarSnapshot::default(),
+            1,
+            false,
+            false,
+        );
+        assert_eq!(f0.focus_slot, None);
+        // Moving into sector 2 emits a focus sync request.
+        let f1 = panel.render_from_quick_select(
+            &ov,
+            &mut fonts,
+            PointerFrame { x: x0 + 6.0, y: y0 + 2.0, ..Default::default() },
+            false,
+            &theme,
+            &qs,
+            &PromptsBarSnapshot::default(),
+            1,
+            false,
+            false,
+        );
+        assert_eq!(f1.focus_slot, Some(2));
+        // Stationary at sector 2 does not re-emit focus.
+        let f2 = panel.render_from_quick_select(
+            &ov,
+            &mut fonts,
+            PointerFrame { x: x0 + 6.0, y: y0 + 2.0, ..Default::default() },
+            false,
+            &theme,
+            &qs,
+            &PromptsBarSnapshot::default(),
+            1,
+            false,
+            false,
+        );
+        assert_eq!(f2.focus_slot, None);
     }
 
     #[test]

@@ -230,6 +230,7 @@ impl ModularHud {
         hud: &HudTelemetrySnapshot,
         editor_preview: bool,
         wanted_icon_path: Option<&str>,
+        live_minimap_norm: Option<[f32; 4]>,
     ) {
         if self.mode == HudDisplayMode::Off {
             return;
@@ -250,6 +251,9 @@ impl ModularHud {
                 ready: true,
                 gameplay_active: true,
                 is_sprinting: true,
+                show_health_dynamic: true,
+                show_armor_dynamic: true,
+                show_focus_dynamic: true,
                 show_vitals_dynamic: true,
                 show_stamina_bar: true,
                 show_money_dynamic: true,
@@ -278,26 +282,29 @@ impl ModularHud {
         let show_wanted = theme.wanted_style.is_custom()
             && (editor_preview || data.wanted_level > 0 || data.wanted_witnesses);
 
-        for (row_idx, bar) in vital_bars(data, theme, self.mode, editor_preview).enumerate() {
+        let visible_bars: Vec<VitalBar> = vital_bars(data, theme, self.mode, editor_preview)
+            .filter(|bar| layout.find(bar.id).is_some_and(|elem| elem.visible))
+            .collect();
+        let compact_count = visible_bars.len();
+        let bar_h = (0.018 * sh).max(13.0);
+        let gap = 3.0_f32;
+        let (anchor_x, bottom_y) = match live_minimap_norm {
+            Some([mx, my, mw, mh]) if mx < 0.45 && mw > 0.05 => (
+                ((mx + mw) * sw + 10.0).max(0.200 * sw),
+                ((my + mh) * sh).min(0.955 * sh),
+            ),
+            _ => (0.200 * sw, 0.955 * sh),
+        };
+        let bar_w = (0.145 * sw).clamp(160.0, 230.0);
+
+        for (compact_idx, bar) in visible_bars.into_iter().enumerate() {
             if let Some(elem) = layout.find(bar.id).filter(|elem| elem.visible) {
-                let rect = if theme.corner_radius <= 2.0
-                    && !elem.is_modified()
-                    && elem.editor_box[3] < 0.015
-                    && sh >= 600.0
-                {
-                    let slot = match bar.id {
-                        "hud_health" => 0,
-                        "hud_armor" => 1,
-                        "hud_focus" => 2,
-                        "hud_stamina" => 3,
-                        _ => row_idx,
-                    };
-                    Rect::new(
-                        0.022 * sw,
-                        (0.638 + slot as f32 * 0.020) * sh,
-                        0.188 * sw,
-                        (0.018 * sh).max(13.0),
-                    )
+                let rect = if !elem.is_modified() && !editor_preview {
+                    // Bottom-up compaction: active bars stack upward flush to the minimap corner
+                    // with no floating gaps and zero overlap with vehicle/street banners above.
+                    let row_from_bottom = compact_count - 1 - compact_idx;
+                    let y = bottom_y - bar_h - row_from_bottom as f32 * (bar_h + gap);
+                    Rect::new(anchor_x, y, bar_w, bar_h)
                 } else {
                     Rect::from_array(elem.screen_rect_px(sw, sh))
                 };
@@ -349,10 +356,11 @@ fn vital_bars(
     mode: HudDisplayMode,
     editor_preview: bool,
 ) -> impl Iterator<Item = VitalBar> {
-    let show_vitals =
-        editor_preview || mode == HudDisplayMode::AlwaysOn || data.show_vitals_dynamic;
-    let show_stamina =
-        editor_preview || mode == HudDisplayMode::AlwaysOn || data.show_stamina_bar;
+    let always_or_edit = editor_preview || mode == HudDisplayMode::AlwaysOn;
+    let show_health = always_or_edit || data.show_health_dynamic;
+    let show_armor = always_or_edit || data.show_armor_dynamic;
+    let show_focus = always_or_edit || data.show_focus_dynamic;
+    let show_stamina = always_or_edit || data.show_stamina_bar;
     let hp_ratio = if data.max_health > 0 {
         (data.health as f32 / data.max_health as f32).clamp(0.0, 1.0)
     } else {
@@ -391,9 +399,9 @@ fn vital_bars(
     };
 
     [
-        (show_vitals, "hud_health", "HP", hp_ratio, hp_col, false),
-        (show_vitals, "hud_armor", "ARM", arm_ratio, arm_col, false),
-        (show_vitals, "hud_focus", "FOC", foc_ratio, foc_col, data.focus_active),
+        (show_health, "hud_health", "HP", hp_ratio, hp_col, false),
+        (show_armor, "hud_armor", "ARM", arm_ratio, arm_col, false),
+        (show_focus, "hud_focus", "FOC", foc_ratio, foc_col, data.focus_active),
         (show_stamina, "hud_stamina", "STM", stm_ratio, stm_col, false),
     ]
     .into_iter()
@@ -1080,21 +1088,27 @@ mod tests {
     #[test]
     fn stamina_and_vitals_follow_separate_dynamic_flags() {
         let theme = crate::theme::ThemePack::default().resolve();
-        let bars = |vitals, stamina, mode, preview| {
+        let bars = |hp, arm, foc, stm, mode, preview| {
             let data = HudTelemetrySnapshot {
-                show_vitals_dynamic: vitals,
-                show_stamina_bar: stamina,
+                show_health_dynamic: hp,
+                show_armor_dynamic: arm,
+                show_focus_dynamic: foc,
+                show_vitals_dynamic: hp || arm || foc,
+                show_stamina_bar: stm,
                 ..Default::default()
             };
             vital_bars(&data, &theme, mode, preview).map(|bar| bar.id).collect::<Vec<_>>()
         };
         let dynamic = HudDisplayMode::Dynamic;
-        assert!(bars(false, false, dynamic, false).is_empty());
-        assert_eq!(bars(false, true, dynamic, false), ["hud_stamina"]);
-        assert_eq!(bars(true, false, dynamic, false), ["hud_health", "hud_armor", "hud_focus"]);
+        assert!(bars(false, false, false, false, dynamic, false).is_empty());
+        assert_eq!(bars(false, false, false, true, dynamic, false), ["hud_stamina"]);
+        assert_eq!(bars(true, false, false, false, dynamic, false), ["hud_health"]);
+        assert_eq!(bars(false, true, false, false, dynamic, false), ["hud_armor"]);
+        assert_eq!(bars(false, false, true, false, dynamic, false), ["hud_focus"]);
+        assert_eq!(bars(true, false, true, true, dynamic, false), ["hud_health", "hud_focus", "hud_stamina"]);
         let all = ["hud_health", "hud_armor", "hud_focus", "hud_stamina"];
-        assert_eq!(bars(false, false, dynamic, true), all);
-        assert_eq!(bars(false, false, HudDisplayMode::AlwaysOn, false), all);
+        assert_eq!(bars(false, false, false, false, dynamic, true), all);
+        assert_eq!(bars(false, false, false, false, HudDisplayMode::AlwaysOn, false), all);
     }
 
     #[test]

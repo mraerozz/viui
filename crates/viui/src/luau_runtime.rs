@@ -2939,6 +2939,9 @@ fn build_ctx_table(
         ht.set("ammo_total", hud.active_ammo_total)?;
         ht.set("wanted_level", hud.wanted_level)?;
         ht.set("wanted_evading", hud.wanted_evading)?;
+        ht.set("show_health", hud.show_health_dynamic)?;
+        ht.set("show_armor", hud.show_armor_dynamic)?;
+        ht.set("show_focus", hud.show_focus_dynamic)?;
         ht.set("show_vitals", hud.show_vitals_dynamic)?;
         ht.set("show_money", hud.show_money_dynamic)?;
         ht.set("show_weapon", hud.show_weapon_dynamic)?;

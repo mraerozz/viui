@@ -111,6 +111,22 @@ impl InputRouter {
         capture
     }
 
+    /// Captures only left mouse button clicks over the built-in weapon wheel while letting
+    /// mouse motion and scroll wheel pass through to PengVIn's native wheel cursor/cycling.
+    pub fn on_wheel_click(&mut self, buttons: u8) -> bool {
+        let left = (buttons & 1) != 0;
+        let edge = left != self.prev_left_down;
+        if left && !self.prev_left_down {
+            self.pending_left_pressed = true;
+        }
+        if !left && self.prev_left_down {
+            self.pending_left_released = true;
+        }
+        self.prev_left_down = left;
+        self.prev_right_down = (buttons & 2) != 0;
+        left || edge
+    }
+
     /// Updates cursor/focus arbitration on the tick thread based on the highest-priority open panel.
     pub fn sync_arbitration(&mut self, input: Input, mode: InputMode, keep_cursor_visible: bool) {
         let focused_window = input.window_focused();

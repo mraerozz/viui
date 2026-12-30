@@ -950,12 +950,14 @@ impl QuickSelectSnapshot {
 
     fn bind_selection(&mut self, evidence: u8) {
         // A shared ancestor or two competing highlights during a page switch
-        // cannot own the center. Only a single occupied live card can.
-        self.selected_slot = (evidence.count_ones() == 1)
-            .then(|| self.target(evidence.trailing_zeros() as usize))
-            .flatten()
-            .map(|target| target.index);
-        if let Some(index) = self.selected_slot {
+        // cannot own the center. Only a single occupied live card can bind the caption.
+        let single = (evidence.count_ones() == 1).then(|| evidence.trailing_zeros() as usize);
+        self.selected_slot = single.filter(|&i| {
+            self.open && self.slots.get(i).is_some_and(|s| is_canonical_ptr(s.node_ptr))
+        });
+        if let Some(index) = self.selected_slot
+            && self.target(index).is_some()
+        {
             let slot = &mut self.slots[index];
             slot.item_name.clone_from(&self.center_title);
             if !slot.item_name.is_empty() {
@@ -10013,6 +10015,50 @@ impl HookBridge {
         self.active_activity_reason(mem).is_some()
     }
 
+    /// Reads the wheel's authoritative FocusController selection outside the fwuiManager lock.
+    fn quick_select_focused_slot(&self, mem: Memory, base: usize, slots: &[QuickSelectSlot; 8]) -> Option<usize> {
+        if base == 0 || !vehicle_menu::is_weapon_page(self.read_quick_select_header(mem)) {
+            return None;
+        }
+        let seed = slots.iter().find(|s| is_canonical_ptr(s.node_ptr))?.node_ptr;
+        let primary_ty = unsafe { mem.read_val::<u32>(base + PRIMARY_FC_TYPE_RVA) }.unwrap_or(0);
+        let secondary_ty = unsafe { mem.read_val::<u32>(base + SECONDARY_FC_TYPE_RVA) }.unwrap_or(0);
+        let mut fc_info = None;
+        let mut cur = seed;
+        for _ in 0..6 {
+            let Some(parent) = diagnostic_ptr(mem, cur + 0x70).filter(|&p| p != cur) else {
+                break;
+            };
+            if let Some(found) = find_fc_on_node(mem, base, parent, primary_ty, secondary_ty) {
+                fc_info = Some((parent, found));
+                break;
+            }
+            cur = parent;
+        }
+        let (fc_owner, (fc, _set_rva, is_primary)) = fc_info?;
+        let focused = get_focused_node_for_fc(mem, base, fc, is_primary)?;
+        // Match the focused node directly or as an ancestor strictly below `fc_owner`.
+        for (i, slot) in slots.iter().enumerate() {
+            if !is_canonical_ptr(slot.node_ptr) {
+                continue;
+            }
+            let mut n = slot.node_ptr;
+            for _ in 0..6 {
+                if n == focused {
+                    return Some(i);
+                }
+                if n == fc_owner {
+                    break;
+                }
+                let Some(p) = diagnostic_ptr(mem, n + 0x70).filter(|&p| p != n && p != fc_owner) else {
+                    break;
+                };
+                n = p;
+            }
+        }
+        None
+    }
+
     pub fn wheel_event(&self, mem: Memory, action: crate::weapon_panel::QuickSelectAction) -> bool {
         use crate::weapon_panel::QuickSelectAction::*;
         if !vehicle_menu::is_weapon_page(self.read_quick_select_header(mem)) { return false; }
@@ -10021,8 +10067,9 @@ impl HookBridge {
             UseHealth => ScriptUiEvent::HEALTH,
             ActivateItem(target) => {
                 let wheel = self.read_quick_select(mem);
-                return wheel.selection() == Some(target)
-                    && wheel.slots[target.index].can_accept
+                // Re-verify the exact live slot identity, then focus and check the native accept gate.
+                return wheel.open
+                    && wheel.target(target.index) == Some(target)
                     && self.activate_quick_select_slot(mem, target.node);
             }
         };
@@ -11146,6 +11193,8 @@ impl HookBridge {
         };
 
         let mut missing_labels = HashSet::new();
+        let mut saved_center_title = String::new();
+        let mut saved_center_subtitle = String::new();
         let mut read_text = |w: usize| -> String {
             let ptr = unsafe { mem.read_val::<usize>(w + 0x190) }.unwrap_or(0);
             if ptr >= 0x10000 {
@@ -11312,7 +11361,7 @@ impl HookBridge {
 
                 // Read each discovered radial slot (stride = 63 widgets/slot) into its true sector.
                 let mut slot_ranges: Vec<(usize, usize)> = Vec::with_capacity(slot_cards.len());
-                let mut selection_evidence = 0u8;
+                let mut slot_focus_candidates: Vec<(usize, bool, bool, Option<usize>, bool)> = Vec::with_capacity(slot_cards.len());
                 for (i_card, &(start, sector)) in slot_cards.iter().enumerate() {
                     let next_bound = slot_cards
                         .get(i_card + 1)
@@ -11422,13 +11471,12 @@ impl HookBridge {
                         .unwrap_or_default();
                     // ABI verified 0x14230afe0: focus behavior +41 is updated
                     // before notification. A single-item card has no cycle text.
+                    // Record parent separately so a shared ancestor can never poison all 8 slots.
                     let focused = |node| matches!(tab_focus(mem, base, node), Some([_, 1]));
-                    if is_selected
-                        || focused(node_ptr)
-                        || diagnostic_ptr(mem, node_ptr + 0x70).is_some_and(focused)
-                    {
-                        selection_evidence |= 1 << sector;
-                    }
+                    let parent_ptr = diagnostic_ptr(mem, node_ptr + 0x70);
+                    let self_focused = focused(node_ptr);
+                    let parent_focused = parent_ptr.is_some_and(focused);
+                    slot_focus_candidates.push((sector, is_selected, self_focused, parent_ptr, parent_focused));
                     snap.slots[sector] = QuickSelectSlot {
                         node_ptr,
                         icon_node_ptr,
@@ -11442,6 +11490,22 @@ impl HookBridge {
                         ..Default::default()
                     };
                 }
+                let mut selection_evidence = 0u8;
+                for &(sector, is_selected, self_focused, parent_ptr, parent_focused) in &slot_focus_candidates {
+                    let unique_parent_focus = parent_focused
+                        && parent_ptr.is_some_and(|p| {
+                            slot_focus_candidates
+                                .iter()
+                                .filter(|c| c.3 == Some(p))
+                                .count()
+                                == 1
+                        });
+                    if is_selected || self_focused || unique_parent_focus {
+                        selection_evidence |= 1 << sector;
+                    }
+                }
+                saved_center_title = snap.center_title.clone();
+                saved_center_subtitle = snap.center_subtitle.clone();
                 snap.bind_selection(selection_evidence);
                 if let Some(index) = snap.selected_slot {
                     let slot = &mut snap.slots[index];
@@ -11504,6 +11568,28 @@ impl HookBridge {
         // ABI verified 0x144d9dab0: (lock_ptr) -> void.
         if !release_native_lock(mem, base, lock_addr) {
             return QuickSelectSnapshot::default();
+        }
+        // Prefer the authoritative FocusController query outside the fwuiManager lock
+        // so single-item and empty wedges always reflect live native focus.
+        if snap.open
+            && let Some(fc_idx) = self.quick_select_focused_slot(mem, base, &snap.slots)
+            && snap.selected_slot != Some(fc_idx)
+        {
+            if let Some(prev) = snap.selected_slot {
+                snap.slots[prev].item_name.clear();
+                snap.slots[prev].subtitle.clear();
+                snap.slots[prev].can_accept = false;
+            }
+            snap.center_title = saved_center_title;
+            snap.center_subtitle = saved_center_subtitle;
+            snap.bind_selection(1 << fc_idx);
+            let slot = &mut snap.slots[fc_idx];
+            if is_canonical_ptr(slot.node_ptr) {
+                slot.can_accept = find_row_accept(mem, slot.node_ptr, 0, &mut 0, &|comp| {
+                    accept_gate(mem, comp).computed_stock_gate.then_some(())
+                })
+                .is_some();
+            }
         }
         // Localized tab/slot markers affect activation. On a cold cache, resolve
         // hashes outside the lock and take one fresh snapshot without retaining nodes.

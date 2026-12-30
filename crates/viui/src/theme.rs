@@ -1764,13 +1764,15 @@ mod tests {
     }
 
     #[test]
-    fn default_bars_fit_between_feed_and_minimap() {
+    fn default_bars_sit_right_of_minimap_without_overlap() {
         let layout = HudLayout::default();
         for (sw, sh) in [(640., 360.), (1280., 720.), (1920., 1080.), (3440., 1440.)] {
             let bottom = assert_stacked(&layout, sw, sh);
-            let [_, y, _, h] = layout.find("hud_sms").unwrap().screen_rect_px(sw, sh);
-            assert!(y + h < layout.find("hud_health").unwrap().screen_rect_px(sw, sh)[1]);
-            assert!(bottom < layout.find("minimap").unwrap().screen_rect_px(sw, sh)[1]);
+            let [mx, my, mw, mh] = layout.find("minimap").unwrap().screen_rect_px(sw, sh);
+            let [hx, hy, _, _] = layout.find("hud_health").unwrap().screen_rect_px(sw, sh);
+            assert!(hx > mx + mw, "bars must clear minimap right edge at {sw}x{sh}");
+            assert!(hy >= my, "bars must sit beside minimap, not above vehicle banner at {sw}x{sh}");
+            assert!(bottom <= my + mh + 2.0, "bars must stay bottom-aligned with minimap at {sw}x{sh}");
         }
     }
 
