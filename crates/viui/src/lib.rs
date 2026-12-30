@@ -5500,6 +5500,25 @@ fn register_console_commands(host: Host) {
                 payload["custom_alert_enabled"] = rt.custom_alert.enabled.into();
                 payload["alert_custom_active"] = m.hooks.is_alert_custom().into();
                 payload["alert_native_fallback"] = rt.alert_unresponsive_handle.is_some().into();
+                payload["active_pack_dir"] = pack.dir.to_string_lossy().into_owned().into();
+                payload["pack_ids"] = rt.packs.packs().iter().map(|p| p.manifest.id.as_str()).collect::<Vec<_>>().into();
+                payload["hud_telemetry"]["show_health_dynamic"] = h.show_health_dynamic.into();
+                payload["hud_telemetry"]["show_armor_dynamic"] = h.show_armor_dynamic.into();
+                payload["hud_telemetry"]["show_focus_dynamic"] = h.show_focus_dynamic.into();
+                payload["quick_select"] = serde_json::json!({
+                    "open": rt.quick_select.open,
+                    "tab": format!("{:?}", rt.quick_select.tab),
+                    "selected_slot": rt.quick_select.selected_slot,
+                    "center_title": rt.quick_select.center_title,
+                    "slots": rt.quick_select.slots.iter().enumerate().map(|(i, s)| serde_json::json!({
+                        "i": i,
+                        "occupied": s.occupied,
+                        "equipped": s.equipped,
+                        "can_accept": s.can_accept,
+                        "name": s.item_name,
+                        "sublabel": s.sublabel,
+                    })).collect::<Vec<_>>(),
+                });
                 payload["custom_help_enabled"] = rt.custom_help.enabled.into();
                 payload["help_custom_active"] = m.hooks.is_help_custom().into();
                 payload["custom_pengvin_enabled"] = rt.custom_pengvin.enabled.into();
