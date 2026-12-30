@@ -2354,6 +2354,11 @@ impl NativeMod for ViuiMod {
             .consume(true)
             .on_trigger(on_action_radio, user);
         let _ = actions
+            .action("favorite_radio_song", "VIUI: Favorite Current Song")
+            .description("Toggles the currently playing song in Favorites.")
+            .consume(true)
+            .on_trigger(on_action_favorite_radio_song, user);
+        let _ = actions
             .action("toggle_weapon_panel", "VIUI: Toggle PC Weapon Hotbar")
             .description("Opens or closes the PC Weapon Hotbar & scroll selector.")
             .default_key(KeyChord::new(VK_F10, MOD_SHIFT))
@@ -4059,10 +4064,12 @@ impl NativeMod for ViuiMod {
                 luau_actions_queue.extend(actions);
                 anchors
             } else {
-                if let Some(a) = menu.pointer_action(pointer, surface.width, surface.height, true) {
+                if let Some(cmd) = menu.favorite_action(pointer, surface.width, surface.height, &radio_snap) {
+                    game_state.queue_radio_cmd(cmd);
+                } else if let Some(a) = menu.pointer_action(pointer, surface.width, surface.height, true) {
                     *pending_vehicle = Some((menu.generation, a));
                 }
-                VehicleMenuRenderer::render(surface, fonts, &theme, menu, &radio_snap.stock_spectrum())
+                VehicleMenuRenderer::render(surface, fonts, &theme, menu, pointer, &radio_snap)
             };
             self.hooks.publish_artwork(owner, menu.generation, anchors);
         } else if owner == QuickSelectOwner::Weapon {
@@ -5214,6 +5221,18 @@ unsafe extern "C" fn on_action_editor(user: usize, _id: ActionId) {
 
 unsafe extern "C" fn on_action_vehicle(user: usize, _id: ActionId) {
     unsafe { with_mod(user, ViuiMod::toggle_vehicle_panel) };
+}
+
+unsafe extern "C" fn on_action_favorite_radio_song(user: usize, _id: ActionId) {
+    unsafe {
+        with_mod(user, |m| {
+            if let Ok(mut rt) = m.rt.lock()
+                && rt.game_state.radio.current_song().is_some()
+            {
+                rt.game_state.queue_radio_cmd(RadioCommand::Library(radio_library::LibraryCommand::Favorite));
+            }
+        })
+    };
 }
 
 unsafe extern "C" fn on_action_radio(user: usize, _id: ActionId) {

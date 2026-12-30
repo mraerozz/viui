@@ -1667,6 +1667,7 @@ impl GameStateProvider {
                 next.edit(edit.clone(), active, current)?;
                 next.save(self.library_path.as_deref().ok_or("library unavailable")?)?;
                 match edit {
+                    DeletePlaylist(id) if Some(id.as_str()) == active => self.playlist.cancel(),
                     Remove(id, i) if Some(id.as_str()) == active => {
                         self.playlist.reindex(|pos| match pos.cmp(&i) {
                             std::cmp::Ordering::Equal => None,
@@ -5859,6 +5860,25 @@ mod tests {
             assert_eq!(c.state, Playback::Idle);
             assert_eq!((c.id, c.cursor), (None, None));
         }
+    }
+
+    #[test]
+    fn deleting_active_playlist_cancels_only_after_save() {
+        use LibraryCommand::*;
+        let (playlist, radio) = playlist_fixture(RepeatMode::All, false, 0);
+        let mut provider = GameStateProvider { radio, playlist, ..Default::default() };
+        let delete = DeletePlaylist("p1".into());
+        assert!(provider.library_action(delete.clone()).is_err());
+        assert_eq!(provider.playlist.id.as_deref(), Some("p1"));
+        let path = std::env::temp_dir().join(format!("viui-delete-{}.toml", std::process::id()));
+        provider.library_path = Some(path.clone());
+        provider.library_action(Create("Other".into())).unwrap();
+        provider.library_action(DeletePlaylist("p2".into())).unwrap();
+        assert_eq!(provider.playlist.id.as_deref(), Some("p1"));
+        provider.library_action(delete).unwrap();
+        assert!(provider.playlist.id.is_none());
+        assert_eq!(provider.playlist.state, Playback::Idle);
+        assert!(RadioLibrary::load(&path).unwrap().playlists.is_empty());
     }
 
     #[test]

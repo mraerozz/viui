@@ -1,5 +1,7 @@
 //! Vehicle quick-select projection and validated main-page actions.
-use crate::state::RadioSnapshot;
+use crate::input::PointerFrame;
+use crate::radio_library::LibraryCommand;
+use crate::state::{RadioCommand, RadioSnapshot};
 use pengvin_mod::overlay::Overlay;
 
 use crate::fwui_hooks::{NativeArtwork, NativeArtworkAnchor};
@@ -349,6 +351,28 @@ impl VehicleMenuSnapshot {
         }
     }
 
+    fn action_rect(&self, w: f32, h: f32, index: usize) -> Rect {
+        let v = self.screen(self.viewport, w, h);
+        let s = (w / 1280.).min(h / 720.);
+        let gap = 10. * s;
+        let side = (156. * s).min(v.x.min(w - v.x - v.w) - 2. * gap);
+        let dy = if self.secondary_action.is_some() { 36. } else { 18. };
+        Rect::new(v.x + v.w + gap, v.y + v.h * 0.5 + (index as f32 * 36. - dy) * s, side, 31. * s)
+    }
+
+    fn fav_pill_rect(&self, w: f32, h: f32) -> Rect {
+        let last = self.action_rect(w, h, usize::from(self.secondary_action.is_some()));
+        let gap = 10. * (w / 1280.).min(h / 720.);
+        Rect::new(last.x, last.y + last.h + gap, last.w, last.h)
+    }
+
+    pub fn favorite_action(&self, p: PointerFrame, w: f32, h: f32, radio: &RadioSnapshot) -> Option<RadioCommand> {
+        (self.tab == VehicleMenuTab::Radio && p.left_pressed
+            && self.fav_pill_rect(w, h).contains(p.x, p.y)
+            && radio.current_song().is_some())
+            .then_some(RadioCommand::Library(LibraryCommand::Favorite))
+    }
+
     pub fn pointer_action(&self, p: crate::input::PointerFrame, w: f32, h: f32, stock: bool) -> Option<MenuAction> {
         if self.page_hash != MAIN_PAGE { return None; }
         let v = self.screen(self.viewport, w, h);
@@ -374,8 +398,7 @@ impl VehicleMenuSnapshot {
                     return Some(MenuAction::Tab(i));
                 }
             }
-            let dy = if self.secondary_action.is_some() { 36. } else { 18. };
-            if Rect::new(v.x + v.w + gap, v.y + v.h * 0.5 - dy * s, side, 31. * s).contains(p.x, p.y) {
+            if self.action_rect(w, h, 0).contains(p.x, p.y) {
                 return Some(MenuAction::Primary);
             }
         }
@@ -451,7 +474,8 @@ impl VehicleMenuRenderer {
         fonts: &mut CustomFontCache,
         t: &ResolvedTheme,
         m: &VehicleMenuSnapshot,
-        spectrum: &[f32; 20],
+        pointer: PointerFrame,
+        radio: &RadioSnapshot,
     ) -> Vec<NativeArtworkAnchor> {
         let (w, h) = (ov.width, ov.height);
         let v = m.screen(m.viewport, w, h);
@@ -524,16 +548,29 @@ impl VehicleMenuRenderer {
                 0,
             );
         }
-        let count = if m.secondary_action.is_some() { 2. } else { 1. };
         for (i, text) in std::iter::once(&m.primary_action).chain(m.secondary_action.iter()).enumerate() {
-            let r =
-                Rect::new(v.x + v.w + gap, v.y + v.h * 0.5 + (i as f32 - count * 0.5) * 36. * s, side, 31. * s);
+            let r = m.action_rect(w, h, i);
             if i == 0 {
                 crate::ui_kit::draw_wayfinding_bar(ov, r, crate::ui_kit::BONE);
                 crate::ui_kit::body(ov, r, text, 14.5 * s, t.surface_bg, 1);
             } else {
                 card(r, t.surface_bg);
                 line(r, text, 14., t.text_primary);
+            }
+        }
+        if m.tab == Radio {
+            let r = m.fav_pill_rect(w, h);
+            let current = radio.current_song();
+            let can_fav = current.is_some();
+            if current.is_some_and(|t| radio.library.favorites.contains(&t.id)) {
+                crate::ui_kit::draw_wayfinding_bar(ov, r, crate::ui_kit::BONE);
+                line(r, "* Favorited", 14., t.surface_bg);
+            } else {
+                card(r, if can_fav { t.surface_bg } else { t.surface_alt });
+                if can_fav && r.contains(pointer.x, pointer.y) {
+                    ov.outline(r.x, r.y, r.w, r.h, t.accent.to_array(), corner, s.max(1.));
+                }
+                line(r, "* Fav Song", 14., if can_fav { t.text_primary } else { t.text_muted });
             }
         }
         let y = v.y + v.h + gap;
@@ -585,7 +622,7 @@ impl VehicleMenuRenderer {
                 crate::ui_kit::body(ov, Rect::new(r.x + r.w * 0.5, ry, r.w * 0.5 - 12. * s, 22. * s), value, 12.5 * s, t.text_primary, 2);
             }
         }
-        crate::radio_panel::draw_spectrum(ov, t, Rect::new(modes.x, v.y + v.h + gap, side, 36. * s), spectrum);
+        crate::radio_panel::draw_spectrum(ov, t, Rect::new(modes.x, v.y + v.h + gap, side, 36. * s), &radio.stock_spectrum());
         anchors
     }
 }
@@ -661,6 +698,24 @@ pub(crate) mod tests {
 
     pub(crate) fn snapshot(tab: VehicleMenuTab) -> VehicleMenuSnapshot {
         fixture(tab).extract(if tab == Episodes { EPISODES_PAGE } else { MAIN_PAGE }, 7).unwrap()
+    }
+
+    #[test]
+    fn favorite_pill_only_handles_current_song_on_radio() {
+        let radio = crate::radio_panel::tests::playing_radio();
+        for tab in [Radio, Vehicle] {
+            let mut menu = snapshot(tab);
+            for secondary in [None, Some("Secondary".into())] {
+                menu.secondary_action = secondary;
+                let r = menu.fav_pill_rect(1280., 720.);
+                let mut p = PointerFrame { x: r.x + r.w / 2., y: r.y + r.h / 2., left_pressed: true, ..Default::default() };
+                assert_eq!(menu.favorite_action(p, 1280., 720., &RadioSnapshot::default()), None);
+                assert_eq!(menu.favorite_action(p, 1280., 720., &radio),
+                    (tab == Radio).then_some(RadioCommand::Library(LibraryCommand::Favorite)));
+                p.left_pressed = false;
+                assert_eq!(menu.favorite_action(p, 1280., 720., &radio), None);
+            }
+        }
     }
 
     #[test]
@@ -859,7 +914,8 @@ pub(crate) mod tests {
                 &mut CustomFontCache::default(),
                 &crate::theme::ThemePack::ink_blade().resolve(),
                 &m,
-                &[0.; 20],
+                PointerFrame::default(),
+                &RadioSnapshot::default(),
             );
             assert_eq!(anchors.len(), 5);
             assert!(anchors.iter().all(|a| a.keep_native_transform && a.expected_texture.is_some()));

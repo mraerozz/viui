@@ -69,6 +69,8 @@ impl Default for RadioLibrary {
 #[derive(Clone, Debug, PartialEq)]
 pub enum LibraryCommand {
     Favorite,
+    Unfavorite(String),
+    DeletePlaylist(String),
     Song(String),
     Create(String),
     Rename(String, String),
@@ -141,7 +143,8 @@ impl RadioLibrary {
             Favorite => current.is_some(),
             Song(id) => known(id),
             Create(_) | Stop => true,
-            Rename(id, _) => self.playlist(id).is_some(),
+            Unfavorite(id) => self.favorites.contains(id),
+            DeletePlaylist(id) | Rename(id, _) => self.playlist(id).is_some(),
             Add(id, track) => self.playlist(id).is_some() && known(track),
             Remove(id, i) | Play(id, i) => self.playlist(id).is_some_and(|p| *i < p.tracks.len()),
             Move(id, i, j) => self
@@ -179,6 +182,8 @@ impl RadioLibrary {
                     self.remember(t);
                 }
             }
+            Unfavorite(id) => self.favorites.retain(|x| x != &id),
+            DeletePlaylist(id) => self.playlists.retain(|p| p.id != id),
             Create(name) => {
                 let mut n = self.playlists.len() + 1;
                 while self.playlist(&format!("p{n}")).is_some() {
@@ -230,6 +235,20 @@ impl RadioLibrary {
 mod tests {
     use super::*;
     #[test]
+    fn removals_validate_membership_without_a_current_song() {
+        use LibraryCommand::*;
+        let mut lib = RadioLibrary::default();
+        lib.favorites.push("saved".into());
+        lib.edit(Create("Mix".into()), None, None).unwrap();
+        for cmd in [Unfavorite("saved".into()), DeletePlaylist("p1".into())] {
+            lib.edit(cmd.clone(), None, None).unwrap();
+            assert!(!lib.valid(&cmd, None, None));
+            assert!(lib.edit(cmd, None, None).is_err());
+        }
+        assert_eq!(lib, RadioLibrary::default());
+    }
+
+    #[test]
     fn atomic_library_roundtrip() {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -260,6 +279,14 @@ mod tests {
         });
         lib.save(&path).unwrap();
         assert_eq!(RadioLibrary::load(&path).unwrap(), lib);
+        assert!(!path.with_extension("toml.tmp").exists());
+        let saved = lib.favorites[0].clone();
+        lib.edit(LibraryCommand::Unfavorite(saved.clone()), None, None).unwrap();
+        assert_eq!(lib.playlists[0].tracks[0], saved);
+        lib.edit(LibraryCommand::DeletePlaylist("p1".into()), None, None).unwrap();
+        lib.save(&path).unwrap();
+        assert_eq!(RadioLibrary::load(&path).unwrap(), lib);
+        assert!(lib.track(&saved).is_some());
         assert!(!path.with_extension("toml.tmp").exists());
         fs::create_dir(path.with_extension("toml.tmp")).unwrap();
         assert!(RadioLibrary::default().save(&path).is_err());

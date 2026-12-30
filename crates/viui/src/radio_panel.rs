@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use pengvin_mod::overlay::Overlay;
 use serde::{Deserialize, Serialize};
 
+use crate::radio_library::{LibraryCommand, RepeatMode};
+use crate::ui_kit;
 use crate::input::PointerFrame;
 use crate::layout::HudLayout;
 use crate::render::{CustomFontCache, Rect, draw_button, draw_panel_shell_ex, draw_slider};
@@ -126,7 +128,20 @@ struct FavoritesFile {
     favorites: Vec<u32>,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RadioPanelTab {
+    #[default]
+    Stations,
+    Favorites,
+    Playlists,
+}
+
 pub struct RadioPanel {
+    tab: RadioPanelTab,
+    selected_playlist: Option<String>,
+    fav_scroll: usize,
+    pl_scroll: usize,
+    pl_track_scroll: usize,
     pub open: bool,
     pub session: u32,
     favorites: Vec<u32>,
@@ -159,6 +174,11 @@ impl RadioPanel {
             .map(|f| f.favorites)
             .unwrap_or_default();
         Self {
+            tab: RadioPanelTab::default(),
+            selected_playlist: None,
+            fav_scroll: 0,
+            pl_scroll: 0,
+            pl_track_scroll: 0,
             open: false,
             session: 0,
             favorites,
@@ -256,58 +276,186 @@ impl RadioPanel {
         } else { None }
     }
 
-    pub fn render_and_interact(
+    fn library_body(
         &mut self,
-        keys: MenuKeys,
         surface: &Overlay,
-        fonts: &mut CustomFontCache,
-        svg_atlas: &mut SvgAtlasCache,
-        pointer: PointerFrame,
-        layout: &HudLayout,
         theme: &ResolvedTheme,
         radio: &RadioSnapshot,
-        spectrum: &[f32; 20],
+        pointer: PointerFrame,
+        area: Rect,
         interactive: bool,
-    ) -> Option<RadioCommand> {
-        if !self.open {
-            return None;
-        }
-        if pointer.left_released {
-            self.dragging_vol = false;
-            self.dragging_seek = false;
-            self.last_sent_vol = None;
-        }
-
-        let sw = surface.width.max(640.0);
-        let sh = surface.height.max(360.0);
-        let rect = if let Some(elem) = layout.find("radio_panel") {
-            if !elem.visible {
-                return None;
+        current: Option<&str>,
+    ) -> Option<LibraryCommand> {
+        use LibraryCommand::*;
+        let lib = &radio.library;
+        let x = area.x;
+        let mut y = area.y;
+        let right = x + area.w;
+        let hit = |r: Rect| interactive && r.contains(pointer.x, pointer.y);
+        let button = |r: Rect, label: &str, active: bool, enabled: bool| {
+            draw_button(surface, r, label, active, enabled && hit(r), enabled, theme);
+            enabled && pointer.left_pressed && hit(r)
+        };
+        let scroll = |offset: &mut usize, bounds: Rect, max: usize| {
+            if hit(bounds) {
+                *offset = offset.saturating_add_signed(-(pointer.wheel.signum() as isize));
             }
-            Rect::from_array(elem.screen_rect_px(sw, sh))
-        } else {
-            Rect::new((sw - 580.0) * 0.5, (sh - 460.0) * 0.5, 580.0, 460.0)
+            *offset = (*offset).min(max);
         };
-
-        let pause_prefix = if radio.paused { "[PAUSED] " } else { "" };
-        let active_label = if !radio.radio_on {
-            "RADIO OFF  [F10]".to_owned()
-        } else if !radio.now_playing.is_empty() {
-            format!("{pause_prefix}{}  |  {}  [F10]", radio.now_playing, radio.stations.len())
-        } else if let Some(st) = radio.stations.iter().find(|s| s.hash == radio.active_hash) {
-            format!("{pause_prefix}{}  [F10]", st.name)
+        let mut action = None;
+        let playlists = &lib.playlists;
+        if self.selected_playlist.as_deref().and_then(|id| lib.playlist(id)).is_none() {
+            self.selected_playlist = playlists.first().map(|p| p.id.clone());
+            self.pl_track_scroll = 0;
+            self.pl_scroll = 0;
+        }
+        let editing = self.tab == RadioPanelTab::Playlists;
+        if editing {
+            let strip = Rect::new(x, y, area.w - 118., 27.);
+            let slots = (strip.w / 105.).floor().max(1.) as usize;
+            scroll(&mut self.pl_scroll, strip, playlists.len().saturating_sub(slots));
+            let step = strip.w / slots as f32;
+            for (i, p) in playlists.iter().skip(self.pl_scroll).take(slots).enumerate() {
+                let r = Rect::new(x + step * i as f32, y, step - 5., 27.);
+                if button(r, &p.name, self.selected_playlist.as_ref() == Some(&p.id), true) {
+                    self.selected_playlist = Some(p.id.clone());
+                    self.pl_track_scroll = 0;
+                }
+            }
+            if button(Rect::new(right - 118., y, 65., 27.), "+ New", false, true) {
+                let mut n = playlists.len() + 1;
+                let mut name = format!("Playlist {n}");
+                while playlists.iter().any(|p| p.name == name) {
+                    n += 1;
+                    name = format!("Playlist {n}");
+                }
+                action = Some(Create(name));
+            }
+            if button(Rect::new(right - 48., y, 48., 27.), "Del", false, self.selected_playlist.is_some())
+                && let Some(id) = &self.selected_playlist
+            {
+                action = Some(DeletePlaylist(id.clone()));
+            }
+            y += 34.;
+        }
+        let selected = self.selected_playlist.as_deref().and_then(|id| lib.playlist(id));
+        let (tracks, offset, empty) = if editing {
+            let Some(p) = selected else {
+                ui_kit::body(
+                    surface,
+                    Rect::new(x, y, area.w, 44.),
+                    "Create a playlist with + New.",
+                    13.,
+                    theme.text_muted,
+                    1,
+                );
+                return action;
+            };
+            let active = radio.playlist_id.as_ref() == Some(&p.id);
+            // Keep the edit target visible even when its pill has scrolled out of view.
+            let name_x = if active { 358. } else { 158. };
+            ui_kit::body(surface, Rect::new(x + name_x, y, area.w - name_x, 27.), &p.name, 13., theme.text_muted, 2);
+            let control = |dx, w| Rect::new(x + dx, y, w, 27.);
+            if button(control(0., 64.), if active { "Stop" } else { "Play" }, active, active || !p.tracks.is_empty()) {
+                action = Some(if active { Stop } else { Play(p.id.clone(), 0) });
+            }
+            if button(control(70., 80.), "+ Song", false, current.is_some())
+                && let Some(id) = current
+            {
+                action = Some(Add(p.id.clone(), id.into()));
+            }
+            if active {
+                let (label, next) = match p.repeat {
+                    RepeatMode::Off => ("Rpt: Off", RepeatMode::One),
+                    RepeatMode::One => ("Rpt: One", RepeatMode::All),
+                    RepeatMode::All => ("Rpt: All", RepeatMode::Off),
+                };
+                if button(control(156., 90.), label, p.repeat != RepeatMode::Off, true) {
+                    action = Some(Repeat(next));
+                }
+                if button(control(252., 98.), if p.shuffle { "Shuf: On" } else { "Shuf: Off" }, p.shuffle, true) {
+                    action = Some(Shuffle(!p.shuffle));
+                }
+            }
+            y += 34.;
+            (&p.tracks, &mut self.pl_track_scroll, "No tracks yet — add the current song or choose +PL in Favorites.")
         } else {
-            format!("{pause_prefix}{} Stations  [F10]", radio.stations.len())
+            (&lib.favorites, &mut self.fav_scroll, "No favorite songs yet — click * Fav while a song is playing.")
         };
-        let show_bg = layout
-            .find("radio_panel")
-            .is_none_or(|e| e.effective_background(theme.hud_widget_backgrounds));
-        draw_panel_shell_ex(surface, fonts, rect, "PC RADIO TUNER", &active_label, theme, show_bg);
+        let list = Rect::new(x, y, area.w, area.y + area.h - y);
+        let visible = (list.h / 33.).floor() as usize;
+        scroll(offset, list, tracks.len().saturating_sub(visible));
+        if tracks.is_empty() {
+            ui_kit::body(surface, list, empty, 13., theme.text_muted, 1);
+        }
+        for (i, id) in tracks.iter().enumerate().skip(*offset).take(visible) {
+            let row = Rect::new(x, y, area.w - 108., 31.);
+            let playing = current == Some(id.as_str());
+            ui_kit::draw_setting_row(surface, row, playing, hit(row));
+            ui_kit::draw_hairline(surface, x, y + 32., area.w, theme);
+            let track = lib.track(id);
+            let mut label = track.map(|t| &t.title).filter(|s| !s.is_empty()).unwrap_or(id).clone();
+            if let Some(t) = track {
+                if !t.artist.is_empty() {
+                    label.push_str(" — ");
+                    label.push_str(&t.artist);
+                }
+                ui_kit::body(
+                    surface,
+                    Rect::new(x + row.w - 60., y, 54., row.h),
+                    &format_mm_ss(t.duration_s),
+                    12.,
+                    theme.text_muted,
+                    2,
+                );
+            }
+            ui_kit::body(
+                surface,
+                Rect::new(x + 8., y, row.w - 70., row.h),
+                &label,
+                13.,
+                if playing { ui_kit::BONE } else { theme.text_primary },
+                0,
+            );
+            let play = hit(row) && pointer.left_pressed;
+            let remove = button(Rect::new(right - 30., y + 2., 30., 27.), "X", false, true);
+            if let Some(p) = selected.filter(|_| editing) {
+                if play {
+                    action = Some(Play(p.id.clone(), i));
+                }
+                if remove {
+                    action = Some(Remove(p.id.clone(), i));
+                }
+                if button(Rect::new(right - 100., y + 2., 30., 27.), "^", false, i > 0) {
+                    action = Some(Move(p.id.clone(), i, i - 1));
+                }
+                if button(Rect::new(right - 65., y + 2., 30., 27.), "v", false, i + 1 < tracks.len()) {
+                    action = Some(Move(p.id.clone(), i, i + 1));
+                }
+            } else {
+                if play {
+                    action = Some(Song(id.clone()));
+                }
+                if remove {
+                    action = Some(Unfavorite(id.clone()));
+                }
+                if button(Rect::new(right - 100., y + 2., 65., 27.), "+PL", false, selected.is_some())
+                    && let Some(p) = selected
+                {
+                    action = Some(Add(p.id.clone(), id.clone()));
+                }
+            }
+            y += 33.;
+        }
+        action
+    }
 
-        let pad = 14.0;
-        let ix = rect.x + pad;
-        let iw = rect.w - pad * 2.0;
-        let mut cy = rect.y + 48.0;
+    fn stations(
+        &mut self, keys: MenuKeys, surface: &Overlay, svg_atlas: &mut SvgAtlasCache,
+        pointer: PointerFrame, theme: &ResolvedTheme, radio: &RadioSnapshot,
+        interactive: bool, rect: Rect, body: Rect,
+    ) -> Option<RadioCommand> {
+        let (ix, mut cy, iw) = (body.x, body.y, body.w);
         let mut command = None;
 
         // 1. Pinned Favorites bar.
@@ -363,8 +511,7 @@ impl RadioPanel {
         }
 
         // 2. Scrollable All-Stations grid.
-        let footer_h = 96.0;
-        let grid_h = (rect.y + rect.h - footer_h - cy).max(120.0);
+        let grid_h = body.y + body.h - cy - 18.;
         let cols = if iw >= 560.0 { 3 } else { 2 };
         let row_h = 34.0;
         let gap = 7.0;
@@ -449,6 +596,89 @@ impl RadioPanel {
                 }
             }
         }
+
+        command
+    }
+
+    pub fn render_and_interact(
+        &mut self,
+        keys: MenuKeys,
+        surface: &Overlay,
+        fonts: &mut CustomFontCache,
+        svg_atlas: &mut SvgAtlasCache,
+        pointer: PointerFrame,
+        layout: &HudLayout,
+        theme: &ResolvedTheme,
+        radio: &RadioSnapshot,
+        spectrum: &[f32; 20],
+        interactive: bool,
+    ) -> Option<RadioCommand> {
+        if !self.open {
+            return None;
+        }
+        if pointer.left_released {
+            self.dragging_vol = false;
+            self.dragging_seek = false;
+            self.last_sent_vol = None;
+        }
+
+        let sw = surface.width.max(640.0);
+        let sh = surface.height.max(360.0);
+        let rect = if let Some(elem) = layout.find("radio_panel") {
+            if !elem.visible {
+                return None;
+            }
+            Rect::from_array(elem.screen_rect_px(sw, sh))
+        } else {
+            Rect::new((sw - 580.0) * 0.5, (sh - 460.0) * 0.5, 580.0, 460.0)
+        };
+
+        let pause_prefix = if radio.paused { "[PAUSED] " } else { "" };
+        let active_label = if !radio.radio_on {
+            "RADIO OFF  [F10]".to_owned()
+        } else if !radio.now_playing.is_empty() {
+            format!("{pause_prefix}{}  |  {}  [F10]", radio.now_playing, radio.stations.len())
+        } else if let Some(st) = radio.stations.iter().find(|s| s.hash == radio.active_hash) {
+            format!("{pause_prefix}{}  [F10]", st.name)
+        } else {
+            format!("{pause_prefix}{} Stations  [F10]", radio.stations.len())
+        };
+        let show_bg = layout
+            .find("radio_panel")
+            .is_none_or(|e| e.effective_background(theme.hud_widget_backgrounds));
+        draw_panel_shell_ex(surface, fonts, rect, "PC RADIO TUNER", &active_label, theme, show_bg);
+
+        let pad = 14.0;
+        let ix = rect.x + pad;
+        let iw = rect.w - pad * 2.0;
+        let current = radio.current_song();
+        let tabs = [
+            (RadioPanelTab::Stations, "STATIONS".to_owned()),
+            (RadioPanelTab::Favorites, format!("FAVORITES ({})", radio.library.favorites.len())),
+            (RadioPanelTab::Playlists, format!("PLAYLISTS ({})", radio.library.playlists.len())),
+        ];
+        let step = iw / tabs.len() as f32;
+        let tab_rect = |i: usize| Rect::new(ix + i as f32 * step, rect.y + 46., step, 26.);
+        if interactive && pointer.left_pressed
+            && let Some(i) = (0..tabs.len()).find(|&i| tab_rect(i).contains(pointer.x, pointer.y))
+        {
+            self.tab = tabs[i].0;
+        }
+        for (i, (tab, label)) in tabs.iter().enumerate() {
+            let r = tab_rect(i);
+            let hover = interactive && r.contains(pointer.x, pointer.y);
+            let active = *tab == self.tab;
+            ui_kit::draw_setting_row(surface, r, active, hover);
+            ui_kit::body(surface, r, label, 13., if active { theme.accent } else { theme.text_muted }, 1);
+        }
+        ui_kit::draw_hairline(surface, ix, rect.y + 72., iw, theme);
+        let body = Rect::new(ix, rect.y + 80., iw, rect.h - 176.);
+        let mut command = if self.tab == RadioPanelTab::Stations {
+            self.stations(keys, surface, svg_atlas, pointer, theme, radio, interactive, rect, body)
+        } else {
+            self.library_body(surface, theme, radio, pointer, body, interactive, current.as_ref().map(|t| t.id.as_str()))
+                .map(RadioCommand::Library)
+        };
 
         // 3. Footer Row 1: Track progress / interactive seek bar.
         let prog_y = rect.y + rect.h - 86.0;
@@ -536,12 +766,9 @@ impl RadioPanel {
 
         // 4. Footer Row 2: Media transport controls + Volume slider.
         let fy = rect.y + rect.h - 50.0;
-        let btn_gap = 6.0;
-        let pwr_w = 86.0;
-        let prev_w = 40.0;
-        let rst_w = 44.0;
-        let pause_w = 64.0;
-        let next_w = 40.0;
+        let compact = iw < 452.;
+        let btn_gap = if compact { 1. } else { 6. };
+        let (pwr_w, prev_w, rst_w, pause_w, next_w, fav_w) = (90., 34., 38., 54., 34., 64.);
 
         let mut bx = ix;
         let pwr_r = Rect::new(bx, fy, pwr_w, 32.0);
@@ -553,7 +780,16 @@ impl RadioPanel {
         let pause_r = Rect::new(bx, fy, pause_w, 32.0);
         bx += pause_w + btn_gap;
         let skip_r = Rect::new(bx, fy, next_w, 32.0);
-        bx += next_w + 12.0;
+        bx += next_w + btn_gap;
+        let fav_r = Rect::new(bx, fy, fav_w, 32.);
+        bx += fav_w + if compact { 9. } else { 12. };
+        let can_fav = current.is_some();
+        let is_fav = current.is_some_and(|t| radio.library.favorites.contains(&t.id));
+        let fav_hov = interactive && fav_r.contains(pointer.x, pointer.y);
+        draw_button(surface, fav_r, if is_fav { "* Saved" } else { "* Fav" }, is_fav, fav_hov, can_fav, theme);
+        if can_fav && fav_hov && pointer.left_pressed {
+            command = Some(RadioCommand::Library(LibraryCommand::Favorite));
+        }
 
         let vol_w = (ix + iw - bx).max(96.0);
         let vol_r = Rect::new(bx, fy - 2.0, vol_w, 34.0);
@@ -618,8 +854,145 @@ impl RadioPanel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn playing_radio() -> RadioSnapshot {
+        RadioSnapshot {
+            has_radio: true,
+            radio_on: true,
+            active_hash: 1,
+            playing_hash: Some(1),
+            current_track_category_hash: 2,
+            current_track_media_hash: 3,
+            track_sound_hash: 3,
+            ..Default::default()
+        }
+    }
+
+    fn panel() -> RadioPanel {
+        let mut panel = RadioPanel::new(Path::new(env!("CARGO_MANIFEST_DIR")));
+        panel.open = true;
+        panel
+    }
+
+    // Negative offsets measure from the right and bottom edges.
+    fn interact(panel: &mut RadioPanel, radio: &RadioSnapshot, x: f32, y: f32, wheel: i32) -> Option<RadioCommand> {
+        let surface = crate::svg_atlas::tests::test_overlay();
+        let layout = HudLayout::default();
+        let r = Rect::from_array(layout.find("radio_panel").unwrap().screen_rect_px(surface.width, surface.height));
+        let pointer = PointerFrame {
+            x: r.x + if x < 0. { r.w + x } else { x },
+            y: r.y + if y < 0. { r.h + y } else { y },
+            left_pressed: wheel == 0,
+            wheel,
+            ..Default::default()
+        };
+        panel.render_and_interact(
+            MenuKeys::default(),
+            &surface,
+            &mut CustomFontCache::default(),
+            &mut SvgAtlasCache::default(),
+            pointer,
+            &layout,
+            &crate::theme::ThemePack::default().resolve(),
+            radio,
+            &radio.spectrum,
+            true,
+        )
+    }
+
+    #[test]
+    fn footer_favorite_requires_current_song() {
+        let mut panel = panel();
+        assert_eq!(interact(&mut panel, &RadioSnapshot::default(), 326., -34., 0), None);
+        let mut radio = playing_radio();
+        for _ in 0..2 {
+            assert_eq!(
+                interact(&mut panel, &radio, 326., -34., 0),
+                Some(RadioCommand::Library(LibraryCommand::Favorite))
+            );
+            let current = radio.current_song();
+            std::sync::Arc::make_mut(&mut radio.library).edit(LibraryCommand::Favorite, None, current).unwrap();
+        }
+        assert!(radio.library.favorites.is_empty());
+    }
+
+    #[test]
+    fn favorites_play_add_and_unfavorite() {
+        use LibraryCommand::*;
+        let mut panel = panel();
+        let mut radio = playing_radio();
+        let current = radio.current_song().unwrap();
+        let id = current.id.clone();
+        std::sync::Arc::make_mut(&mut radio.library).edit(Favorite, None, Some(current)).unwrap();
+        radio.radio_on = false;
+        assert_eq!(interact(&mut panel, &radio, 280., 58., 0), None);
+        assert_eq!(interact(&mut panel, &radio, -85., 95., 0), None);
+        std::sync::Arc::make_mut(&mut radio.library).edit(Create("Mix".into()), None, None).unwrap();
+        for (x, expected) in [(50., Song(id.clone())), (-85., Add("p1".into(), id.clone())), (-28., Unfavorite(id))] {
+            assert_eq!(interact(&mut panel, &radio, x, 95., 0), Some(RadioCommand::Library(expected)));
+        }
+    }
+
+    #[test]
+    fn playlist_selection_survives_tab_switch_and_recovers_after_deletion() {
+        use LibraryCommand::*;
+        let mut panel = panel();
+        let mut radio = playing_radio();
+        let current = radio.current_song().unwrap();
+        let id = current.id.clone();
+        let lib = std::sync::Arc::make_mut(&mut radio.library);
+        lib.edit(Favorite, None, Some(current)).unwrap();
+        for n in 1..=8 {
+            lib.edit(Create(format!("Mix {n}")), None, None).unwrap();
+        }
+        interact(&mut panel, &radio, -80., 58., 0);
+        interact(&mut panel, &radio, 50., 93., -1);
+        interact(&mut panel, &radio, 50., 93., 0);
+        interact(&mut panel, &radio, 280., 58., 0);
+        let add = |pl: &str| Some(RadioCommand::Library(Add(pl.into(), id.clone())));
+        assert_eq!(interact(&mut panel, &radio, -85., 95., 0), add("p2"));
+        std::sync::Arc::make_mut(&mut radio.library).edit(DeletePlaylist("p2".into()), None, None).unwrap();
+        assert_eq!(interact(&mut panel, &radio, -85., 95., 0), add("p1"));
+        assert_eq!(panel.pl_scroll, 0);
+    }
+
+    #[test]
+    fn playlist_controls_and_scrolled_track_actions() {
+        use LibraryCommand::*;
+        let mut panel = panel();
+        let mut radio = playing_radio();
+        let current = radio.current_song().unwrap();
+        let id = current.id.clone();
+        assert_eq!(interact(&mut panel, &radio, -80., 58., 0), None);
+        let create = Create("Playlist 1".into());
+        assert_eq!(interact(&mut panel, &radio, -100., 93., 0), Some(RadioCommand::Library(create.clone())));
+        std::sync::Arc::make_mut(&mut radio.library).edit(create, None, None).unwrap();
+        assert_eq!(interact(&mut panel, &radio, 45., 127., 0), None);
+        let add = Add("p1".into(), id);
+        assert_eq!(interact(&mut panel, &radio, 110., 127., 0), Some(RadioCommand::Library(add.clone())));
+        let lib = std::sync::Arc::make_mut(&mut radio.library);
+        lib.edit(add.clone(), None, Some(current)).unwrap();
+        for _ in 0..10 {
+            lib.edit(add.clone(), None, None).unwrap();
+        }
+        assert_eq!(interact(&mut panel, &radio, 45., 127., 0), Some(RadioCommand::Library(Play("p1".into(), 0))));
+        radio.playlist_id = Some("p1".into());
+        assert_eq!(interact(&mut panel, &radio, 50., 163., -1), None);
+        for (x, y, expected) in [
+            (45., 127., Stop),
+            (195., 127., Repeat(RepeatMode::One)),
+            (300., 127., Shuffle(true)),
+            (50., 163., Play("p1".into(), 1)),
+            (-100., 163., Move("p1".into(), 1, 0)),
+            (-60., 163., Move("p1".into(), 1, 2)),
+            (-28., 163., Remove("p1".into(), 1)),
+            (-40., 93., DeletePlaylist("p1".into())),
+        ] {
+            assert_eq!(interact(&mut panel, &radio, x, y, 0), Some(RadioCommand::Library(expected)));
+        }
+    }
 
     #[test]
     fn silent_receiver_never_highlights_the_tuned_station_by_index() {
