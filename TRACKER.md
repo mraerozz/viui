@@ -1,6 +1,6 @@
 # VIUI — Open Bugs & Roadmap
 
-Last updated: 2026-12-30 (v0.3.0)
+Last updated: 2026-12-31 (v0.4.0-dev)
 
 See [VISION.md](./VISION.md) for the project's core engineering standard and screenshot-verified Definition of Done.
 This tracker lists **only open bugs, active milestones, and planned features**. Completed items are removed as they are verified and committed.
@@ -50,6 +50,20 @@ See [VISION.md](./VISION.md) Standard #4: **Built-In Rust Stock core must be com
 ### Phase 3 — Minimap & Addon Polish
 - [ ] Verify Shift+F8 gizmo alignment with the live minimap target at 1280×720, 2560×1440, and 3440×1440 (normal, expanded, and after editor moves/scaling) while moving/in-vehicle.
 - [ ] Measure any remaining Pause `first_draw_to_render_ms` gap after `ink_mist`/`brush_*` canvas prewarming.
+
+### Phase 4 — Multi-Port Compatibility (Vodka, LARP More Better & Other Community Ports)
+Because PengVIn, **Vodka** (Vodka / Vodka Continued), and **LARP More Better** run the same underlying `1.0.2.1` title binary, VIUI's reverse-engineered `fwui` ViewModel bindings, RVAs, prologue-checked detours, native hashes, Coastal Wayfinding stock UI, and Luau pack ecosystem can be shared 1:1 once host-specific glue is isolated behind a thin port backend.
+- [ ] **Decouple Host ABI (`viui-core` + `HostBackend` trait):** Extract port-agnostic UI core, `fwui` ViewModel snapshots/actions, `1.0.2.1` RVA/native logic, and the Luau runtime from direct `pengvin-mod` coupling into a trait boundary covering 6 host surfaces:
+  1. Lifecycle (`init`/`tick`/`shutdown`), logging, persistent config, console commands, and data/pack directory discovery.
+  2. 2D overlay drawing (rects, textured `MeshVertex` meshes, clip stacks, RGBA texture upload/free, glyph measurement/draw).
+  3. Keyboard/mouse/wheel input polling and clean exclusive input capture/release.
+  4. Base-relative memory access, `title_timestamp` build gating, prologue-checked Win64 detours, and Win64 native invocation (`title_tls_block`).
+  5. Cross-mod event bus (`viui-sdk` topics: `viui:ready`, `viui:register_pack_dir`, `viui:register_panel`, `viui:state_*`).
+  6. Keybind/action registration with host-native or fallback hotkey bindings.
+- [ ] **Zero-Regression Reference Backend (`viui-host-pengvin`):** Keep Linux `x86_64` `libviui.so` (strictly exporting `pengvin_mod_entry`, offline `--locked` workspace build) as the first-class PengVIn backend with identical behavior for existing users and addons.
+- [ ] **Vodka & LARP More Better Backends (Windows `x86_64` `.dll` / Native Loader Shims):** Research and document official loader entrypoints, swapchain/overlay integration (D3D12/Vulkan/host overlay without conflicting with port-native overlays such as Vodka `F9` or `larp_hal.dll`), Win64 detour/trampoline APIs, and `mods/` directory layouts for **Vodka** and **LARP More Better**; implement thin adapter crates (`viui-host-vodka`, `viui-host-larp`) with cross-compilation support (`x86_64-pc-windows-gnu` / `msvc`).
+- [ ] **Port-Agnostic Luau Addon Packs:** Keep standalone packs (`viui-pack-ink-blade`, `viui-pack-survival-cross`, `viui-pack-template`, and community packs) 100% portable with zero script or asset changes across PengVIn, Vodka, and LARP More Better — supporting both event-bus registration and direct drop-in `packs/` folder discovery on ports without an inter-mod event bus.
+- [ ] **Per-Port Verification Matrix:** Define and pass a smoke + behavioral checklist per port (clean load/unload, zero swapchain/overlay conflict, verified `1.0.2.1` title-build gate, input capture/release, clean exit) before marking a port tier supported.
 
 ---
 
