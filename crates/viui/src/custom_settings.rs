@@ -1639,6 +1639,10 @@ pub fn snapshot_settings_vm_with_labels(
 /// Applies a validated `SettingsMutation` directly on the script `tick()` thread, calling
 /// `vt60[1](item_ptr + 0x60)` (`on_changed`).
 pub fn apply_settings_mutation(mem: Memory, mutation: SettingsMutation) -> bool {
+    let base = crate::fwui_hooks::title_base_addr();
+    if base == 0 {
+        return false;
+    }
     let call_on_changed = |item_ptr: usize| -> bool {
         let Some(vt60) =
             (unsafe { mem.read_val::<usize>(item_ptr + ITEM_VT60_OFF) }).filter(|&p| is_canonical_ptr(p))
@@ -1710,8 +1714,7 @@ pub fn apply_settings_mutation(mem: Memory, mutation: SettingsMutation) -> bool 
             (unsafe { mem.write(ptr + ITEM_MIN_OFF, &clamped.to_le_bytes()) }) && call_on_changed(ptr)
         }
         SettingsMutation::TriggerPengvinAction { action_hash } => {
-            let base = crate::fwui_hooks::title_base_addr();
-            if action_hash == 0 || base == 0 {
+            if action_hash == 0 {
                 return false;
             }
             let args = [&action_hash as *const u32 as u64, 0, 0x48];
@@ -1726,8 +1729,7 @@ pub fn apply_settings_mutation(mem: Memory, mutation: SettingsMutation) -> bool 
             call_on_changed(ptr)
         }
         SettingsMutation::RestoreTab { vm_ptr } => {
-            let base = crate::fwui_hooks::title_base_addr();
-            if base == 0 || vm_ptr < 0x10000 {
+            if vm_ptr < 0x10000 {
                 return false;
             }
             // ABI verified 0x1423a70b0: (vm: usize) -> void.

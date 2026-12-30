@@ -1,6 +1,6 @@
 # VIUI — Open Bugs & Roadmap
 
-Last updated: 2026-12-29
+Last updated: 2026-12-30
 
 See [VISION.md](./VISION.md) for the project's core engineering standard and screenshot-verified Definition of Done.
 This tracker lists **only open bugs, active milestones, and planned features**. Completed items are removed as they are verified and committed.
@@ -11,6 +11,7 @@ This tracker lists **only open bugs, active milestones, and planned features**. 
 
 See [VISION.md](./VISION.md) Standard #4: **Built-In Rust Stock theme must be complete for every screen/modal first**, with Luau hooks and showcase packs (`ink-blade`, `survival-cross`) layered on top as PoCs.
 
+- [ ] **PR #438 interactive Save/Load delete guard check** — Checked 1.0.2.1 hook installation (including `SetViewport`/`UpdateColor` over host inline hooks), `radio_level_hooked`, `timecycle_hooked`, `postfx_hooked`, and clean `rc=0` exit are live-verified with zero warnings. Still pending live: triggering the host delete dialog over scripted Save/Load (Escape, mouse cancel, and explicit confirmation on a disposable save slot) and disabled-at-startup verification.
 - [ ] **Wave 3 live verification** — Verify controller-free wheel focus and Accept, tab and health events, vehicle focus flags, carousel selection, known-station tuning, primary actions, Game drawer readback and Photo adjustments. Boost, sub-item cycling and unmapped Photo commands require physical input.
 - [ ] **Wave 1 live verification** — Check native Back after Resume rejection, localized Settings tabs, hold and multi-button alerts, Help icons, Photo focus and physical exit, and radio replay. Use opt-in `viui.trace` to verify episode bindings and carousel station hashes before associating captured logos with stations.
 - [ ] **Phase B-2/B-3 live verification** — Verify Stock and showcase 0.1.6 in-car quick select at 16:9 and 21:9. Check hold/release, scrolling and logo clipping, control and playback changes, episode navigation, dismissal, native restoration and on-foot wheel handoff. Confirm X clicks, scroll routing and input release across pages, F10 handoff, R deck cycling, Q/E tuning, station-specific skips and vehicle actions, circular logo recapture and refresh, and spectrum movement with audible, muted and paused playback.

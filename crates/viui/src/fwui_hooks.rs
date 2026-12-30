@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use pengvin_mod::detours::{DetourDesc, HOOK_OK};
+use pengvin_mod::detours::{DetourDesc, HOOK_BYTES_DIFFER, HOOK_OK};
 use pengvin_mod::hooks::{Memory, Regs};
 use pengvin_mod::{Host, LogLevel};
 
@@ -24,6 +24,91 @@ use crate::layout::{HudElementLayout, HudLayout, SfViewport, transform_sf_viewpo
 use crate::theme::ResolvedTheme;
 use crate::render::Rect;
 use crate::vehicle_menu::{self, QuickSelectOwner, VehicleMenuSnapshot};
+
+pub(crate) const SUPPORTED_TITLE_TIMESTAMP: u32 = 1_794_606_036;
+static WARNED_UNSUPPORTED_BUILD: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn is_supported_title_timestamp(ts: u32) -> bool {
+    ts == SUPPORTED_TITLE_TIMESTAMP
+}
+
+pub(crate) fn is_supported_title_build(host: Host) -> bool {
+    is_supported_title_timestamp(host.title_timestamp())
+}
+
+fn check_title_build(host: Host) -> bool {
+    if is_supported_title_build(host) {
+        return true;
+    }
+    if !WARNED_UNSUPPORTED_BUILD.swap(true, Ordering::Relaxed) {
+        host.log(LogLevel::Warn, &format!(
+            "viui: unsupported title build (timestamp {}). Hooks disabled. Expected 1.0.2.1 ({SUPPORTED_TITLE_TIMESTAMP}).",
+            host.title_timestamp(),
+        ));
+    }
+    false
+}
+
+// Only scalar, pointer and unit returns cross this boundary. Their defaults
+// are zero, null and () respectively.
+fn guard_detour<T: Default>(callback: impl FnOnce() -> T) -> T {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(callback)) {
+        Ok(value) => value,
+        Err(payload) => {
+            // A custom panic payload can itself panic on drop.
+            std::mem::forget(payload);
+            T::default()
+        }
+    }
+}
+
+// ABI verified 0x1413cbca0: push rsi; push rdi; sub rsp, 0x68; vmovaps [rsp+0x50], xmm9
+const SET_VIEWPORT_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x68, 0xc5, 0x78, 0x29, 0x4c, 0x24, 0x50,
+];
+// ABI verified 0x140593c00: push r15..rbx; sub rsp, 0xd8
+const SYNC_TRANSFORM_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xd8, 0x00, 0x00, 0x00,
+];
+// ABI verified 0x14530d5e0: push rsi; push rdi; push rbx; sub rsp, 0x20; mov eax, [rcx+0x12e4]
+const SCENE_TREE_UPDATE_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x20, 0x8b, 0x81, 0xe4, 0x12, 0x00, 0x00,
+];
+// ABI verified 0x141833c20: push r14..rbx; sub rsp, 0x58; mov rsi, rcx
+const MINIMAP_UPDATE_VP_PROLOGUE: &[u8] = &[
+    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xec, 0x58, 0x48, 0x89, 0xce,
+];
+// ABI verified 0x140591a10: push rsi; push rdi; sub rsp, 0x28; lea rdi, [rsp+0x24]; mov rsi, rdx
+const UPDATE_COLOR_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x8d, 0x7c, 0x24, 0x24, 0x48, 0x89, 0xd6,
+];
+// ABI verified 0x145949b30: push rsi; push rdi; sub rsp, 0x28; mov rsi, rcx
+const PAGE_ON_ATTACH_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce,
+];
+// ABI verified 0x1422bc450: push rsi; push rdi; sub rsp, 0x28; mov rsi, rcx
+const PAGE_ON_DETACH_PROLOGUE: &[u8] = &[
+    0x56, 0x57, 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce,
+];
+// ABI verified 0x1404ffe10: push rsi; sub rsp, 0x20; mov eax, ecx; not eax; test eax, 0x3fffff
+const TEXT_LOOKUP_PROLOGUE: &[u8] = &[
+    0x56, 0x48, 0x83, 0xec, 0x20, 0x89, 0xc8, 0xf7, 0xd0, 0xa9, 0xff, 0xff, 0x3f, 0x00,
+];
+// ABI verified 0x14239d1b0: push r15..rbx; sub rsp, 0x108
+const SELECT_TAB_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec,
+    0x08, 0x01, 0x00, 0x00,
+];
+// ABI verified 0x142434720: push r15..rbx; sub rsp, 0x440
+const SPECIAL_FX_ACTIVATE_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0x40, 0x04,
+    0x00, 0x00,
+];
+// ABI verified 0x140b2cb00: push r15..rbx; sub rsp, 0x78
+const ANIMPOSTFX_PLAY_PROLOGUE: &[u8] = &[
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec,
+    0x78,
+];
 
 // Verified build 1.0.2.1 RVAs.
 const FN_SET_VIEWPORT_RVA: usize = 0x13C_BCA0;
@@ -1679,6 +1764,9 @@ mod pause_tree {
     }
 
     fn data_index(mem: Memory, base: usize, child: usize) -> Option<i32> {
+        if base == 0 {
+            return None;
+        }
         let data = pause_ptr(mem, child + 0xf8)?;
         let vt = pause_ptr(mem, data)?;
         rva_if_image(vt)?;
@@ -2438,6 +2526,10 @@ pub fn radio_volume_gain_db(vol: f32) -> f32 {
 /// Pre-boot entry callback on `LEVEL_SETTER` (`0x4E6_3040`): adjusts the inside channel level
 /// (`xmm1` in dB) for car seat & headphones radio playback when called from `0x42_B9A1`.
 unsafe extern "C" fn hk_radio_level_before(_user: usize, regs: *mut Regs) {
+    guard_detour(|| unsafe { hk_radio_level_before_inner(_user, regs) })
+}
+
+unsafe fn hk_radio_level_before_inner(_user: usize, regs: *mut Regs) {
     if !MOD_ENABLED.load(Ordering::Relaxed) {
         return;
     }
@@ -2705,6 +2797,10 @@ fn mark_app_nodes_dirty(
 /// Executes ALL `SetVisible` and node-dirty mutations strictly on the UI thread to prevent
 /// cross-thread corruption/crashes when toggling `Top-Bar ESC`, `Custom Settings`, or `HUD`.
 unsafe extern "win64" fn hk_scene_tree_update(scene: usize) {
+    guard_detour(|| unsafe { hk_scene_tree_update_inner(scene) })
+}
+
+unsafe fn hk_scene_tree_update_inner(scene: usize) {
     SCENE_TREE_CALLS.fetch_add(1, Ordering::Relaxed);
     let orig_addr = ORIG_SCENE_TREE.load(Ordering::Acquire);
     let mut restore = None;
@@ -3039,6 +3135,10 @@ fn movie_hash_for(movie: usize) -> Option<u32> {
 }
 
 unsafe extern "win64" fn hk_set_viewport(movie: usize, vp_ptr: *const SfViewport) {
+    guard_detour(|| unsafe { hk_set_viewport_inner(movie, vp_ptr) })
+}
+
+unsafe fn hk_set_viewport_inner(movie: usize, vp_ptr: *const SfViewport) {
     SET_VIEWPORT_CALLS.fetch_add(1, Ordering::Relaxed);
     let orig_addr = ORIG_SET_VIEWPORT.load(Ordering::Acquire);
     if orig_addr == 0 {
@@ -3091,6 +3191,10 @@ fn read_f32_pair(addr: usize) -> Option<[f32; 2]> {
 }
 
 unsafe extern "win64" fn hk_sync_transform(node: usize, disp: usize, flag: u8) {
+    guard_detour(|| unsafe { hk_sync_transform_inner(node, disp, flag) })
+}
+
+unsafe fn hk_sync_transform_inner(node: usize, disp: usize, flag: u8) {
     let orig_addr = ORIG_SYNC_TRANSFORM.load(Ordering::Acquire);
     if orig_addr == 0 {
         return;
@@ -3543,24 +3647,26 @@ fn sample_minimap_frame(target: usize, native_valid: bool) -> Option<MinimapLive
 /// Records `MINIMAP_NODE_PTR` / `MINIMAP_TARGET_PTR` and forwards cleanly without mutating
 /// internal coordinates (screen position/scale lives on `HUD_MINIMAP_QUAD_PTR`).
 unsafe extern "win64" fn hk_minimap_update_vp(minimap: usize) {
-    MINIMAP_VP_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
-    let orig_addr = ORIG_MINIMAP_UPDATE_VP.load(Ordering::Acquire);
-    if orig_addr == 0 {
-        return;
-    }
-    let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(orig_addr) };
+    guard_detour(|| {
+        MINIMAP_VP_UPDATE_CALLS.fetch_add(1, Ordering::Relaxed);
+        let orig_addr = ORIG_MINIMAP_UPDATE_VP.load(Ordering::Acquire);
+        if orig_addr == 0 {
+            return;
+        }
+        let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(orig_addr) };
 
-    if minimap > 0x10000 {
-        MINIMAP_NODE_PTR.store(minimap, Ordering::Release);
-        let target = minimap_target(minimap);
-        MINIMAP_TARGET_PTR.store(target, Ordering::Release);
-        sample_native_viewport(target);
-    }
-    orig(minimap);
+        if minimap > 0x10000 {
+            MINIMAP_NODE_PTR.store(minimap, Ordering::Release);
+            let target = minimap_target(minimap);
+            MINIMAP_TARGET_PTR.store(target, Ordering::Release);
+            sample_native_viewport(target);
+        }
+        orig(minimap);
+    })
 }
 
 fn node_layout_size(base: usize, node: usize) -> Option<(f32, f32)> {
-    if node <= 0x10000 {
+    if base == 0 || node <= 0x10000 {
         return None;
     }
     let get_sz: extern "win64" fn(usize) -> *const [f32; 2] =
@@ -3578,6 +3684,10 @@ fn node_layout_size(base: usize, node: usize) -> Option<(f32, f32)> {
 }
 
 unsafe extern "win64" fn hk_update_color(node: usize, disp: usize) {
+    guard_detour(|| unsafe { hk_update_color_inner(node, disp) })
+}
+
+unsafe fn hk_update_color_inner(node: usize, disp: usize) {
     UPDATE_COLOR_CALLS.fetch_add(1, Ordering::Relaxed);
     let orig_addr = ORIG_UPDATE_COLOR.load(Ordering::Acquire);
     if orig_addr == 0 {
@@ -3950,52 +4060,60 @@ fn set_saveload_vm(expected: Option<usize>, vm: usize) {
 }
 
 unsafe extern "win64" fn hk_saveload_set_mode(vm: usize, mode: u32) {
-    set_saveload_vm(None, vm);
-    let addr = ORIG_SAVELOAD_SET_MODE.load(Ordering::Acquire);
-    if addr == 0 {
-        return;
-    }
-    let orig: extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(addr) };
-    orig(vm, mode);
-    if SAVELOAD_VM_PTR.load(Ordering::Acquire) == vm && mode <= 1 {
-        SAVELOAD_MODE_KNOWN.store(true, Ordering::Release);
-        SAVELOAD_GENERATION.fetch_add(1, Ordering::AcqRel);
-        record_saveload_time(&SAVELOAD_T_SET_MODE_MS);
-    }
+    guard_detour(|| {
+        set_saveload_vm(None, vm);
+        let addr = ORIG_SAVELOAD_SET_MODE.load(Ordering::Acquire);
+        if addr == 0 {
+            return;
+        }
+        let orig: extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(addr) };
+        orig(vm, mode);
+        if SAVELOAD_VM_PTR.load(Ordering::Acquire) == vm && mode <= 1 {
+            SAVELOAD_MODE_KNOWN.store(true, Ordering::Release);
+            SAVELOAD_GENERATION.fetch_add(1, Ordering::AcqRel);
+            record_saveload_time(&SAVELOAD_T_SET_MODE_MS);
+        }
+    })
 }
 
 unsafe extern "win64" fn hk_saveload_register(ctrl: usize) -> u8 {
-    let addr = ORIG_SAVELOAD_REGISTER.load(Ordering::Acquire);
-    if addr == 0 {
-        return 0;
-    }
-    let orig: extern "win64" fn(usize) -> u8 = unsafe { std::mem::transmute(addr) };
-    let vm = ctrl.wrapping_add(0x80);
-    set_saveload_vm(None, vm);
-    let ok = orig(ctrl);
-    if ok == 0 {
-        set_saveload_vm(Some(vm), 0);
-    }
-    ok
+    guard_detour(|| {
+        let addr = ORIG_SAVELOAD_REGISTER.load(Ordering::Acquire);
+        if addr == 0 {
+            return 0;
+        }
+        let orig: extern "win64" fn(usize) -> u8 = unsafe { std::mem::transmute(addr) };
+        let vm = ctrl.wrapping_add(0x80);
+        set_saveload_vm(None, vm);
+        let ok = orig(ctrl);
+        if ok == 0 {
+            set_saveload_vm(Some(vm), 0);
+        }
+        ok
+    })
 }
 
 unsafe extern "win64" fn hk_saveload_select(vm: usize, display_idx: u32) {
-    set_saveload_vm(None, vm);
-    let addr = ORIG_SAVELOAD_SELECT.load(Ordering::Acquire);
-    if addr != 0 {
-        let orig: extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(addr) };
-        orig(vm, display_idx);
-    }
+    guard_detour(|| {
+        set_saveload_vm(None, vm);
+        let addr = ORIG_SAVELOAD_SELECT.load(Ordering::Acquire);
+        if addr != 0 {
+            let orig: extern "win64" fn(usize, u32) = unsafe { std::mem::transmute(addr) };
+            orig(vm, display_idx);
+        }
+    })
 }
 
 unsafe extern "win64" fn hk_saveload_dtor(ctrl: usize, flags: u32) -> usize {
-    set_saveload_vm(Some(ctrl.wrapping_add(0x80)), 0);
-    let addr = ORIG_SAVELOAD_DTOR.load(Ordering::Acquire);
-    if addr == 0 {
-        return ctrl;
-    }
-    let orig: extern "win64" fn(usize, u32) -> usize = unsafe { std::mem::transmute(addr) };
-    orig(ctrl, flags)
+    guard_detour(|| {
+        set_saveload_vm(Some(ctrl.wrapping_add(0x80)), 0);
+        let addr = ORIG_SAVELOAD_DTOR.load(Ordering::Acquire);
+        if addr == 0 {
+            return ctrl;
+        }
+        let orig: extern "win64" fn(usize, u32) -> usize = unsafe { std::mem::transmute(addr) };
+        orig(ctrl, flags)
+    })
 }
 
 fn read_saveload_string(
@@ -4190,6 +4308,9 @@ fn refresh_stage() -> std::sync::MutexGuard<'static, SaveLoadRefreshStage> {
 fn publish_saveload_event(
     mem: Memory, base: usize, bus: usize, ctor_rva: usize, arg: Option<u32>,
 ) -> Option<()> {
+    if base == 0 {
+        return None;
+    }
     #[repr(C, align(16))]
     struct EventBuf([u8; 0x20]);
     let mut buf = EventBuf([0; 0x20]);
@@ -4203,6 +4324,9 @@ fn publish_saveload_event(
 }
 
 fn publish_saveload_slots(mem: Memory, base: usize, is_load: bool) -> Option<u64> {
+    if base == 0 {
+        return None;
+    }
     let bus = unsafe { mem.read_val::<usize>(base + GLOBAL_UI_EVENT_BUS_RVA) }?;
     if bus < 0x10000 {
         return None;
@@ -4286,20 +4410,22 @@ fn update_help_visibility(hide: bool) {
 // Selection can run inside the original page attach, before HELP_PAGE_ACTIVE is set.
 // Observe the pointer before forwarding so a nested teardown always wins.
 unsafe extern "win64" fn hk_help_vm_select(vm: usize, propagate: u8) {
-    let base = GAME_BASE.load(Ordering::Acquire);
-    if base != 0
-        && read_u64(vm) == Some((base + VT_HELP_VM_RVA) as u64)
-        && let Ok(mut snapshot) = HELP_VM_SNAPSHOT.lock()
-        && HELP_VM_PTR.swap(vm, Ordering::AcqRel) != vm
-    {
-        *snapshot = None;
-        update_help_visibility(false);
-    }
-    let addr = ORIG_HELP_VM_SELECT.load(Ordering::Acquire);
-    if addr != 0 {
-        let orig: extern "win64" fn(usize, u8) = unsafe { std::mem::transmute(addr) };
-        orig(vm, propagate);
-    }
+    guard_detour(|| {
+        let base = GAME_BASE.load(Ordering::Acquire);
+        if base != 0
+            && read_u64(vm) == Some((base + VT_HELP_VM_RVA) as u64)
+            && let Ok(mut snapshot) = HELP_VM_SNAPSHOT.lock()
+            && HELP_VM_PTR.swap(vm, Ordering::AcqRel) != vm
+        {
+            *snapshot = None;
+            update_help_visibility(false);
+        }
+        let addr = ORIG_HELP_VM_SELECT.load(Ordering::Acquire);
+        if addr != 0 {
+            let orig: extern "win64" fn(usize, u8) = unsafe { std::mem::transmute(addr) };
+            orig(vm, propagate);
+        }
+    })
 }
 
 fn clear_help_vm(expected: Option<usize>) {
@@ -4313,13 +4439,15 @@ fn clear_help_vm(expected: Option<usize>) {
 }
 
 unsafe extern "win64" fn hk_help_vm_dtor(vm: usize) {
-    // Only the validated instance can own the cache. Don't inspect a dying object.
-    clear_help_vm(Some(vm));
-    let addr = ORIG_HELP_VM_DTOR.load(Ordering::Acquire);
-    if addr != 0 {
-        let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(addr) };
-        orig(vm);
-    }
+    guard_detour(|| {
+        // Only the validated instance can own the cache. Don't inspect a dying object.
+        clear_help_vm(Some(vm));
+        let addr = ORIG_HELP_VM_DTOR.load(Ordering::Acquire);
+        if addr != 0 {
+            let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(addr) };
+            orig(vm);
+        }
+    })
 }
 
 struct HelpNode {
@@ -4594,6 +4722,10 @@ fn track_submenu_detach(page: usize) {
 }
 
 unsafe extern "win64" fn hk_page_attach(page: usize) {
+    guard_detour(|| unsafe { hk_page_attach_inner(page) })
+}
+
+unsafe fn hk_page_attach_inner(page: usize) {
     let pre_id = if page > 0x10000 {
         read_u64(page + 0x80)
     } else {
@@ -4672,6 +4804,10 @@ unsafe extern "win64" fn hk_page_attach(page: usize) {
 }
 
 unsafe extern "win64" fn hk_page_detach(page: usize) {
+    guard_detour(|| unsafe { hk_page_detach_inner(page) })
+}
+
+unsafe fn hk_page_detach_inner(page: usize) {
     if page > 0x10000 {
         let menu = read_u64(page + 0x80).is_some_and(transitions::menu_page);
         let was_custom_pause_open =
@@ -4748,6 +4884,10 @@ unsafe extern "win64" fn hk_page_detach(page: usize) {
 }
 
 unsafe extern "win64" fn hk_select_tab(vm: usize) {
+    guard_detour(|| unsafe { hk_select_tab_inner(vm) })
+}
+
+unsafe fn hk_select_tab_inner(vm: usize) {
     if vm > 0x10000 {
         SETTINGS_VM_PTR.store(vm, Ordering::Release);
         if let Some(idx) = read_u32(vm + SETTINGS_VM_TAB_IDX_OFF)
@@ -4791,24 +4931,36 @@ fn dirty_movies_raw() {
 }
 
 unsafe extern "win64" fn hk_special_fx_activate(entry: usize) {
-    if MOD_ENABLED.load(Ordering::Relaxed)
-        && WHEEL_SUPPRESS_NATIVE_FX.load(Ordering::Acquire)
-        && entry >= 0x10000
-    {
-        let ch = read_u32(entry + 0x08).map(|v| (v & 0xFF) as u8).unwrap_or(0);
-        if ch == 0x0A || ch == 0x0B {
-            TIMECYCLE_BLOCKED.fetch_add(1, Ordering::Relaxed);
-            return;
+    guard_detour(|| {
+        if MOD_ENABLED.load(Ordering::Relaxed)
+            && WHEEL_SUPPRESS_NATIVE_FX.load(Ordering::Acquire)
+            && entry >= 0x10000
+        {
+            let ch = read_u32(entry + 0x08).map(|v| (v & 0xFF) as u8).unwrap_or(0);
+            if ch == 0x0A || ch == 0x0B {
+                TIMECYCLE_BLOCKED.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
         }
-    }
-    let orig_addr = ORIG_TIMECYCLE_CHANNEL.load(Ordering::Acquire);
-    if orig_addr != 0 {
-        let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(orig_addr) };
-        orig(entry);
-    }
+        let orig_addr = ORIG_TIMECYCLE_CHANNEL.load(Ordering::Acquire);
+        if orig_addr != 0 {
+            let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(orig_addr) };
+            orig(entry);
+        }
+    })
 }
 
 unsafe extern "win64" fn hk_animpostfx_play(
+    stack_hash: u32,
+    p2: u32,
+    p3: u32,
+    strength: f32,
+    flag: u8,
+) {
+    guard_detour(|| unsafe { hk_animpostfx_play_inner(stack_hash, p2, p3, strength, flag) })
+}
+
+unsafe fn hk_animpostfx_play_inner(
     stack_hash: u32,
     p2: u32,
     p3: u32,
@@ -4851,6 +5003,10 @@ unsafe extern "win64" fn hk_animpostfx_play(
 }
 
 unsafe extern "win64" fn hk_text_lookup(bank: usize, key: u32, p3: usize, p4: usize) -> usize {
+    guard_detour(|| unsafe { hk_text_lookup_inner(bank, key, p3, p4) })
+}
+
+unsafe fn hk_text_lookup_inner(bank: usize, key: u32, p3: usize, p4: usize) -> usize {
     let orig_addr = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
     if orig_addr == 0 {
         return 0;
@@ -4943,6 +5099,9 @@ pub fn title_base_addr() -> usize {
 }
 
 fn release_native_lock(mem: Memory, base: usize, lock: u64) -> bool {
+    if base == 0 {
+        return false;
+    }
     // ABI verified 0x4d9dab0: (recursive_lock*) -> void.
     if let Err(signal) = unsafe { mem.call_win64(base + FN_LOCK_RELEASE_RVA, &[lock]) } {
         eprintln!("viui: native lock {lock:#x} release failed (signal {signal})");
@@ -5123,7 +5282,7 @@ fn resolve_help_text(mem: Memory, key: u32) -> String {
 
 fn resolve_from_text_bank(mem: Memory, key: u32, inline_buttons: bool) -> Option<String> {
     let orig = ORIG_TEXT_LOOKUP.load(Ordering::Acquire);
-    if orig == 0 || !TEXT_BANK_READY.load(Ordering::Acquire) {
+    if title_base_addr() == 0 || orig == 0 || !TEXT_BANK_READY.load(Ordering::Acquire) {
         return None;
     }
     let seen_bank = TEXT_BANK_ARG.load(Ordering::Acquire);
@@ -5241,29 +5400,31 @@ struct ConverterAccessor {
 }
 
 unsafe extern "win64" fn conv_acc_get_ptr(acc: *const ConverterAccessor) -> *const u8 {
-    unsafe { (*acc).data_ptr }
+    guard_detour(|| unsafe { (*acc).data_ptr })
 }
 
 unsafe extern "win64" fn conv_acc_get_size(acc: *const ConverterAccessor) -> usize {
-    unsafe { (*acc).data_size }
+    guard_detour(|| unsafe { (*acc).data_size })
 }
 
 unsafe extern "win64" fn conv_acc_get_type(acc: *const ConverterAccessor) -> u8 {
-    unsafe { (*acc).par_type }
+    guard_detour(|| unsafe { (*acc).par_type })
 }
 
 unsafe extern "win64" fn conv_acc_get_info(
     acc: *const ConverterAccessor,
     out: *mut u8,
 ) -> *mut u8 {
-    // ABI verified 0x14100baec / 0x14100bb20: engine passes tight 8-byte stack slots and writes strictly 6 bytes.
-    let info = unsafe { (*acc).info };
-    unsafe {
-        std::ptr::write_unaligned(out as *mut u32, info.subtype);
-        *out.add(4) = info.kind;
-        *out.add(5) = info.ns;
-    }
-    out
+    guard_detour(|| {
+        // ABI verified 0x14100baec / 0x14100bb20: engine passes tight 8-byte stack slots and writes strictly 6 bytes.
+        let info = unsafe { (*acc).info };
+        unsafe {
+            std::ptr::write_unaligned(out as *mut u32, info.subtype);
+            *out.add(4) = info.kind;
+            *out.add(5) = info.ns;
+        }
+        out
+    })
 }
 
 static CONVERTER_ACCESSOR_VTABLE: ConverterAccessorVtable = ConverterAccessorVtable {
@@ -5333,6 +5494,9 @@ fn invoke_ui_converter(
     src_size: usize,
     src_type: u8,
 ) -> Option<String> {
+    if title_base_addr() == 0 {
+        return None;
+    }
     let src_acc = ConverterAccessor {
         vtable: &CONVERTER_ACCESSOR_VTABLE,
         data_ptr: src_ptr,
@@ -5519,6 +5683,9 @@ fn find_fc_on_node(
     primary_ty: u32,
     secondary_ty: u32,
 ) -> Option<(usize, usize, bool)> {
+    if base == 0 {
+        return None;
+    }
     let bag = unsafe { mem.read_val::<usize>(node + 0x78) }.unwrap_or(0);
     if bag < 0x10000 {
         return None;
@@ -5549,6 +5716,9 @@ fn find_fc_on_node(
 }
 
 fn get_focused_node_for_fc(mem: Memory, base: usize, fc: usize, is_primary: bool) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
     if fc < 0x10000 {
         return None;
     }
@@ -5984,6 +6154,9 @@ fn with_fwui_manager<T>(
 
 // Called under with_settings_vm for both snapshots and tab selection.
 pub(crate) fn settings_tab_count(mem: Memory, vm: usize) -> Option<usize> {
+    if title_base_addr() == 0 {
+        return None;
+    }
     let tabs = vm + SETTINGS_VM_TABS_OFF;
     let vt = diagnostic_ptr(mem, tabs)?;
     let get_count = diagnostic_ptr(mem, vt + 0x78)?;
@@ -6020,6 +6193,9 @@ fn invoke_photo_mutator(
     delta: i32,
 ) -> bool {
     let base = GAME_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
     let stateless = kind == MutatorKind::Stateless;
     // ABI verified 0x1423332d0: concrete component vtables, event +e0 or typed step +e8.
     let Some(func) =
@@ -6044,6 +6220,9 @@ fn invoke_photo_mutator(
 
 fn invoke_photo_flow(mem: Memory, (ev, ctx): (u32, usize)) -> bool {
     let base = GAME_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return false;
+    }
     // ABI verified 0x14230bb90: (event pointer, flow context, u8 flags).
     unsafe {
         mem.call_win64(
@@ -6181,6 +6360,9 @@ fn walk_photo_nodes(
 }
 
 fn fwui_node_color(mem: Memory, base: usize, node: usize) -> u32 {
+    if base == 0 {
+        return 0;
+    }
     let mut color = 0u32;
     // ABI verified 0x140591a70: (node: usize, out_color: *mut u32) -> void.
     let _ = unsafe {
@@ -6545,6 +6727,9 @@ fn pause_grid_rows(mem: Memory, grid: usize) -> Option<Vec<(usize, u64)>> {
 }
 
 fn cached_wheel_input_ids(mem: Memory, base: usize) -> Vec<(u16, u8)> {
+    if base == 0 {
+        return Vec::new();
+    }
     if let Ok(guard) = WHEEL_INPUT_IDS.lock()
         && let Some(cached) = guard.as_ref()
     {
@@ -7241,6 +7426,9 @@ impl HookBridge {
     /// Installs the pre-boot inside-channel radio volume hook (`LEVEL_SETTER` `0x4E6_3040`).
     /// MUST be called inside `NativeMod::init(host)` (`stage_entry` is only valid pre-boot).
     pub fn install_radio_volume_hook(&self, host: Host) {
+        if !check_title_build(host) {
+            return;
+        }
         let base = host.title_base();
         let size = host.title_image_size() as usize;
         let mem = host.memory();
@@ -7293,7 +7481,7 @@ impl HookBridge {
     }
 
     pub fn ensure_installed(&self, host: Host) {
-        if self.installed.load(Ordering::Acquire) {
+        if self.installed.load(Ordering::Acquire) || !check_title_build(host) {
             return;
         }
         let mem = host.memory();
@@ -7308,61 +7496,68 @@ impl HookBridge {
         );
         MEM_READ_FN.store(mem.raw().read as usize, Ordering::Release);
 
-        install_chain(
+        install_checked_chain(
             host,
             "SetViewport",
             base + FN_SET_VIEWPORT_RVA,
             hk_set_viewport as *const () as usize,
             &ORIG_SET_VIEWPORT,
             &HANDLE_SET_VIEWPORT,
+            SET_VIEWPORT_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "SyncTransform",
             base + FN_SYNC_TRANSFORM_RVA,
             hk_sync_transform as *const () as usize,
             &ORIG_SYNC_TRANSFORM,
             &HANDLE_SYNC_TRANSFORM,
+            SYNC_TRANSFORM_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "SceneTreeUpdate",
             base + FN_SCENE_TREE_UPDATE_RVA,
             hk_scene_tree_update as *const () as usize,
             &ORIG_SCENE_TREE,
             &HANDLE_SCENE_TREE,
+            SCENE_TREE_UPDATE_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "MinimapUpdateViewport",
             base + FN_MINIMAP_UPDATE_VP_RVA,
             hk_minimap_update_vp as *const () as usize,
             &ORIG_MINIMAP_UPDATE_VP,
             &HANDLE_MINIMAP_UPDATE_VP,
+            MINIMAP_UPDATE_VP_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "UpdateColor",
             base + FN_UPDATE_COLOR_RVA,
             hk_update_color as *const () as usize,
             &ORIG_UPDATE_COLOR,
             &HANDLE_UPDATE_COLOR,
+            UPDATE_COLOR_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "PageOnAttach",
             base + FN_PAGE_ON_ATTACH_RVA,
             hk_page_attach as *const () as usize,
             &ORIG_PAGE_ATTACH,
             &HANDLE_PAGE_ATTACH,
+            PAGE_ON_ATTACH_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "PageOnDetach",
             base + FN_PAGE_ON_DETACH_RVA,
             hk_page_detach as *const () as usize,
             &ORIG_PAGE_DETACH,
             &HANDLE_PAGE_DETACH,
+            PAGE_ON_DETACH_PROLOGUE,
         );
         transitions::install(host);
         // Install teardown first. The register/select hooks must never publish an
@@ -7437,37 +7632,41 @@ impl HookBridge {
                 ],
             );
         }
-        install_chain(
+        install_checked_chain(
             host,
             "TextLookup",
             base + FN_TEXT_LOOKUP_RVA,
             hk_text_lookup as *const () as usize,
             &ORIG_TEXT_LOOKUP,
             &HANDLE_TEXT_LOOKUP,
+            TEXT_LOOKUP_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "SettingsSelectTab",
             base + FN_SELECT_TAB_RVA,
             hk_select_tab as *const () as usize,
             &ORIG_SELECT_TAB,
             &HANDLE_SELECT_TAB,
+            SELECT_TAB_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "SpecialFxActivate",
             base + FN_SPECIAL_FX_ACTIVATE_RVA,
             hk_special_fx_activate as *const () as usize,
             &ORIG_TIMECYCLE_CHANNEL,
             &HANDLE_TIMECYCLE_CHANNEL,
+            SPECIAL_FX_ACTIVATE_PROLOGUE,
         );
-        install_chain(
+        install_checked_chain(
             host,
             "AnimPostFxPlay",
             base + FN_ANIMPOSTFX_PLAY_RVA,
             hk_animpostfx_play as *const () as usize,
             &ORIG_ANIMPOSTFX_PLAY,
             &HANDLE_ANIMPOSTFX_PLAY,
+            ANIMPOSTFX_PLAY_PROLOGUE,
         );
 
         self.installed.store(true, Ordering::Release);
@@ -7521,6 +7720,9 @@ impl HookBridge {
     /// Manager only. Validate the first live entry again immediately before publication.
     pub fn respond_alert(&self, mem: Memory, alert: &AlertModalSnapshot, confirm: bool) -> bool {
         let base = GAME_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return false;
+        }
         let AlertHandle::Manager(handle) = alert.handle else { return false };
         if !alert.can_respond(confirm) {
             return false;
@@ -7695,6 +7897,9 @@ impl HookBridge {
             return Err("saveload_select: stale or invalid selection".into());
         }
         let base = GAME_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return Err("Save/Load: title image unavailable".into());
+        }
         // ABI verified 0x142397c20: (vm, zero-based display index) -> void.
         unsafe {
             mem.call_win64(
@@ -7722,6 +7927,9 @@ impl HookBridge {
             *state
         };
         let base = GAME_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return;
+        }
         loop {
             // Engine calls can synchronously re-enter the VM and page hooks.
             let next = match stage {
@@ -7811,6 +8019,9 @@ impl HookBridge {
             return Err("Save/Load: runner not ready".into());
         }
         let base = GAME_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return Err("Save/Load: title image unavailable".into());
+        }
         let refresh = match op {
             SaveLoadExecOp::Save(slot) => {
                 // ABI verified 0x1428bc000: (physical_slot: u32) -> void.
@@ -9240,6 +9451,9 @@ impl HookBridge {
     }
 
     fn invoke_accept(mem: Memory, base: usize, comp: usize) -> (bool, u32) {
+        if base == 0 {
+            return (false, 0);
+        }
         // The manager lock is released before Accept can re-enter the scene manager.
         // ABI verified 0x14232cc00, 0x14232c791, 0x1458ca660: (comp: *fwuiBehaviorAccept, flags: u32=0x08) -> u32.
         match unsafe { mem.call_win64(base + RVA_ACCEPT_TRY_INVOKE, &[comp as u64, 0x08]) } {
@@ -9315,6 +9529,9 @@ impl HookBridge {
     }
 
     fn apply_focus_chain(mem: Memory, base: usize, chain: FocusChain) -> bool {
+        if base == 0 {
+            return false;
+        }
         let mut ok = true;
         for (fc, set_rva, is_primary, container, target_child) in chain.into_iter().rev() {
             if get_focused_node_for_fc(mem, base, fc, is_primary) == Some(target_child) {
@@ -9388,6 +9605,9 @@ impl HookBridge {
     }
 
     fn pause_focus_details(mem: Memory, base: usize, grid: usize, node: usize) -> String {
+        if base == 0 {
+            return String::new();
+        }
         let grid_id = unsafe { mem.read_val::<u64>(grid + 0x80) }.unwrap_or(0);
         let node_id = unsafe { mem.read_val::<u64>(node + 0x80) }.unwrap_or(0);
         let primary_ty = unsafe { mem.read_val::<u32>(base + PRIMARY_FC_TYPE_RVA) }.unwrap_or(0);
@@ -9879,6 +10099,9 @@ impl HookBridge {
     /// Jumps the live native Settings screen directly to `target_index` via `SettingsVM::SelectTab`.
     pub fn select_settings_tab(&self, mem: Memory, target_index: usize) -> bool {
         let base = GAME_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return false;
+        }
         let vm = SETTINGS_VM_PTR.load(Ordering::Acquire);
         let selected = with_settings_vm(mem, vm, || {
             if target_index >= settings_tab_count(mem, vm)? {
@@ -11296,6 +11519,9 @@ impl HookBridge {
             return None;
         }
         let base = GAME_BASE.load(Ordering::Acquire);
+        if base == 0 {
+            return None;
+        }
         let mgr = diagnostic_ptr(mem, base + FWUI_MANAGER_RVA)?;
         let lock = (mgr + FWUI_MGR_LOCK_OFF) as u64;
         // ABI verified 0x140004b40: (lock_ptr) -> void.
@@ -12078,15 +12304,16 @@ fn collect_hud_children_json(
     }
 }
 
-fn install_chain(
-    host: Host,
-    name: &str,
-    target: usize,
-    detour: usize,
-    orig_slot: &AtomicUsize,
-    handle_slot: &AtomicU64,
-) {
-    install_checked_chain(host, name, target, detour, orig_slot, handle_slot, &[]);
+fn inline_jump_overlay_expected(
+    expected: &[u8],
+    original: &[u8],
+    live: &[u8; 5],
+) -> Option<[u8; 5]> {
+    if !expected.is_empty() && original == expected && live[0] == 0xE9 {
+        Some(*live)
+    } else {
+        None
+    }
 }
 
 fn install_checked_chain(
@@ -12098,17 +12325,17 @@ fn install_checked_chain(
     handle_slot: &AtomicU64,
     expected: &[u8],
 ) {
+    if expected.is_empty() || expected.len() > 32 {
+        host.log(LogLevel::Warn, &format!("viui: missing {name} prologue, skipping detour"));
+        return;
+    }
     let detours = host.raw().detours;
     let mut handle: u64 = 0;
     let desc = DetourDesc {
         size: DetourDesc::SIZE_V1_6,
         flags: 0,
         target,
-        expected: if expected.is_empty() {
-            std::ptr::null()
-        } else {
-            expected.as_ptr()
-        },
+        expected: expected.as_ptr(),
         expected_len: expected.len(),
         detour,
         out_original: orig_slot.as_ptr(),
@@ -12120,12 +12347,47 @@ fn install_checked_chain(
             LogLevel::Info,
             &format!("viui: chained {name} detour installed (handle={handle})"),
         );
-    } else {
-        host.log(
-            LogLevel::Warn,
-            &format!("viui: {name} detour unavailable (rc={rc})"),
-        );
+        return;
     }
+    if rc == HOOK_BYTES_DIFFER {
+        // Host built-ins (e.g., menu hooks) may inline-patch entries with a 5-byte `E9` jump
+        // before VIUI loads. Verify the relocated title executable bytes first, then chain
+        // over the verified live jump instruction.
+        let dm = host.raw().detours_more;
+        let mut orig = [0u8; 32];
+        let mut live = [0u8; 5];
+        let orig_ok = unsafe { (dm.original_bytes)(dm.ctx, target, orig.as_mut_ptr(), expected.len()) };
+        let live_ok = host.memory().read(target, &mut live);
+        if orig_ok && live_ok && let Some(overlay) = inline_jump_overlay_expected(expected, &orig[..expected.len()], &live) {
+            let overlay_desc = DetourDesc {
+                size: DetourDesc::SIZE_V1_6,
+                flags: 0,
+                target,
+                expected: overlay.as_ptr(),
+                expected_len: overlay.len(),
+                detour,
+                out_original: orig_slot.as_ptr(),
+            };
+            let retry_rc = unsafe { (detours.install)(detours.ctx, &overlay_desc, &raw mut handle) };
+            if retry_rc == HOOK_OK {
+                handle_slot.store(handle, Ordering::Release);
+                host.log(
+                    LogLevel::Info,
+                    &format!("viui: chained {name} detour installed over host inline hook (handle={handle})"),
+                );
+                return;
+            }
+            host.log(
+                LogLevel::Warn,
+                &format!("viui: {name} detour over host inline hook unavailable (rc={retry_rc})"),
+            );
+            return;
+        }
+    }
+    host.log(
+        LogLevel::Warn,
+        &format!("viui: {name} detour unavailable (rc={rc})"),
+    );
 }
 
 pub(crate) fn is_weapon_quick_select_scene(
@@ -12138,6 +12400,54 @@ pub(crate) fn is_weapon_quick_select_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_verified_title_timestamp_is_supported() {
+        assert!(is_supported_title_timestamp(1_794_606_036));
+        for other in [0, 1_794_606_035, 1_794_606_037, u32::MAX] {
+            assert!(!is_supported_title_timestamp(other));
+        }
+    }
+
+    #[test]
+    fn checked_detours_use_bounded_prologues() {
+        let prologues: [&[u8]; 11] = [
+            SET_VIEWPORT_PROLOGUE,
+            SYNC_TRANSFORM_PROLOGUE,
+            SCENE_TREE_UPDATE_PROLOGUE,
+            MINIMAP_UPDATE_VP_PROLOGUE,
+            UPDATE_COLOR_PROLOGUE,
+            PAGE_ON_ATTACH_PROLOGUE,
+            PAGE_ON_DETACH_PROLOGUE,
+            TEXT_LOOKUP_PROLOGUE,
+            SELECT_TAB_PROLOGUE,
+            SPECIAL_FX_ACTIVATE_PROLOGUE,
+            ANIMPOSTFX_PLAY_PROLOGUE,
+        ];
+        for bytes in prologues {
+            assert!((5..=32).contains(&bytes.len()));
+        }
+    }
+
+    #[test]
+    fn inline_jump_overlay_requires_matching_original_and_e9_jump() {
+        let expected = UPDATE_COLOR_PROLOGUE;
+        let jump = [0xE9, 0x11, 0x22, 0x33, 0x44];
+        assert_eq!(inline_jump_overlay_expected(expected, expected, &jump), Some(jump));
+        assert_eq!(inline_jump_overlay_expected(expected, PAGE_ON_ATTACH_PROLOGUE, &jump), None);
+        assert_eq!(inline_jump_overlay_expected(expected, expected, &[0x90; 5]), None);
+        assert_eq!(inline_jump_overlay_expected(&[], &[], &jump), None);
+    }
+
+    #[test]
+    fn detour_boundary_preserves_success_and_contains_panics() {
+        assert_eq!(guard_detour(|| 42usize), 42);
+        guard_detour::<()>(|| panic!("unit"));
+        assert_eq!(guard_detour::<u32>(|| panic!("integer")), 0);
+        assert_eq!(guard_detour::<f32>(|| panic!("float")), 0.0);
+        assert!(guard_detour::<*const u8>(|| panic!("pointer")).is_null());
+        assert!(guard_detour::<*mut u8>(|| panic!("pointer")).is_null());
+    }
 
     #[test]
     fn native_provider_reads_parents_and_stops_on_bad_offsets_cycles_and_budget() {

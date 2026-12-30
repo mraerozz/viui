@@ -55,6 +55,9 @@ for rel in sorted(untracked):
         h.update(p.read_bytes())
 
 stamp = h.hexdigest()
-(root / ".git" / "viui-preflight.stamp").write_text(stamp + "\n", encoding="utf-8")
+stamp_path = subprocess.check_output(
+    ["git", "rev-parse", "--git-path", "viui-preflight.stamp"], cwd=root, text=True,
+).strip()
+pathlib.Path(stamp_path).write_text(stamp + "\n", encoding="utf-8")
 print(f"preflight: OK (stamp={stamp[:12]})")
 PY

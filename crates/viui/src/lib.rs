@@ -633,7 +633,7 @@ struct RuntimeState {
     alert_respond_deadline: Option<Instant>,
     alert_unresponsive_handle: Option<AlertHandle>,
     saveload: SaveLoadSnapshot,
-    pending_saveload: Option<LuauAction>,
+    pending_saveload: Option<SaveLoadExecRequest>,
     custom_photo: CustomPhotoMenu,
     photo_config: Option<ConfigId>,
     photo_actions: Vec<(u32, LuauAction)>,
@@ -781,12 +781,66 @@ pub struct ViuiMod {
     sub_handles: Mutex<Vec<u64>>,
 }
 
-fn queued_saveload_action(action: SaveLoadUiAction) -> Option<LuauAction> {
+#[derive(Debug, PartialEq, Eq)]
+enum SaveLoadExecRequest {
+    Select(u32),
+    ConfirmPrimary(u32),
+    DeleteConfirmed(u32),
+}
+
+// Only the host modal can emit DeleteSelected. Never expose this conversion to packs.
+fn queued_saveload_action(action: SaveLoadUiAction) -> Option<SaveLoadExecRequest> {
     match action {
-        SaveLoadUiAction::SelectSlot(index) => Some(LuauAction::SaveLoadSelect(index)),
-        SaveLoadUiAction::ConfirmPrimary(slot) => Some(LuauAction::SaveLoadConfirm(slot)),
-        SaveLoadUiAction::DeleteSelected(slot) => Some(LuauAction::SaveLoadDelete(slot)),
+        SaveLoadUiAction::SelectSlot(index) => Some(SaveLoadExecRequest::Select(index)),
+        SaveLoadUiAction::ConfirmPrimary(slot) => Some(SaveLoadExecRequest::ConfirmPrimary(slot)),
+        SaveLoadUiAction::DeleteSelected(slot) => Some(SaveLoadExecRequest::DeleteConfirmed(slot)),
         _ => None,
+    }
+}
+
+fn request_saveload_action(
+    menu: &mut CustomSaveLoadMenu, page: &SaveLoadSnapshot, action: LuauAction,
+) -> Option<SaveLoadExecRequest> {
+    if menu.has_confirm() {
+        return None;
+    }
+    match action {
+        LuauAction::SaveLoadSelect(index) => Some(SaveLoadExecRequest::Select(index)),
+        LuauAction::SaveLoadConfirm(slot) => Some(SaveLoadExecRequest::ConfirmPrimary(slot)),
+        LuauAction::SaveLoadDelete(slot) => {
+            menu.open_delete_confirm_for_slot(page, slot);
+            None
+        }
+        _ => None,
+    }
+}
+
+fn saveload_key(
+    menu: &mut CustomSaveLoadMenu, page: &SaveLoadSnapshot, vk: u8, builtin: bool,
+) -> Option<SaveLoadExecRequest> {
+    if menu.has_confirm() {
+        match vk {
+            VK_ESCAPE => menu.clear_confirm(),
+            VK_RETURN => return queued_saveload_action(menu.accept_confirm(page)),
+            _ => {}
+        }
+        return None;
+    }
+    let idx = page.selected_index;
+    match vk {
+        VK_UP if idx > 1 => Some(SaveLoadExecRequest::Select(idx - 2)),
+        VK_DOWN if idx < page.slot_count => Some(SaveLoadExecRequest::Select(idx)),
+        VK_DELETE => queued_saveload_action(menu.open_confirm(page, true)),
+        VK_RETURN if builtin => queued_saveload_action(menu.open_confirm(page, false)),
+        VK_RETURN => idx.checked_sub(1).and_then(|i| page.slots.get(i as usize))
+            .filter(|r| r.can_action).map(|r| SaveLoadExecRequest::ConfirmPrimary(r.physical_slot)),
+        _ => None,
+    }
+}
+
+fn install_hooks_if_enabled(enabled: bool, install: impl FnOnce()) {
+    if enabled {
+        install();
     }
 }
 
@@ -1048,14 +1102,14 @@ impl ViuiMod {
             }
             BackTarget::SaveLoad => {
                 rt.pending_saveload = None;
-                let Ok(dismissed) = rt.luau.dismiss_saveload_confirm() else {
-                    return "noop:script_error";
-                };
-                if dismissed || rt.custom_saveload.has_confirm() {
+                if rt.custom_saveload.has_confirm() {
                     rt.custom_saveload.clear_confirm();
-                    "ok:saveload"
-                } else {
-                    "noop:saveload_native_back"
+                    return "ok:saveload";
+                }
+                match rt.luau.dismiss_saveload_confirm() {
+                    Ok(true) => "ok:saveload",
+                    Ok(false) => "noop:saveload_native_back",
+                    Err(()) => "noop:script_error",
                 }
             }
             BackTarget::Photo => "noop:photo_native_back",
@@ -1910,8 +1964,8 @@ impl NativeMod for ViuiMod {
     }
 
     fn tick(&self, _frame: u32, _dt: f64, player_ready: bool) {
-        self.hooks.ensure_installed(self.host);
         let enabled = self.enabled.load(Ordering::Relaxed);
+        install_hooks_if_enabled(enabled, || self.hooks.ensure_installed(self.host));
         let Ok(mut rt) = self.rt.lock() else {
             return;
         };
@@ -2052,22 +2106,20 @@ impl NativeMod for ViuiMod {
         } else {
             if rt.alert.active || self.hooks.saveload_covered() || rt.editor.open {
                 rt.custom_saveload.clear_confirm();
-            } else if rt.luau.has_saveload_hook() {
-                rt.custom_saveload.clear_confirm();
+                rt.pending_saveload = None;
             }
             if let Some(action) = rt.pending_saveload.take()
                 && self.hooks.saveload_current(&rt.saveload)
                 && self.hooks.is_saveload_custom()
             {
                 let mem = self.host.memory();
-                if matches!(action, LuauAction::SaveLoadConfirm(_)) {
-                    transitions::cancel();
-                }
                 let result = match action {
-                    LuauAction::SaveLoadSelect(idx) => self.hooks.saveload_select(mem, idx),
-                    LuauAction::SaveLoadConfirm(slot) => self.hooks.saveload_action(mem, slot, false),
-                    LuauAction::SaveLoadDelete(slot) => self.hooks.saveload_action(mem, slot, true),
-                    _ => Err("unexpected Save/Load command".into()),
+                    SaveLoadExecRequest::Select(idx) => self.hooks.saveload_select(mem, idx),
+                    SaveLoadExecRequest::ConfirmPrimary(slot) => {
+                        transitions::cancel();
+                        self.hooks.saveload_action(mem, slot, false)
+                    }
+                    SaveLoadExecRequest::DeleteConfirmed(slot) => self.hooks.saveload_action(mem, slot, true),
                 };
                 if let Err(err) = result {
                     self.host.log(LogLevel::Warn, &format!("viui: {err}"));
@@ -3182,9 +3234,19 @@ impl NativeMod for ViuiMod {
         let mut legend_back = None;
         let mut replace_saveload = false;
         let mut keep_saveload_hidden = false;
+        let mut saveload_modal_pointer = None;
         if !alert_active && saveload_active && !self.hooks.saveload_covered() && !editor.open {
-            luau.set_keys(keys.for_menu(KeyOwner::SaveLoad));
             let current = self.hooks.saveload_current(saveload);
+            if !current {
+                custom_saveload.clear_confirm();
+            }
+            let modal = custom_saveload.has_confirm();
+            let (script_keys, script_pointer) = if modal {
+                (MenuKeys::default(), input::PointerFrame::default())
+            } else {
+                (keys.for_menu(KeyOwner::SaveLoad), pointer)
+            };
+            luau.set_keys(script_keys);
             let snapshot = if current {
                 saveload.clone()
             } else {
@@ -3194,11 +3256,16 @@ impl NativeMod for ViuiMod {
                 }
             };
             let (handled, acts) = if luau.has_saveload_hook() && self.hooks.saveload_render_ready() {
-                luau.render_saveload(surface, fonts, svg_atlas, timing, pointer, &theme, snapshot)
+                luau.render_saveload(surface, fonts, svg_atlas, timing, script_pointer, &theme, snapshot)
             } else {
                 (false, Vec::new())
             };
-            if handled {
+            if modal && luau.has_saveload_hook() {
+                // Discard even unsolicited actions from the underlying hook.
+                keep_saveload_hidden = true;
+                replace_saveload = current;
+                saveload_modal_pointer = Some(pointer);
+            } else if handled {
                 keep_saveload_hidden = true;
                 replace_saveload = current;
                 for act in acts.into_iter().filter(|a| saveload_action_allowed(a, current)) {
@@ -3207,7 +3274,14 @@ impl NativeMod for ViuiMod {
                         LuauAction::SaveLoadSelect(..)
                         | LuauAction::SaveLoadConfirm(..)
                         | LuauAction::SaveLoadDelete(..) => {
-                            pending_saveload.get_or_insert(act);
+                            if pending_saveload.is_none() {
+                                *pending_saveload = request_saveload_action(custom_saveload, saveload, act);
+                                if custom_saveload.has_confirm() {
+                                    // Show the dialog now without replaying the opening click.
+                                    saveload_modal_pointer = Some(input::PointerFrame::default());
+                                    break;
+                                }
+                            }
                         }
                         other => luau_actions_queue.push(other),
                     }
@@ -3985,6 +4059,11 @@ impl NativeMod for ViuiMod {
                 *pending_theme_broadcast = true;
             }
         }
+        // Keep the host question above every scripted draw call.
+        if let Some(p) = saveload_modal_pointer {
+            let output = custom_saveload.render_confirm(surface, fonts, p, &theme, saveload);
+            *pending_saveload = queued_saveload_action(output.action);
+        }
         luau.set_keys(MenuKeys::default());
         if drawer_back && self.hooks.is_game_interactive() {
             self.request_drawer_cancel(&mut rt);
@@ -4165,48 +4244,42 @@ impl NativeMod for ViuiMod {
         if self.hooks.is_saveload_page_active() && !rt.editor.open {
             let builtin = rt.custom_saveload.enabled && !rt.luau.has_saveload_hook()
                 && !self.hooks.saveload_covered();
-            if !self.hooks.saveload_covered() && (builtin || self.hooks.is_saveload_custom()) {
+            let custom = !self.hooks.saveload_covered() && (builtin || self.hooks.is_saveload_custom());
+            let current = self.hooks.saveload_current(&rt.saveload);
+            if custom && rt.custom_saveload.has_confirm() {
+                rt.pending_keys = PendingKeys::default();
+                if edge {
+                    let RuntimeState { custom_saveload, saveload, pending_saveload, .. } = &mut *rt;
+                    if current {
+                        *pending_saveload = saveload_key(custom_saveload, saveload, vk, builtin);
+                    } else {
+                        custom_saveload.clear_confirm();
+                        *pending_saveload = None;
+                    }
+                    rt.saveload_esc_held = vk == VK_ESCAPE;
+                }
+                return true;
+            }
+            if vk == VK_ESCAPE && rt.saveload_esc_held && !edge {
+                rt.saveload_esc_held = down;
+                return true;
+            }
+            if custom && vk != VK_DELETE {
                 rt.pending_keys.record(KeyOwner::SaveLoad, vk, down, repeats);
             }
             if vk == VK_ESCAPE {
                 rt.pending_saveload = None;
-                // Consume repeats and release for the dismissal only. A fresh press always
-                // reaches native Back if focus loss dropped the preceding key-up.
-                let scripted_dismiss = edge && self.hooks.is_saveload_custom()
-                    && !self.hooks.saveload_covered() && rt.luau.has_saveload_hook()
+                let dismiss = edge && custom && rt.luau.has_saveload_hook()
                     && rt.luau.dismiss_saveload_confirm() == Ok(true);
-                let dismiss = (builtin && rt.custom_saveload.has_confirm()) || scripted_dismiss
-                    || (rt.saveload_esc_held && !edge);
-                rt.saveload_esc_held = dismiss && down;
+                rt.saveload_esc_held = dismiss;
                 rt.custom_saveload.clear_confirm();
                 return dismiss;
             }
-            let current = self.hooks.saveload_current(&rt.saveload);
-            let scripted = rt.luau.has_saveload_hook() && self.hooks.is_saveload_custom()
-                && current && !self.hooks.saveload_covered();
+            let scripted = rt.luau.has_saveload_hook() && custom && current;
             if (builtin || scripted) && matches!(vk, VK_UP | VK_DOWN | VK_RETURN | VK_DELETE) {
-                if current && down && repeats == 0 && rt.pending_saveload.is_none() {
-                    let RuntimeState {
-                        custom_saveload: menu, saveload: page, pending_saveload, ..
-                    } = &mut *rt;
-                    let idx = page.selected_index;
-                    let selected = idx.checked_sub(1).and_then(|i| page.slots.get(i as usize));
-                    *pending_saveload = match vk {
-                        VK_RETURN if builtin && menu.has_confirm() => {
-                            queued_saveload_action(menu.accept_confirm(page))
-                        }
-                        _ if builtin && menu.has_confirm() => None,
-                        VK_UP if idx > 1 => Some(LuauAction::SaveLoadSelect(idx - 2)),
-                        VK_DOWN if idx < page.slot_count => Some(LuauAction::SaveLoadSelect(idx)),
-                        VK_RETURN | VK_DELETE if builtin => {
-                            queued_saveload_action(menu.open_confirm(page, vk == VK_DELETE))
-                        }
-                        VK_RETURN => selected.filter(|r| r.can_action)
-                            .map(|r| LuauAction::SaveLoadConfirm(r.physical_slot)),
-                        VK_DELETE => selected.filter(|r| r.can_delete)
-                            .map(|r| LuauAction::SaveLoadDelete(r.physical_slot)),
-                        _ => None,
-                    };
+                if current && edge && rt.pending_saveload.is_none() {
+                    let RuntimeState { custom_saveload, saveload, pending_saveload, .. } = &mut *rt;
+                    *pending_saveload = saveload_key(custom_saveload, saveload, vk, builtin);
                 }
                 return true;
             }
@@ -5811,7 +5884,20 @@ fn register_console_commands(host: Host) {
                 if !m.hooks.saveload_current(&rt.saveload) {
                     return Err("saveload page not active".to_owned());
                 }
-                rt.pending_saveload = Some(action);
+                if !m.hooks.is_saveload_custom() || m.hooks.saveload_covered()
+                    || rt.alert.active || rt.editor.open || rt.custom_saveload.has_confirm()
+                    || rt.pending_saveload.is_some()
+                {
+                    return Err("saveload page busy or inactive".into());
+                }
+                let RuntimeState { custom_saveload, saveload, pending_saveload, .. } = &mut *rt;
+                *pending_saveload = request_saveload_action(custom_saveload, saveload, action);
+                if custom_saveload.has_confirm() {
+                    return Ok(format!("awaiting delete confirmation for slot {idx}"));
+                }
+                if pending_saveload.is_none() {
+                    return Err("invalid or unavailable slot".into());
+                }
                 Ok(format!("queued saveload {op} {idx}"))
             })
         },
@@ -6592,6 +6678,101 @@ mod tests {
         }
         assert_eq!(guard_back(Some(Help), Some(Settings), true, false), Err("noop:page_changed"));
         assert_eq!(guard_back(None, None, true, false), Err("noop:no_custom_menu"));
+    }
+
+    #[test]
+    fn disabled_ticks_skip_installation_until_enabled() {
+        let mut calls = 0;
+        install_hooks_if_enabled(false, || calls += 1);
+        assert_eq!(calls, 0);
+        install_hooks_if_enabled(true, || calls += 1);
+        assert_eq!(calls, 1);
+    }
+
+    fn delete_test_page() -> SaveLoadSnapshot {
+        SaveLoadSnapshot {
+            active: true, ready: true, vm_attached: true, selected_index: 1, slot_count: 2,
+            slots: [15, 7].into_iter().enumerate().map(|(i, physical_slot)| {
+                fwui_hooks::SaveLoadSlotSnapshot {
+                    index: i as u32 + 1, physical_slot, can_delete: true, ..Default::default()
+                }
+            }).collect(),
+            ..Default::default()
+        }
+    }
+
+    fn click_host_delete(menu: &mut CustomSaveLoadMenu, page: &SaveLoadSnapshot) -> Option<SaveLoadExecRequest> {
+        let output = menu.render_confirm(
+            &svg_atlas::tests::test_overlay(), &mut CustomFontCache::default(),
+            input::PointerFrame { x: 750., y: 410., left_pressed: true, ..Default::default() },
+            &theme::ThemePack::default().resolve(), page,
+        );
+        queued_saveload_action(output.action)
+    }
+
+    #[test]
+    fn scripted_delete_key_requires_host_dialog_and_escape_cancels() {
+        let page = delete_test_page();
+        let mut menu = CustomSaveLoadMenu::default();
+        for cancel in [true, false] {
+            assert_eq!(saveload_key(&mut menu, &page, VK_DELETE, false), None);
+            assert!(menu.has_confirm());
+            assert_eq!(saveload_key(&mut menu, &page, VK_RETURN, false), None);
+            assert_eq!(click_host_delete(&mut menu, &page), None);
+            assert_eq!(saveload_key(&mut menu, &page, VK_DOWN, false), None);
+            let key = if cancel { VK_ESCAPE } else { VK_RETURN };
+            let result = saveload_key(&mut menu, &page, key, false);
+            assert_eq!(result, (!cancel).then_some(SaveLoadExecRequest::DeleteConfirmed(15)));
+            assert!(!menu.has_confirm());
+        }
+    }
+
+    #[test]
+    fn luau_delete_opens_host_modal_for_the_requested_physical_slot() {
+        let page = delete_test_page();
+        let mut luau = LuauRuntime::default();
+        luau.load_pack("test", std::path::Path::new("."), 1, Some(
+            "function on_render_saveload(ctx) viui.actions.saveload_delete(7) return true end"
+        ));
+        let (handled, actions) = luau.render_saveload(
+            &svg_atlas::tests::test_overlay(), &mut CustomFontCache::default(),
+            &mut svg_atlas::SvgAtlasCache::default(), FrameTiming::default(),
+            input::PointerFrame::default(), &theme::ThemePack::default().resolve(), page.clone(),
+        );
+        assert!(handled);
+        assert_eq!(actions, [LuauAction::SaveLoadDelete(7)]);
+        let mut menu = CustomSaveLoadMenu::default();
+        for action in actions {
+            assert_eq!(request_saveload_action(&mut menu, &page, action), None);
+        }
+        assert!(menu.has_confirm());
+        assert_eq!(click_host_delete(&mut menu, &page), None);
+        for action in [LuauAction::SaveLoadDelete(15), LuauAction::SaveLoadConfirm(15)] {
+            assert_eq!(request_saveload_action(&mut menu, &page, action), None);
+        }
+        assert_eq!(click_host_delete(&mut menu, &page), Some(SaveLoadExecRequest::DeleteConfirmed(7)));
+        assert!(!menu.has_confirm());
+        assert_eq!(click_host_delete(&mut menu, &page), None);
+    }
+
+    #[test]
+    fn host_delete_rechecks_slot_eligibility_and_generation() {
+        let mut page = delete_test_page();
+        let mut menu = CustomSaveLoadMenu::default();
+        assert!(!menu.open_delete_confirm_for_slot(&page, 8));
+        page.ready = false;
+        assert!(!menu.open_delete_confirm_for_slot(&page, 7));
+        page.ready = true;
+        assert!(menu.open_delete_confirm_for_slot(&page, 7));
+        assert_eq!(click_host_delete(&mut menu, &page), None);
+        page.generation += 1;
+        assert_eq!(saveload_key(&mut menu, &page, VK_RETURN, false), None);
+        assert!(menu.open_delete_confirm_for_slot(&page, 7));
+        assert_eq!(click_host_delete(&mut menu, &page), None);
+        page.slots[1].can_delete = false;
+        assert_eq!(click_host_delete(&mut menu, &page), None);
+        assert!(!menu.open_delete_confirm_for_slot(&page, 7));
+        assert!(!menu.has_confirm());
     }
 
     #[test]

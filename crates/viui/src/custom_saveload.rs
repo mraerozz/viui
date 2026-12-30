@@ -32,6 +32,7 @@ pub struct CustomSaveLoadOutput {
 pub struct CustomSaveLoadMenu {
     pub enabled: bool,
     confirm: Option<(SaveLoadConfirmKind, u64, u32)>,
+    confirm_rendered: bool,
     first: usize,
     detail_offset: usize,
     selection: Option<(u64, u32)>,
@@ -42,6 +43,7 @@ impl Default for CustomSaveLoadMenu {
         Self {
             enabled: true,
             confirm: None,
+            confirm_rendered: false,
             first: 0,
             detail_offset: 0,
             selection: None,
@@ -129,6 +131,29 @@ impl CustomSaveLoadMenu {
     }
     pub fn clear_confirm(&mut self) {
         self.confirm = None;
+        self.confirm_rendered = false;
+    }
+
+    pub fn open_delete_confirm_for_slot(&mut self, page: &SaveLoadSnapshot, physical_slot: u32) -> bool {
+        if self.has_confirm() || !page.vm_attached || !page.ready
+            || !page.slots.iter().any(|r| r.physical_slot == physical_slot && r.can_delete)
+        {
+            return false;
+        }
+        self.confirm = Some((SaveLoadConfirmKind::Delete, page.generation, physical_slot));
+        self.confirm_rendered = false;
+        true
+    }
+
+    fn confirm_row<'a>(&self, page: &'a SaveLoadSnapshot) -> Option<&'a SaveLoadSlotSnapshot> {
+        let (kind, generation, slot) = self.confirm?;
+        if !page.vm_attached || !page.ready || generation != page.generation {
+            return None;
+        }
+        if kind == SaveLoadConfirmKind::Delete {
+            return page.slots.iter().find(|r| r.physical_slot == slot && r.can_delete);
+        }
+        selected(page).filter(|r| r.physical_slot == slot)
     }
 
     pub fn open_confirm(&mut self, page: &SaveLoadSnapshot, delete: bool) -> SaveLoadUiAction {
@@ -139,13 +164,16 @@ impl CustomSaveLoadMenu {
         if self.has_confirm() || !page.ready {
             return SaveLoadUiAction::None;
         }
-        let kind = match (delete, row.action) {
-            (true, _) if row.can_delete => Delete,
-            (false, "save") if row.can_action => {
+        if delete {
+            self.open_delete_confirm_for_slot(page, row.physical_slot);
+            return SaveLoadUiAction::None;
+        }
+        let kind = match row.action {
+            "save" if row.can_action => {
                 return SaveLoadUiAction::ConfirmPrimary(row.physical_slot);
             }
-            (false, "overwrite") if row.can_action => Overwrite,
-            (false, "load") if row.can_action => Load,
+            "overwrite" if row.can_action => Overwrite,
+            "load" if row.can_action => Load,
             _ => return SaveLoadUiAction::None,
         };
         self.confirm = Some((kind, page.generation, row.physical_slot));
@@ -154,15 +182,16 @@ impl CustomSaveLoadMenu {
 
     pub fn accept_confirm(&mut self, page: &SaveLoadSnapshot) -> SaveLoadUiAction {
         use SaveLoadConfirmKind::*;
-        let Some((kind, generation, slot)) = self.confirm.take() else {
+        let Some((kind, _, slot)) = self.confirm else {
             return SaveLoadUiAction::None;
         };
-        let Some(row) = selected(page) else {
-            return SaveLoadUiAction::None;
-        };
-        if !page.ready || page.generation != generation || row.physical_slot != slot {
+        let row = self.confirm_row(page);
+        // Reject Enter or clicks that predate the first frame of the host dialog.
+        if row.is_some() && kind == Delete && !self.confirm_rendered {
             return SaveLoadUiAction::None;
         }
+        self.clear_confirm();
+        let Some(row) = row else { return SaveLoadUiAction::None };
         match kind {
             Delete if row.can_delete => SaveLoadUiAction::DeleteSelected(slot),
             Overwrite if row.can_action && row.action == "overwrite" => {
@@ -191,11 +220,7 @@ impl CustomSaveLoadMenu {
         let y = 96.0;
         let h = sh - y - 32.0;
         let row = selected(page);
-        if let Some((_, generation, slot)) = self.confirm
-            && (!page.ready
-                || generation != page.generation
-                || row.map(|r| r.physical_slot) != Some(slot))
-        {
+        if self.has_confirm() && self.confirm_row(page).is_none() {
             self.clear_confirm();
         }
         let modal = self.has_confirm();
@@ -361,56 +386,6 @@ impl CustomSaveLoadMenu {
             {
                 out.action = self.open_confirm(page, true);
             }
-            if modal && let Some((kind, ..)) = self.confirm {
-                let title = match kind {
-                    SaveLoadConfirmKind::Delete => "DELETE SAVE?",
-                    SaveLoadConfirmKind::Overwrite => "OVERWRITE SAVE?",
-                    SaveLoadConfirmKind::Load => "LOAD GAME?",
-                };
-                s.rect(0.0, 0.0, sw, sh, [0.0, 0.0, 0.0, 0.72], 0.0);
-                let mw = w.min(480.0);
-                let m = Rect::new((sw - mw) * 0.5, (sh - 176.0) * 0.5, mw, 176.0);
-                draw_panel_shell(s, fonts, m, title, "", t);
-                s.push_clip(m.x + 16.0, m.y + 48.0, m.w - 32.0, 60.0);
-                wrapped(
-                    s,
-                    &format!("Slot {}   {}", item.index, item.title),
-                    Rect::new(m.x + 16.0, m.y + 58.0, m.w - 32.0, 48.0),
-                    t,
-                    0,
-                );
-                s.pop_clip();
-                for (i, label) in ["Cancel  Esc", "Confirm  Enter"].into_iter().enumerate() {
-                    let r = Rect::new(
-                        m.x + 16.0 + i as f32 * (mw * 0.5 - 10.0),
-                        m.y + 120.0,
-                        mw * 0.5 - 22.0,
-                        40.0,
-                    );
-                    let hover = r.contains(p.x, p.y);
-                    out.hovered |= hover;
-                    draw_button(
-                        s,
-                        r,
-                        label,
-                        i == 1,
-                        hover,
-                        true,
-                        if i == 1 && kind != SaveLoadConfirmKind::Load {
-                            &danger
-                        } else {
-                            t
-                        },
-                    );
-                    if hover && p.left_pressed {
-                        if i == 0 {
-                            self.clear_confirm();
-                        } else {
-                            out.action = self.accept_confirm(page);
-                        }
-                    }
-                }
-            }
         } else {
             s.text(
                 dx,
@@ -425,6 +400,77 @@ impl CustomSaveLoadMenu {
                 0,
             );
         }
+        if modal {
+            return self.render_confirm(s, fonts, p, t, page);
+        }
+        out
+    }
+
+    pub fn render_confirm(
+        &mut self,
+        s: &Overlay,
+        fonts: &mut CustomFontCache,
+        p: PointerFrame,
+        t: &ResolvedTheme,
+        page: &SaveLoadSnapshot,
+    ) -> CustomSaveLoadOutput {
+        let mut out = CustomSaveLoadOutput::default();
+        let (Some((kind, ..)), Some(item)) = (self.confirm, self.confirm_row(page)) else {
+            self.clear_confirm();
+            return out;
+        };
+        let danger = ResolvedTheme { accent: t.danger, ..*t };
+        let (sw, sh) = (s.width, s.height);
+        let title = match kind {
+            SaveLoadConfirmKind::Delete => "DELETE SAVE?",
+            SaveLoadConfirmKind::Overwrite => "OVERWRITE SAVE?",
+            SaveLoadConfirmKind::Load => "LOAD GAME?",
+        };
+        s.rect(0.0, 0.0, sw, sh, [0.0, 0.0, 0.0, 0.72], 0.0);
+        let mw = (sw * 0.93).min(480.0);
+        let m = Rect::new((sw - mw) * 0.5, (sh - 176.0) * 0.5, mw, 176.0);
+        draw_panel_shell(s, fonts, m, title, "", t);
+        s.push_clip(m.x + 16.0, m.y + 48.0, m.w - 32.0, 60.0);
+        wrapped(
+            s,
+            &format!("Slot {}   {}", item.index, item.title),
+            Rect::new(m.x + 16.0, m.y + 58.0, m.w - 32.0, 48.0),
+            t,
+            0,
+        );
+        s.pop_clip();
+        let accept = if kind == SaveLoadConfirmKind::Delete { "Delete  Enter" } else { "Confirm  Enter" };
+        for (i, label) in ["Cancel  Esc", accept].into_iter().enumerate() {
+            let r = Rect::new(
+                m.x + 16.0 + i as f32 * (mw * 0.5 - 10.0),
+                m.y + 120.0,
+                mw * 0.5 - 22.0,
+                40.0,
+            );
+            let hover = r.contains(p.x, p.y);
+            out.hovered |= hover;
+            draw_button(
+                s,
+                r,
+                label,
+                i == 1,
+                hover,
+                true,
+                if i == 1 && kind != SaveLoadConfirmKind::Load {
+                    &danger
+                } else {
+                    t
+                },
+            );
+            if hover && p.left_pressed {
+                if i == 0 {
+                    self.clear_confirm();
+                } else {
+                    out.action = self.accept_confirm(page);
+                }
+            }
+        }
+        self.confirm_rendered = self.has_confirm();
         out
     }
 }
@@ -520,6 +566,17 @@ mod tests {
             menu.clear_confirm();
             assert_eq!(menu.accept_confirm(&page), None);
             menu.open_confirm(&page, delete);
+            if delete {
+                assert_eq!(menu.accept_confirm(&page), None);
+                assert!(menu.has_confirm());
+                menu.render_confirm(
+                    &crate::svg_atlas::tests::test_overlay(),
+                    &mut CustomFontCache::default(),
+                    PointerFrame::default(),
+                    &crate::theme::ThemePack::default().resolve(),
+                    &page,
+                );
+            }
             assert_eq!(menu.accept_confirm(&page), result);
             assert!(!menu.has_confirm());
         }

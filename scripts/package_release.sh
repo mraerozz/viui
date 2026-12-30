@@ -41,7 +41,7 @@ mkdir -p "${STAGE}/viui/docs" "${STAGE}/viui/images" "${STAGE}/viui/docs/screens
 cp "${BIN}" "${STAGE}/viui/libviui.so"
 # Enable only inside the staged user-install bundle; repo mod.toml stays disabled.
 sed -E 's/^(\s*enabled\s*=\s*)false/\1true/' "${ROOT}/mod.toml" > "${STAGE}/viui/mod.toml"
-cp "${ROOT}/README.md" "${ROOT}/CHANGELOG.md" "${ROOT}/icon.svg" "${ROOT}/LICENSE" "${STAGE}/viui/"
+cp "${ROOT}/README.md" "${ROOT}/CHANGELOG.md" "${ROOT}/icon.svg" "${ROOT}/LICENSE" "${ROOT}/THIRD-PARTY-NOTICES.md" "${STAGE}/viui/"
 cp "${ROOT}/images/"*.jpg "${STAGE}/viui/images/"
 cp "${ROOT}/docs/"{GETTING_STARTED,LUAU_PACK_GUIDE,SHOWCASE_PACKS}.md "${ROOT}/docs/icon.png" "${STAGE}/viui/docs/"
 cp "${ROOT}/docs/screenshots/"*.jpg "${STAGE}/viui/docs/screenshots/"

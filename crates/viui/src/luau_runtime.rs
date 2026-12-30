@@ -809,6 +809,7 @@ impl LuauRuntime {
 
         self.interrupt_ticks.store(0, Ordering::Relaxed);
         lua.load(source)
+            .set_mode(mlua::ChunkMode::Text)
             .set_name("ui.luau")
             .exec()
             .map_err(|e| format!("luau exec: {e}"))?;
@@ -3571,6 +3572,17 @@ mod tests {
     use super::*;
     use crate::fwui_hooks::{HelpCategorySnapshot, PauseRowKind, PhotoFilterSnapshot};
 
+    #[test]
+    fn pack_loader_rejects_luau_bytecode_and_control_bytes() {
+        let rt = LuauRuntime::default();
+        let bytecode = mlua::Compiler::new().compile("return 1").unwrap();
+        assert!(bytecode[0] < b' ');
+        let source = std::str::from_utf8(&bytecode).unwrap();
+        assert!(rt.init_vm(source).is_err());
+        assert!(rt.init_vm("\x01return 1").is_err());
+        assert!(rt.init_vm("\treturn 1").is_ok());
+    }
+
     fn test_theme() -> ResolvedTheme {
         crate::theme::ThemePack::vice_midnight().resolve()
     }
@@ -4007,15 +4019,15 @@ mod tests {
                     end
                 end
             "#,
-            )
+            ).set_mode(mlua::ChunkMode::Text)
             .exec()
             .unwrap();
-            lua.load(include_str!("../packs/survival-cross/ui.luau"))
+            lua.load(include_str!("../packs/survival-cross/ui.luau")).set_mode(mlua::ChunkMode::Text)
                 .exec()
                 .unwrap();
-            lua.load(setup).exec().unwrap();
-            lua.load("handled = on_render_hud(ctx)").exec().unwrap();
-            lua.load(checks).exec().unwrap();
+            lua.load(setup).set_mode(mlua::ChunkMode::Text).exec().unwrap();
+            lua.load("handled = on_render_hud(ctx)").set_mode(mlua::ChunkMode::Text).exec().unwrap();
+            lua.load(checks).set_mode(mlua::ChunkMode::Text).exec().unwrap();
         }
 
         #[test]
@@ -4607,7 +4619,7 @@ mod tests {
                 end
             end
         "#,
-            )
+            ).set_mode(mlua::ChunkMode::Text)
             .eval()
             .unwrap();
         for (pack, style) in [
@@ -4992,7 +5004,7 @@ mod tests {
             local r = a.actions[1]
             assert(r.id == "0x2ca46cc2770f1a11" and r.label == "Quit" and r.index == 1)
             assert(r.actionable and r.is_danger and r.channel == 0x6e3c5c6b and r.msg == 0)
-        "#).exec().unwrap();
+        "#).set_mode(mlua::ChunkMode::Text).exec().unwrap();
     }
 
     #[test]
@@ -5234,7 +5246,7 @@ mod tests {
             local icon = ctx.help.runs[1][1]
             assert(icon.icon_id == "info" and icon.raw_tag == "ICON_UNLISTED")
             assert(icon.label == "Unlisted")
-        "#).exec().unwrap();
+        "#).set_mode(mlua::ChunkMode::Text).exec().unwrap();
     }
 
     #[test]
@@ -5258,7 +5270,7 @@ mod tests {
             assert(not pcall(function() icon.label = "changed" end))
             assert(not pcall(function() h.runs[3][1] = nil end))
             assert(not pcall(function() h.runs[1] = nil end))
-        "#).exec().unwrap();
+        "#).set_mode(mlua::ChunkMode::Text).exec().unwrap();
     }
 
     #[test]
@@ -5409,11 +5421,32 @@ mod tests {
         );
     }
 
+    // Font metrics affect hit targets. Render the installed pack, including
+    // shared assets that are intentionally absent from its source directory.
+    fn installed_ink_dir() -> PathBuf {
+        struct TestPacks(PathBuf);
+        impl Drop for TestPacks {
+            fn drop(&mut self) {
+                std::fs::remove_dir_all(&self.0).unwrap();
+            }
+        }
+        thread_local! {
+            static PACKS: TestPacks = {
+                let root = std::env::temp_dir().join(format!(
+                    "viui_ink_{}_{:?}", std::process::id(), std::thread::current().id(),
+                ));
+                crate::theme::PackManager::new(root.clone());
+                TestPacks(root)
+            };
+        }
+        PACKS.with(|packs| packs.0.join("packs/ink-blade"))
+    }
+
     fn ink_blade_runtime() -> LuauRuntime {
         let mut rt = LuauRuntime::default();
         rt.load_pack(
             "ink-blade",
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade"),
+            &installed_ink_dir(),
             1,
             Some(include_str!("../packs/ink-blade/ui.luau")),
         );
@@ -5473,7 +5506,7 @@ mod tests {
         let mut rt = LuauRuntime::default();
         rt.load_pack(
             "ink-blade",
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade"),
+            &installed_ink_dir(),
             1,
             Some(script),
         );
@@ -5605,7 +5638,7 @@ mod tests {
         let mut rt = LuauRuntime::default();
         rt.load_pack(
             "ink-blade",
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade"),
+            &installed_ink_dir(),
             1,
             Some(script),
         );
@@ -5879,7 +5912,7 @@ mod tests {
         let mut rt = LuauRuntime::default();
         rt.load_pack(
             "ink-blade",
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade"),
+            &installed_ink_dir(),
             1,
             Some(script),
         );
@@ -5998,7 +6031,7 @@ mod tests {
         );
         rt.load_pack(
             "ink-blade",
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade"),
+            &installed_ink_dir(),
             1,
             Some(&script),
         );
@@ -6188,7 +6221,7 @@ mod tests {
         let mut rt = LuauRuntime::default();
         rt.load_pack(
             "ink-blade",
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade"),
+            &installed_ink_dir(),
             1,
             Some(&edited),
         );
@@ -6313,7 +6346,7 @@ mod tests {
         );
         rt.load_pack(
             "ink-blade",
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join("packs/ink-blade"),
+            &installed_ink_dir(),
             1,
             Some(script),
         );
@@ -6516,7 +6549,7 @@ mod tests {
                 end
                 return handled
             end
-        "#).exec().unwrap();
+        "#).set_mode(mlua::ChunkMode::Text).exec().unwrap();
         let page = PhotoTelemetrySnapshot {
             active: true,
             tab_title: "Camera".into(),

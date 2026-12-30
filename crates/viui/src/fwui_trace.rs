@@ -139,38 +139,46 @@ fn words(ptr: usize) -> [u64; 3] {
 
 // ABI verified 0x1b96760: queue, channel, message (24 bytes copied at 0x1b96e4c) -> eax.
 unsafe extern "win64" fn queue(q: usize, channel: u32, msg: usize) -> u32 {
-    QUEUE.record([q, channel as usize, msg], || words(msg));
-    let next: extern "win64" fn(usize, u32, usize) -> u32 =
-        unsafe { std::mem::transmute(QUEUE.original.load(Ordering::Acquire)) };
-    next(q, channel, msg)
+    super::guard_detour(|| {
+        QUEUE.record([q, channel as usize, msg], || words(msg));
+        let next: extern "win64" fn(usize, u32, usize) -> u32 =
+            unsafe { std::mem::transmute(QUEUE.original.load(Ordering::Acquire)) };
+        next(q, channel, msg)
+    })
 }
 // ABI verified 0x232cc00: behavior, flags -> u32.
 unsafe extern "win64" fn accept(b: usize, flags: u32) -> u32 {
-    ACCEPT.record([b, flags as usize, 0], || [0; 3]);
-    let next: extern "win64" fn(usize, u32) -> u32 =
-        unsafe { std::mem::transmute(ACCEPT.original.load(Ordering::Acquire)) };
-    next(b, flags)
+    super::guard_detour(|| {
+        ACCEPT.record([b, flags as usize, 0], || [0; 3]);
+        let next: extern "win64" fn(usize, u32) -> u32 =
+            unsafe { std::mem::transmute(ACCEPT.original.load(Ordering::Acquire)) };
+        next(b, flags)
+    })
 }
 // ABI verified 0x232f300: primary controller, FocusResult[24], mode -> void.
 unsafe extern "win64" fn focus(fc: usize, target: usize, mode: u32) {
-    FOCUS.record([fc, target, mode as usize], || words(target));
-    let next: extern "win64" fn(usize, usize, u32) =
-        unsafe { std::mem::transmute(FOCUS.original.load(Ordering::Acquire)) };
-    next(fc, target, mode)
+    super::guard_detour(|| {
+        FOCUS.record([fc, target, mode as usize], || words(target));
+        let next: extern "win64" fn(usize, usize, u32) =
+            unsafe { std::mem::transmute(FOCUS.original.load(Ordering::Acquire)) };
+        next(fc, target, mode)
+    })
 }
 // ABI verified 0x2332b30: stepper, event (+8 signed delta) -> u32.
 unsafe extern "win64" fn photo(stepper: usize, event: usize) -> u32 {
-    PHOTO.record([stepper, event, 0], || {
-        let mut delta = [0];
-        if is_canonical_ptr(event) && safe_read_bytes(event + 8, &mut delta) {
-            [delta[0] as u64, 0, 0]
-        } else {
-            [0; 3]
-        }
-    });
-    let next: extern "win64" fn(usize, usize) -> u32 =
-        unsafe { std::mem::transmute(PHOTO.original.load(Ordering::Acquire)) };
-    next(stepper, event)
+    super::guard_detour(|| {
+        PHOTO.record([stepper, event, 0], || {
+            let mut delta = [0];
+            if is_canonical_ptr(event) && safe_read_bytes(event + 8, &mut delta) {
+                [delta[0] as u64, 0, 0]
+            } else {
+                [0; 3]
+            }
+        });
+        let next: extern "win64" fn(usize, usize) -> u32 =
+            unsafe { std::mem::transmute(PHOTO.original.load(Ordering::Acquire)) };
+        next(stepper, event)
+    })
 }
 // ABI verified 0x3ea4a50 / 0x3eabfc0: inventory id, &managed request -> i32.
 fn request(site: &Site, inventory: u32, object: usize) -> i32 {
@@ -190,10 +198,10 @@ fn request(site: &Site, inventory: u32, object: usize) -> i32 {
     next(inventory, object)
 }
 unsafe extern "win64" fn stackable(id: u32, object: usize) -> i32 {
-    request(&STACK, id, object)
+    super::guard_detour(|| request(&STACK, id, object))
 }
 unsafe extern "win64" fn consume(id: u32, object: usize) -> i32 {
-    request(&CONSUME, id, object)
+    super::guard_detour(|| request(&CONSUME, id, object))
 }
 
 fn sites() -> [(&'static Site, usize); 6] {
@@ -231,6 +239,7 @@ pub(crate) fn command(host: Host, args: &[&str]) -> Result<String, String> {
     let _control = CONTROL.lock().map_err(|_| "trace control unavailable")?;
     let base = GAME_BASE.load(Ordering::Acquire);
     match args {
+        ["on"] if !super::check_title_build(host) => return Err("unsupported title build".into()),
         ["on"] if base != 0 => {
             for (s, detour) in sites() {
                 if s.handle.load(Ordering::Acquire) == 0 {

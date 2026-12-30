@@ -974,7 +974,7 @@ impl PackManager {
             const INK_FILES: &[(&str, &[u8])] = &[
                 ("NotoSerif-Regular.ttf", include_bytes!("../packs/ink-blade/assets/NotoSerif-Regular.ttf")),
                 ("NotoSans-Condensed.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-Condensed.ttf")),
-                ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/ink-blade/assets/NotoSans-CondensedMedium.ttf")),
+                ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf")),
                 ("brush_row.png", include_bytes!("../packs/ink-blade/assets/brush_row.png")),
                 ("brush_row_l.png", include_bytes!("../packs/ink-blade/assets/brush_row_l.png")),
                 ("brush_row_m.png", include_bytes!("../packs/ink-blade/assets/brush_row_m.png")),
@@ -1016,7 +1016,7 @@ impl PackManager {
             const SHOWCASE_FILES: &[(&str, &[u8])] = &[
                 ("NotoSerif-Regular.ttf", include_bytes!("../packs/ink-blade/assets/NotoSerif-Regular.ttf")),
                 ("NotoSans-Condensed.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-Condensed.ttf")),
-                ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/ink-blade/assets/NotoSans-CondensedMedium.ttf")),
+                ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf")),
                 ("brush_row.png", include_bytes!("../packs/ink-blade/assets/brush_row.png")),
                 ("brush_row_l.png", include_bytes!("../packs/ink-blade/assets/brush_row_l.png")),
                 ("brush_row_m.png", include_bytes!("../packs/ink-blade/assets/brush_row_m.png")),
@@ -1511,6 +1511,23 @@ fn read_config<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>,
     }).transpose()
 }
 
+fn resolve_pack_asset_file(pack_dir: &Path, rel: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let path = Path::new(rel);
+    if rel.is_empty() || rel.contains('\0') || rel.contains("..") || path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+    {
+        return None;
+    }
+    let assets_canon = pack_dir.join("assets").canonicalize().ok()?;
+    // The assets directory itself must not redirect lookups outside the pack.
+    if assets_canon != pack_dir.canonicalize().ok()?.join("assets") {
+        return None;
+    }
+    let candidate = assets_canon.join(path).canonicalize().ok()?;
+    (candidate.starts_with(&assets_canon) && candidate.is_file()).then_some(candidate)
+}
+
 fn load_pack_dir(dir: &Path) -> Result<LoadedPack, String> {
     let manifest = read_config(&dir.join("pack.toml"))?
         .ok_or_else(|| format!("missing manifest in {}", dir.display()))?;
@@ -1520,14 +1537,12 @@ fn load_pack_dir(dir: &Path) -> Result<LoadedPack, String> {
     let font_bytes = theme
         .font_file
         .as_deref()
-        .filter(|rel| !rel.is_empty() && !rel.contains(".."))
-        .and_then(|rel| fs::read(dir.join("assets").join(rel)).ok());
+        .and_then(|rel| resolve_pack_asset_file(dir, rel))
+        .and_then(|path| fs::read(path).ok());
     let wanted_icon_path = theme
         .wanted_icon_file
         .as_deref()
-        .filter(|rel| !rel.is_empty() && !rel.contains(".."))
-        .map(|rel| dir.join("assets").join(rel))
-        .filter(|p| p.is_file())
+        .and_then(|rel| resolve_pack_asset_file(dir, rel))
         .map(|p| p.to_string_lossy().into_owned());
     let script_path = dir.join("ui.luau");
     let script_source = read_optional_file(&script_path)?;
@@ -1589,6 +1604,62 @@ fn sanitize_id(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pack_assets_must_resolve_to_files_inside_assets() {
+        let root = std::env::temp_dir().join(format!("viui_paths_{}", std::process::id()));
+        let manager = PackManager::new(root.clone());
+        let dir = manager.packs_root().join("ink-blade");
+        let assets = dir.join("assets");
+        let outside = dir.join("outside");
+        fs::write(&outside, b"outside").unwrap();
+        fs::create_dir(assets.join("nested")).unwrap();
+        let file = assets.join("nested/icon");
+        fs::write(&file, b"inside").unwrap();
+        assert_eq!(resolve_pack_asset_file(&dir, "nested/icon"), Some(file.canonicalize().unwrap()));
+        let check_rejected = |rel: &str| {
+            assert_eq!(resolve_pack_asset_file(&dir, rel), None);
+            let pack = ThemePack {
+                font_file: Some(rel.into()),
+                wanted_icon_file: Some(rel.into()),
+                ..Default::default()
+            };
+            fs::write(dir.join("theme.toml"), toml::to_string(&pack).unwrap()).unwrap();
+            let loaded = load_pack_dir(&dir).unwrap();
+            assert!(loaded.font_bytes.is_none() && loaded.wanted_icon_path.is_none());
+        };
+        for rel in ["", "nested", "../outside", outside.to_str().unwrap(), file.to_str().unwrap()] {
+            check_rejected(rel);
+        }
+        assert_eq!(resolve_pack_asset_file(&dir, "bad\0name"), None);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, assets.join("link")).unwrap();
+            check_rejected("link");
+            let redirected = root.join("redirected");
+            fs::create_dir(&redirected).unwrap();
+            std::os::unix::fs::symlink(&dir, redirected.join("assets")).unwrap();
+            assert_eq!(resolve_pack_asset_file(&redirected, "outside"), None);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn shared_medium_font_is_installed_and_licensed() {
+        let root = std::env::temp_dir().join(format!("viui_fonts_{}", std::process::id()));
+        let manager = PackManager::new(root.clone());
+        let font = include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf");
+        for pack in ["ink-blade", "survival-cross", "viui-showcase"] {
+            let path = manager.packs_root().join(pack).join("assets/NotoSans-CondensedMedium.ttf");
+            assert_eq!(fs::read(path).unwrap().as_slice(), font);
+        }
+        let notices = include_str!("../../../THIRD-PARTY-NOTICES.md");
+        for name in ["NotoSans-Condensed.ttf", "NotoSans-CondensedMedium.ttf", "NotoSerif-Regular.ttf"] {
+            assert!(notices.contains(name));
+        }
+        assert!(notices.contains("SIL OPEN FONT LICENSE") && notices.contains("Version 1.1"));
+        fs::remove_dir_all(root).unwrap();
+    }
 
     const BARS: [&str; 4] = ["hud_health", "hud_armor", "hud_focus", "hud_stamina"];
 

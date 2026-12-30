@@ -715,10 +715,14 @@ fn matches_prologue(expected: &[u8], live: &[u8]) -> bool {
 }
 
 pub(super) fn install(host: Host) {
+    let base = GAME_BASE.load(Acquire);
+    if !super::check_title_build(host) || base == 0 {
+        return;
+    }
     HOST.get_or_init(|| host);
     SKIPPED.store(0, Relaxed);
     for (hook, detour) in hooks() {
-        let target = host.title_base() + hook.rva;
+        let target = base + hook.rva;
         // The chain API can match the original image even after a jump was
         // installed. Inspect live bytes first to avoid stacking accelerators.
         let mut bytes = vec![0; hook.bytes.len()];
@@ -843,13 +847,15 @@ fn backdate(start: u32) -> u32 {
 
 // ABI verified 0x14526acf0: Win64 manager, dt, two byte flags, pointer, u32.
 extern "win64" fn manager(mgr: usize, dt: f32, a: u8, b: u8, data: usize, id: u32) {
-    let orig: extern "win64" fn(usize, f32, u8, u8, usize, u32) =
-        unsafe { std::mem::transmute(MANAGER.original.load(Acquire)) };
-    let new = timing().manager(dt);
-    if new.to_bits() != dt.to_bits() {
-        MANAGER.count();
-    }
-    orig(mgr, new, a, b, data, id);
+    super::guard_detour(|| {
+        let orig: extern "win64" fn(usize, f32, u8, u8, usize, u32) =
+            unsafe { std::mem::transmute(MANAGER.original.load(Acquire)) };
+        let new = timing().manager(dt);
+        if new.to_bits() != dt.to_bits() {
+            MANAGER.count();
+        }
+        orig(mgr, new, a, b, data, id);
+    })
 }
 
 type Progress = (u32, usize);
@@ -890,6 +896,10 @@ fn drain(
 
 // ABI verified 0x140591bf0: Win64 RCX animation, XMM1 scale, XMM2 override dt.
 extern "win64" fn animation(anim: usize, scale: f32, dt: f32) {
+    super::guard_detour(|| animation_inner(anim, scale, dt))
+}
+
+fn animation_inner(anim: usize, scale: f32, dt: f32) {
     let orig: extern "win64" fn(usize, f32, f32) =
         unsafe { std::mem::transmute(ANIMATION.original.load(Acquire)) };
     let policy = timing();
@@ -932,31 +942,35 @@ extern "win64" fn animation(anim: usize, scale: f32, dt: f32) {
 
 // ABI verified 0x140591f20: Win64 RCX track -> XMM0 seconds.
 extern "win64" fn track(ptr: usize) -> f32 {
-    let orig: extern "win64" fn(usize) -> f32 =
-        unsafe { std::mem::transmute(TRACK.original.load(Acquire)) };
-    let policy = timing();
-    let seconds = orig(ptr);
-    if policy.0
-        && let Some(vt) = read_usize(ptr).and_then(rva_if_image)
-    {
-        let new = policy.track(vt, seconds);
-        if new < seconds {
-            TRACK.count();
+    super::guard_detour(|| {
+        let orig: extern "win64" fn(usize) -> f32 =
+            unsafe { std::mem::transmute(TRACK.original.load(Acquire)) };
+        let policy = timing();
+        let seconds = orig(ptr);
+        if policy.0
+            && let Some(vt) = read_usize(ptr).and_then(rva_if_image)
+        {
+            let new = policy.track(vt, seconds);
+            if new < seconds {
+                TRACK.count();
+            }
+            return new;
         }
-        return new;
-    }
-    seconds
+        seconds
+    })
 }
 
 // ABI verified 0x1422fd7b0: Win64 RCX object, EDX ms, R8D ARGB, R9B flag, stack direction.
 extern "win64" fn ui_fade(ptr: usize, ms: u32, color: u32, flag: u8, direction: u8) {
-    let orig: extern "win64" fn(usize, u32, u32, u8, u8) =
-        unsafe { std::mem::transmute(UI.original.load(Acquire)) };
-    let (new_ms, new_color) = timing().ui(ms, color);
-    if (new_ms, new_color) != (ms, color) {
-        UI.count();
-    }
-    orig(ptr, new_ms, new_color, flag, direction)
+    super::guard_detour(|| {
+        let orig: extern "win64" fn(usize, u32, u32, u8, u8) =
+            unsafe { std::mem::transmute(UI.original.load(Acquire)) };
+        let (new_ms, new_color) = timing().ui(ms, color);
+        if (new_ms, new_color) != (ms, color) {
+            UI.count();
+        }
+        orig(ptr, new_ms, new_color, flag, direction)
+    })
 }
 
 // ABI verified 0x143238bb0: Win64 ECX ms, DL direction, R8 color, R9D flags, stack channel and mode.
@@ -968,43 +982,49 @@ extern "win64" fn screen_fade(
     channel: u32,
     mode: u32,
 ) {
-    // ABI verified 0x143238bb0: ms, direction, color pointer, flags, channel, mode.
-    let orig: extern "win64" fn(u32, u8, usize, u32, u32, u32) =
-        unsafe { std::mem::transmute(SCREEN.original.load(Acquire)) };
-    let new = timing().screen_or_flow(ms);
-    if new != ms {
-        SCREEN.count();
-    }
-    orig(new, direction, color, flags, channel, mode);
+    super::guard_detour(|| {
+        // ABI verified 0x143238bb0: ms, direction, color pointer, flags, channel, mode.
+        let orig: extern "win64" fn(u32, u8, usize, u32, u32, u32) =
+            unsafe { std::mem::transmute(SCREEN.original.load(Acquire)) };
+        let new = timing().screen_or_flow(ms);
+        if new != ms {
+            SCREEN.count();
+        }
+        orig(new, direction, color, flags, channel, mode);
+    })
 }
 
 // ABI verified 0x1422c9370: Win64 RCX object, XMM1 dt.
 extern "win64" fn fade300(ptr: usize, dt: f32) {
-    FADE_SEEN.fetch_add(1, Relaxed);
-    let orig: extern "win64" fn(usize, f32) =
-        unsafe { std::mem::transmute(FADE.original.load(Acquire)) };
-    let policy = timing();
-    if policy.0 && let Some(host) = HOST.get()
-        && let Some(addr) = ptr.checked_add(0x458)
-        && let Some(start) = read_u32(addr).filter(|&v| v != 0)
-        // ABI verified 0x1422c93cc: elapsed uses the u32 stamp at +0x458, cleared at 0x1422c9438.
-        && unsafe { host.memory().write(addr, &policy.stamp(start).to_le_bytes()) }
-    {
-        FADE.count();
-    }
-    orig(ptr, dt);
+    super::guard_detour(|| {
+        FADE_SEEN.fetch_add(1, Relaxed);
+        let orig: extern "win64" fn(usize, f32) =
+            unsafe { std::mem::transmute(FADE.original.load(Acquire)) };
+        let policy = timing();
+        if policy.0 && let Some(host) = HOST.get()
+            && let Some(addr) = ptr.checked_add(0x458)
+            && let Some(start) = read_u32(addr).filter(|&v| v != 0)
+            // ABI verified 0x1422c93cc: elapsed uses the u32 stamp at +0x458, cleared at 0x1422c9438.
+            && unsafe { host.memory().write(addr, &policy.stamp(start).to_le_bytes()) }
+        {
+            FADE.count();
+        }
+        orig(ptr, dt);
+    })
 }
 
 // ABI verified 0x1427e8260: Win64 XMM0 seconds, EDX id -> EAX ms.
 extern "win64" fn flow_fade(seconds: f32, id: u32) -> u32 {
-    let orig: extern "win64" fn(f32, u32) -> u32 =
-        unsafe { std::mem::transmute(FLOW.original.load(Acquire)) };
-    let ms = orig(seconds, id);
-    let new = timing().screen_or_flow(ms);
-    if new != ms {
-        FLOW.count();
-    }
-    new
+    super::guard_detour(|| {
+        let orig: extern "win64" fn(f32, u32) -> u32 =
+            unsafe { std::mem::transmute(FLOW.original.load(Acquire)) };
+        let ms = orig(seconds, id);
+        let new = timing().screen_or_flow(ms);
+        if new != ms {
+            FLOW.count();
+        }
+        new
+    })
 }
 
 thread_local! { static IN_SF_ADVANCE: Cell<bool> = const { Cell::new(false) }; }
@@ -1012,6 +1032,10 @@ thread_local! { static IN_SF_ADVANCE: Cell<bool> = const { Cell::new(false) }; }
 // ABI verified 0x14530d870: Win64 RCX wrapper, XMM1 dt; [wrapper+0xcc]&0x50 paused/rebuild, tail-calls 0x140590c90.
 // ABI verified 0x140590c90..0x140590cfc: [wrapper+0xc0]=GFx::Movie*, vtable+0xb0=GFx::Movie::Advance(movie, dt, catchup, 0).
 extern "win64" fn sf_advance(wrapper: usize, dt: f32) {
+    super::guard_detour(|| sf_advance_inner(wrapper, dt))
+}
+
+fn sf_advance_inner(wrapper: usize, dt: f32) {
     let orig: extern "win64" fn(usize, f32) =
         unsafe { std::mem::transmute(SCALEFORM.original.load(Acquire)) };
     if timing().0
@@ -1062,6 +1086,10 @@ extern "win64" fn sf_advance(wrapper: usize, dt: f32) {
 
 // ABI verified 0x141969770: Win64 RCX node, XMM1 dt, R8B force; [node+0x58]=u32 state (1->2 enter done), [node+0x40]=item.
 extern "win64" fn uiflow_trans(node: usize, dt: f32, force: u8) {
+    super::guard_detour(|| uiflow_trans_inner(node, dt, force))
+}
+
+fn uiflow_trans_inner(node: usize, dt: f32, force: u8) {
     let orig: extern "win64" fn(usize, f32, u8) =
         unsafe { std::mem::transmute(UIFLOW_TRANS.original.load(Acquire)) };
     let before_state = if node >= 0x10000 {
@@ -1116,6 +1144,10 @@ extern "win64" fn uiflow_trans(node: usize, dt: f32, force: u8) {
 
 // ABI verified 0x14402c880: Win64 RCX UIFlowStreamingGroup; [rcx+0x28]=u16 req_count, [rcx+0x20]=req_array.
 extern "win64" fn stream_release(item: usize) {
+    super::guard_detour(|| stream_release_inner(item))
+}
+
+fn stream_release_inner(item: usize) {
     let orig: extern "win64" fn(usize) =
         unsafe { std::mem::transmute(STREAM_RELEASE.original.load(Acquire)) };
     let ticket = (item, RELEASE_SEEN.fetch_add(1, Relaxed));
@@ -1154,15 +1186,17 @@ extern "win64" fn stream_release(item: usize) {
 
 // ABI verified 0x14402c7b0: Win64 RCX UIFlowStreamingGroup, EDX deleting_flags.
 extern "win64" fn stream_dtor(item: usize, flags: u32) -> usize {
-    let orig: extern "win64" fn(usize, u32) -> usize =
-        unsafe { std::mem::transmute(STREAM_DTOR.original.load(Acquire)) };
-    if item >= 0x10000
-        && let Ok(mut groups) = GROUPS.lock()
-        && groups.destroyed(item)
-    {
-        STREAM_DTOR.count();
-    }
-    orig(item, flags)
+    super::guard_detour(|| {
+        let orig: extern "win64" fn(usize, u32) -> usize =
+            unsafe { std::mem::transmute(STREAM_DTOR.original.load(Acquire)) };
+        if item >= 0x10000
+            && let Ok(mut groups) = GROUPS.lock()
+            && groups.destroyed(item)
+        {
+            STREAM_DTOR.count();
+        }
+        orig(item, flags)
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1187,6 +1221,9 @@ fn flow_readiness_mode(event: u32) -> FlowReadinessMode {
 pub(super) fn flow_ready(mem: Memory, ctx: usize, event: u32) -> bool {
     fn lookup(mem: Memory, ctx: usize, event: u32) -> Option<()> {
         let base = GAME_BASE.load(Acquire);
+        if base == 0 {
+            return None;
+        }
         // ABI verified 0x14230bbe0 / 0x14402d560: *context is the registry key.
         let registry = read_usize(base + 0x999abe0)?;
         let key = read_u32(ctx)?;
