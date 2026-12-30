@@ -26,6 +26,7 @@ mod fwui_hooks;
 mod help_markup;
 mod hud_widgets;
 mod input;
+mod keypad_trace;
 mod layout;
 mod luau_runtime;
 mod pause_dashboard;
@@ -4879,6 +4880,7 @@ impl NativeMod for ViuiMod {
                 self.host.log(LogLevel::Warn, &format!("viui: logo shutdown: {e}"));
             }
         }
+        keypad_trace::uninstall(self.host);
         self.hooks.uninstall(self.host);
     }
 }
@@ -6884,6 +6886,15 @@ fn register_console_commands(host: Host) {
         |args| with_live(|m| fwui_hooks::trace::command(m.host, args)),
     ) {
         host.log(LogLevel::Warn, "viui: failed to register trace");
+    }
+
+    if !host.register_command(
+        "keypad_trace",
+        "Read-only keypad tracing (on, off, clear, status, dump, scripts).",
+        r#"[{"name":"action","type":"string"}]"#,
+        |args| with_live(|m| keypad_trace::command(m.host, args)),
+    ) {
+        host.log(LogLevel::Warn, "viui: failed to register keypad_trace");
     }
 
     let _ = host.register_command(

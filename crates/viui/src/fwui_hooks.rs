@@ -2268,7 +2268,7 @@ struct FocusResult {
     row: i32,
 }
 
-static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0x1000_0000);
 static MEM_READ_FN: AtomicUsize = AtomicUsize::new(0);
 
@@ -2485,7 +2485,7 @@ static CONVERTER_CACHE: Mutex<Option<HashMap<(u32, u8, u32), Option<String>>>> =
 
 type RawReadFn = unsafe extern "C" fn(usize, *mut u8, usize) -> bool;
 
-fn safe_read_bytes(addr: usize, out: &mut [u8]) -> bool {
+pub(crate) fn safe_read_bytes(addr: usize, out: &mut [u8]) -> bool {
     let f = MEM_READ_FN.load(Ordering::Acquire);
     if f == 0 || addr < 0x10000 {
         return false;
@@ -2518,7 +2518,7 @@ fn rva_if_image(ptr: usize) -> Option<usize> {
     }
 }
 
-fn monotonic_ms() -> u64 {
+pub(crate) fn monotonic_ms() -> u64 {
     let epoch = MONOTONIC_EPOCH.get_or_init(Instant::now);
     epoch.elapsed().as_millis() as u64
 }
@@ -12548,7 +12548,7 @@ fn inline_jump_overlay_expected(
     }
 }
 
-fn install_checked_chain(
+pub(crate) fn install_checked_chain(
     host: Host,
     name: &str,
     target: usize,
