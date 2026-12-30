@@ -55,6 +55,8 @@ const H_GET_ENTITY_RADIO_IS_ON: u64 = 0x2D6C_7D8A_7350_6B74;
 const H_GET_ENTITY_RADIO_STATION: u64 = 0x3834_62BD_52AD_0E50;
 // ABI verified 0x4bf4140: entity [u64; 2] -> tuned hash u32 (0x4c0876f, receiver+0x380).
 const H_GET_ENTITY_TUNED_RADIO_STATION: u64 = 0x54A9_D57A_BE78_4094;
+// ABI verified 0x04BF66A0 -> 0x04C064C0: [] -> bool (local player receiver+0x38c == 3).
+const H_IS_RADIO_RETUNING: u64 = 0xB5DE_B19A_5EAE_58C6;
 // ABI verified 0x4bf27c0: entity [u64; 2], station hash u32, bool, bool -> submitted bool.
 const H_CHANGE_ENTITY_RADIO_STATION: u64 = 0xBB47_85FF_35F1_69D8;
 const H_GET_VEHICLE_RADIO_STATION_INDEX: u64 = 0x33D8_038E_C542_9B60;
@@ -453,6 +455,7 @@ pub struct RadioSnapshot {
     // These are vehicle receiver reads only. Zero is distinct from an unavailable query.
     pub playing_hash: Option<u32>,
     pub tuned_hash: Option<u32>,
+    pub retuning: bool,
     pub volume: f32,
     pub track_time_s: f32,
     pub track_clock_unavailable: bool,
@@ -1312,7 +1315,7 @@ impl PlaylistController {
         if matches!(self.state, Playback::Idle | Playback::Failed) {
             return None;
         }
-        if !r.has_radio || !r.radio_on {
+        if !r.has_radio || (!r.radio_on && self.state != Playback::Tuning) {
             self.cancel();
             return None;
         }
@@ -1322,8 +1325,8 @@ impl PlaylistController {
         }
         self.elapsed += dt;
         let station = self.target.station_hash;
-        let committed = r.playing_hash == Some(station);
-        let retuning = r.tuned_hash.is_some_and(|h| h != 0 && h != station);
+        let committed = r.radio_on && r.playing_hash == Some(station);
+        let retuning = r.retuning;
         if self.state != Playback::Playing && self.elapsed >= Duration::from_secs(5) {
             self.try_next(&r.library, "radio playback timeout");
             return None;
@@ -1420,7 +1423,7 @@ impl RadioSnapshot {
             && self.current_track_category_hash != 0
             && self.current_track_media_hash != 0
             && self.current_track_media_hash == self.track_sound_hash
-            && self.tuned_hash.is_none_or(|h| h == 0 || h == station))
+            && !self.retuning)
         .then_some((
             station,
             self.current_track_category_hash,
@@ -2488,6 +2491,8 @@ impl GameStateProvider {
                 .then(|| call_u32(natives, H_GET_ENTITY_TUNED_RADIO_STATION, &veh))
                 .flatten()
         });
+        let retuning = natives.exists(H_IS_RADIO_RETUNING)
+            && call_bool(natives, H_IS_RADIO_RETUNING, &[]);
         if let Some(veh) = veh {
             if natives.exists(H_GET_ENTITY_RADIO_IS_ON)
                 // ABI verified 0x144bf3ff0: entity [u64; 2], bool raw_state -> bool (virtual +0x68 when false).
@@ -2624,6 +2629,7 @@ impl GameStateProvider {
             active_hash,
             playing_hash,
             tuned_hash,
+            retuning,
             volume,
             track_time_s,
             track_clock_unavailable,
@@ -5767,13 +5773,51 @@ mod tests {
         assert_eq!(c.poll(&r, Duration::ZERO), None);
         assert_eq!(c.pending, Some(1));
         assert_eq!(c.poll(&r, Duration::ZERO), Some(PlaybackRequest::Tune(2)));
+        r.retuning = true;
         r.tuned_hash = Some(2);
         assert_eq!(c.poll(&r, Duration::ZERO), None);
         assert_eq!(c.cursor, Some(0));
+        r.retuning = false;
         confirm_song(&mut c, &mut r);
         assert_eq!(c.cursor, Some(1));
         c.advance(&r.library, None, true, false);
         assert_eq!(c.pending, Some(0));
+    }
+
+    #[test]
+    fn current_song_ignores_stale_tuned_hash_and_gates_on_retuning() {
+        let mut r = RadioSnapshot {
+            has_radio: true,
+            radio_on: true,
+            active_hash: 0xe3d4_f136,
+            playing_hash: Some(0xe3d4_f136),
+            tuned_hash: Some(0xa9a6_5866),
+            retuning: false,
+            current_track_category_hash: 736373377,
+            current_track_media_hash: 0xe487_e941,
+            track_sound_hash: 0xe487_e941,
+            ..Default::default()
+        };
+        assert!(r.current_song().is_some());
+        r.retuning = true;
+        assert!(r.current_song().is_none());
+    }
+
+    #[test]
+    fn favorite_song_tunes_and_powers_on_when_radio_starts_off() {
+        let (mut c, mut r) = playlist_fixture(RepeatMode::Off, false, 0);
+        r.radio_on = false;
+        r.playing_hash = Some(0);
+        r.tuned_hash = Some(99);
+        assert_eq!(c.poll(&r, Duration::ZERO), Some(PlaybackRequest::Tune(1)));
+        assert_eq!(c.state, Playback::Tuning);
+        r.radio_on = true;
+        r.retuning = false;
+        confirm_song(&mut c, &mut r);
+        assert_eq!(c.state, Playback::Playing);
+        r.radio_on = false;
+        assert_eq!(c.poll(&r, Duration::ZERO), None);
+        assert_eq!(c.state, Playback::Idle);
     }
 
     #[test]
