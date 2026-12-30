@@ -433,6 +433,29 @@ impl Request<WheelActivation> {
     }
 }
 
+// Console-only hold diagnostics. Explicit edges bypass the single-tap release queue.
+fn diagnostic_hold(name: &str) -> Option<(u8, bool)> {
+    let vk = match name {
+        "tab_down" | "tab_up" => VK_TAB,
+        "w_down" | "w_up" => 0x57,
+        "a_down" | "a_up" => 0x41,
+        "s_down" | "s_up" => 0x53,
+        "d_down" | "d_up" => 0x44,
+        "f_down" | "f_up" => VK_F,
+        "x_down" | "x_up" => 0x58,
+        "esc_down" | "esc_up" => VK_ESCAPE,
+        "enter_down" | "enter_up" => VK_RETURN,
+        "backspace_down" | "backspace_up" => VK_BACK,
+        "e_down" | "e_up" => VK_E,
+        "up_down" | "up_up" => VK_UP,
+        "down_down" | "down_up" => VK_DOWN,
+        "left_down" | "left_up" => VK_LEFT,
+        "right_down" | "right_up" => VK_RIGHT,
+        _ => return None,
+    };
+    Some((vk, name.ends_with("_down")))
+}
+
 fn press_key(pending: &mut Option<u8>, key: u8, send: impl FnOnce(u8, bool) -> bool) -> bool {
     if pending.is_some() || !send(key, true) {
         return false;
@@ -6554,53 +6577,14 @@ fn register_console_commands(host: Host) {
 
     let _ = host.register_command(
         "key",
-        "Inject a title key press: backspace | back | up | down | left | right | q | e | f | space | lshift | w | w_down | w_up | r | tab_down | tab_up",
+        "Tap esc/enter/backspace/arrows/q/e/f/g/space/lshift/w/r or send _down/_up for tab/w/a/s/d/f/x/esc/enter/backspace/e/up/down/left/right.",
         "[{\"name\":\"key\",\"type\":\"string\"}]",
         |args| {
             with_live(|m| {
                 let name = args.first().copied().unwrap_or("");
-                match name {
-                    "tab_down" => {
-                        let ok = m.host.input_ext().inject_key(VK_TAB, true);
-                        return Ok(format!("injected tab_down ok={ok}"));
-                    }
-                    "tab_up" => {
-                        let ok = m.host.input_ext().inject_key(VK_TAB, false);
-                        return Ok(format!("injected tab_up ok={ok}"));
-                    }
-                    "w_down" => {
-                        let ok = m.host.input_ext().inject_key(0x57, true);
-                        return Ok(format!("injected w_down ok={ok}"));
-                    }
-                    "w_up" => {
-                        let ok = m.host.input_ext().inject_key(0x57, false);
-                        return Ok(format!("injected w_up ok={ok}"));
-                    }
-                    "a_down" | "a_up" | "s_down" | "s_up" | "d_down" | "d_up" | "f_down" | "f_up" => {
-                        // Console-only diagnostic test-harness hold aliases (dev.console_socket=true).
-                        let (vk, down) = match name {
-                            "a_down" => (0x41, true),
-                            "a_up" => (0x41, false),
-                            "s_down" => (0x53, true),
-                            "s_up" => (0x53, false),
-                            "d_down" => (0x44, true),
-                            "d_up" => (0x44, false),
-                            "f_down" => (VK_F, true),
-                            _ => (VK_F, false),
-                        };
-                        let ok = m.host.input_ext().inject_key(vk, down);
-                        return Ok(format!("injected {name} ok={ok}"));
-                    }
-                    "x_down" => {
-                        // Console-only diagnostic test-harness input (never called by production UI/Luau).
-                        let ok = m.host.input_ext().inject_key(0x58, true);
-                        return Ok(format!("injected x_down ok={ok}"));
-                    }
-                    "x_up" => {
-                        let ok = m.host.input_ext().inject_key(0x58, false);
-                        return Ok(format!("injected x_up ok={ok}"));
-                    }
-                    _ => {}
+                if let Some((vk, down)) = diagnostic_hold(name) {
+                    let ok = m.host.input_ext().inject_key(vk, down);
+                    return Ok(format!("injected {name} ok={ok}"));
                 }
                 let vk = match name {
                     // Console-only diagnostic test-harness aliases (dev.console_socket=true).
@@ -6890,7 +6874,7 @@ fn register_console_commands(host: Host) {
 
     if !host.register_command(
         "keypad_trace",
-        "Read-only keypad tracing (on, off, clear, status, dump, scripts).",
+        "Read-only keypad tracing v2 (on, off, clear, status, dump, scripts).",
         r#"[{"name":"action","type":"string"}]"#,
         |args| with_live(|m| keypad_trace::command(m.host, args)),
     ) {
@@ -7865,6 +7849,20 @@ mod tests {
         assert!(!yields(PauseAction::Navigate(PauseNavTarget::Game)));
         assert!(!yields(PauseAction::Row { row: row.clone(), from_game: false }));
         assert!(yields(PauseAction::Enter(row)));
+    }
+
+    #[test]
+    fn diagnostic_hold_pairs_leave_taps_alone() {
+        for (name, vk) in [
+            ("esc", VK_ESCAPE), ("enter", VK_RETURN), ("backspace", VK_BACK), ("e", VK_E),
+            ("up", VK_UP), ("down", VK_DOWN), ("left", VK_LEFT), ("right", VK_RIGHT),
+            ("tab", VK_TAB), ("w", 0x57), ("a", 0x41), ("s", 0x53), ("d", 0x44), ("f", VK_F), ("x", 0x58),
+        ] {
+            assert_eq!(diagnostic_hold(&format!("{name}_down")), Some((vk, true)));
+            assert_eq!(diagnostic_hold(&format!("{name}_up")), Some((vk, false)));
+            assert_eq!(diagnostic_hold(name), None);
+        }
+        assert_eq!(diagnostic_hold("unknown_down"), None);
     }
 
     #[test]
