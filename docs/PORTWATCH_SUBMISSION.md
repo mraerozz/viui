@@ -31,7 +31,7 @@ PC-native UI framework & hot-reloadable Luau theme engine for PengVIn. Live HUD 
 
 **What's New in v0.3.0**
 
-- **Lean Core Framework + Standalone Addon Packs (`requires = ["viui"]`):** Core VIUI ships the redesigned Coastal Wayfinding (`editorial`) stock UI plus `vice-midnight`, `vice-crimson`, `vice-amber`, and `stock` presets. Luau showcase packs (`viui-pack-showcase`, `viui-pack-ink-blade`, `viui-pack-survival-cross`) and a starter mod (`viui-pack-template`) now live as standalone addon mods.
+- **Lean Core Framework + Standalone Addon Packs (`requires = ["viui"]`):** Core VIUI ships the redesigned Coastal Wayfinding (`editorial`) stock UI plus `vice-midnight`, `vice-crimson`, `vice-amber`, and `stock` presets. Luau theme packs now ship as dedicated standalone addon mods: [VIUI Pack — Ink & Blade](https://github.com/mraerozz/viui-pack-ink-blade) and [VIUI Pack — Survival Cross](https://github.com/mraerozz/viui-pack-survival-cross), plus `addons/viui-pack-template` for modders.
 - **Per-Meter Dynamic Vitals:** `HP`, `ARM`, `FOC`, and `STM` animate independently right beside the minimap with bottom-up compaction — no empty 0% armor bars, no idle focus bars, and zero overlap with vehicle name banners.
 - **Fixed Weapon Wheel Mouse Selection & Clicks:** Authoritative `FocusController` selection, motion-synced hover highlighting, reliable weapon/item/tab clicks, and stronger monochrome/color selection contrast.
 - **Coastal Wayfinding Redesign (Waves 1–4):** Unified PC-first Pause, Settings, PengVIn options, Save/Load, Help, Alert, Photo Studio, Radio, Vehicle Panel, Hotbar, and Studio Editor.
@@ -66,7 +66,7 @@ https://raw.githubusercontent.com/mraerozz/viui/main/docs/screenshots/stock_f8_e
 https://raw.githubusercontent.com/mraerozz/viui/main/docs/screenshots/stock_hud_gameplay.jpg
 https://raw.githubusercontent.com/mraerozz/viui/main/docs/screenshots/stock_radio.jpg
 https://raw.githubusercontent.com/mraerozz/viui/main/docs/screenshots/stock_vehicle_panel.jpg
-https://raw.githubusercontent.com/mraerozz/viui/main/docs/screenshots/showcase_luau_live.jpg
+https://raw.githubusercontent.com/mraerozz/viui/main/docs/screenshots/showcase_pause_ink.jpg
 ```
 
 ## Initial version tag

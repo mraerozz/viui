@@ -1,13 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48">
-  <defs>
-    <linearGradient id="slate" x2="1" y2="1">
-      <stop stop-color="#1e3347"/>
-      <stop offset=".52" stop-color="#0e162e"/>
-      <stop offset="1" stop-color="#332672"/>
-    </linearGradient>
-  </defs>
-  <rect width="48" height="48" rx="9" fill="url(#slate)"/>
-  <path d="M7 16V7h9m16 0h9v9m0 16v9h-9m-16 0H7v-9" fill="none" stroke="#44efff" stroke-width="2"/>
-  <path fill="#44efff" d="M10 20h8v8h-8zm20 0h8v8h-8z"/>
-  <path fill="#fff" d="M20 10h8v8h-8zm0 20h8v8h-8zm0-10h8v8h-8z"/>
+  <rect width="48" height="48" rx="9" fill="#141312" stroke="#262320" stroke-width="1.5"/>
+  <path d="M12 11 L35 34 L33 36 L10 13 Z" fill="#DCD9D0"/>
+  <path d="M36 11 L13 34 L15 36 L38 13 Z" fill="#DCD9D0"/>
+  <path d="M9 10 L13 10 L11 12 Z" fill="#DCD9D0"/>
+  <path d="M39 10 L35 10 L37 12 Z" fill="#DCD9D0"/>
+  <rect x="19" y="29" width="10" height="10" rx="1" transform="rotate(45 24 34)" fill="#9E2A2B" stroke="#DCD9D0" stroke-width="1"/>
 </svg>

@@ -3,7 +3,6 @@ resolver = "2"
 members = [
     "crates/viui-sdk",
     "crates/viui",
-    "addons/viui-pack-showcase",
     "addons/viui-pack-ink-blade",
     "addons/viui-pack-survival-cross",
     "addons/viui-pack-template",

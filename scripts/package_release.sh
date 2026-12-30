@@ -64,7 +64,7 @@ echo "PACKAGED: ${ZIP_PATH}"
 cat "${SHA_PATH}"
 
 if [[ "${PACK_ADDONS}" == true ]]; then
-    for addon in viui-pack-showcase viui-pack-ink-blade viui-pack-survival-cross; do
+    for addon in viui-pack-ink-blade viui-pack-survival-cross; do
         lib_name="lib${addon//-/_}.so"
         abin="${ROOT}/target/release/${lib_name}"
         if [[ ! -f "${abin}" ]]; then

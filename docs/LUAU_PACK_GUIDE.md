@@ -1,6 +1,6 @@
 # Luau Pack Authoring Guide
 
-Every VIUI theme pack is a single folder under `~/.local/share/PengVIn/mods/.pengvin/data/viui/packs/<pack-id>/`. Save any edit to `ui.luau`, `theme.toml`, or `layout.toml` and VIUI hot-reloads it live on the next frame with zero restart.
+Every VIUI theme pack is a single folder — either dropped into `~/.local/share/PengVIn/mods/.pengvin/data/viui/packs/<pack-id>/` for local authoring, or distributed as a standalone `requires = ["viui"]` PengVIn addon mod (see `addons/viui-pack-template/`) that emits `viui:register_pack_dir` over the event bus. Save any edit to `ui.luau`, `theme.toml`, or `layout.toml` and VIUI hot-reloads it live on the next frame with zero restart.
 
 ## Pack Folder Structure
 
@@ -58,7 +58,7 @@ Every hook receives a readonly `ctx` table containing:
   `{ up, down, left, right, enter, back, tab_prev, tab_next, delete, r, f8 }`
 - `ctx.theme`: resolved pack colors, `corner_radius`, `minimap_frame`
 - `ctx.layout`: individual widget rects (`hud_health`, `hud_armor`, `hud_focus`, `hud_stamina`, `hud_wanted`, `hud_money`, `hud_weapon`, `hud_prompts`, `minimap`, `radio_panel`)
-- `ctx.hud`: `{ ready, gameplay_active, mode, health, max_health, armor, stamina, max_stamina, focus, focus_active, show_vitals, show_stamina, show_weapon, active_weapon, weapon_icon, ammo_loaded, ammo_total, cash, bank, wanted_level }`
+- `ctx.hud`: `{ ready, gameplay_active, mode, health, max_health, armor, stamina, max_stamina, focus, focus_active, show_health, show_armor, show_focus, show_stamina, show_vitals, show_weapon, active_weapon, weapon_icon, ammo_loaded, ammo_total, cash, bank, wanted_level }`
 - `ctx.player`: `{ on_screen, screen_x, screen_y }`
 - `ctx.radio` (in `on_render_radio`):
   `{ open, has_radio, radio_on, paused, active_index, active_hash, active_name, now_playing, volume, track_time_s, track_duration_s, track_sound_hash, rect = { x, y, w, h }, stations = { { index, hash, name, active, favorite } }, favorites = { { hash, name, active } } }`

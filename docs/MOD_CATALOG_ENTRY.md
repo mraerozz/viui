@@ -8,7 +8,7 @@ In `catalog.json` on the catalog's `mods` branch, append the object below to the
 {
   "id": "viui",
   "name": "VIUI",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "mraerozz",
   "category": "UI",
   "summary": "Customize all UI elements in-game and with Luau. Built from the ground up for PC + Keyboard.",
@@ -41,11 +41,10 @@ Place health, armor, focus and stamina independently. The minimap selection fram
 
 **Build your own screen** with hot-reloadable Luau. Read live input from `ctx.keys` and switch wheel artwork with `ctx.wheel.color_icons`.
 
-**Try the included packs** from the Pause pack controls or with `mod.viui.pack <id>`.
+**Install standalone addon packs (`requires = ["viui"]`)** from their dedicated repositories:
 
-- `viui-showcase` v0.1.10 combines the corner HUD, cross selector, ink menus and neon radio.
-- `ink-blade` changes the menus while keeping the built-in wheel and radio.
-- `survival-cross` v0.2.12 pairs the corner HUD with a cross selector. Choose white silhouettes or full-color native artwork in either cross pack.
+- `viui-pack-ink-blade`: dark ink-wash and torn-paper menus while keeping the built-in wheel and radio.
+- `viui-pack-survival-cross`: minimalist shoulder-anchored cross selector and segmented corner HUD with monochrome or full-color native icons.
 
 `Shift+F8` toggles the HUD Layout & Theme Editor. Use `Shift+F9` for the Vehicle Control Panel, `F10` for the PC Radio Interface and `Shift+F10` for the PC Weapon Hotbar. Set HUD visibility (`Dynamic`, `Always On` or `Off`) in the Pause Command Center or PengVIn Mod Options.
 

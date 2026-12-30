@@ -21,7 +21,7 @@
 | `Q` / `E` | Switch tabs or step through stations |
 | `Arrow keys` | Move focus, scroll or adjust a value |
 | `Enter` | Activate the selection or tune a station |
-| `Delete` | Delete the selected save directly in scripted Save/Load menus (the on-screen delete button uses confirmation) |
+| `Delete` | Delete the selected save (host confirmation is required on every delete) |
 | `X` | Open in-vehicle quick select |
 
 Choose the HUD visibility mode (`Dynamic`, `Always On` or `Off`) in the Pause Command Center or PengVIn Mod Options.
@@ -47,7 +47,7 @@ Legacy `layout.toml` files containing `hud_vitals` are automatically split into 
 
 ## Switching Packs & Stock UI Fallback
 
-- Press **`R`** inside Pause or select **Active Theme Pack** in Command Hub to cycle packs (`viui-showcase`, `ink-blade`, `survival-cross`, or your own pack).
+- Press **`R`** inside Pause or select **Active Theme Pack** in Command Hub to cycle installed addon packs (`ink-blade`, `survival-cross`, or your own pack).
 - Every replaced screen provides a **`Stock UI`** toggle pill to return cleanly to the built-in Rust or vanilla screen at any time.
 
 ## Console Commands (`dev.console_socket = true`)

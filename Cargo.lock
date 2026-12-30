@@ -730,13 +730,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "viui-pack-showcase"
-version = "0.3.0"
-dependencies = [
- "pengvin-mod",
-]
-
-[[package]]
 name = "viui-pack-survival-cross"
 version = "0.3.0"
 dependencies = [

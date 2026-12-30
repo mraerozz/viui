@@ -4,7 +4,7 @@
 
 - **Framework-First Architecture + Standalone Addon Packs (`requires = ["viui"]`):**
   - Core `libviui.so` now ships only the 5 built-in presets (`editorial`, `vice-midnight`, `vice-crimson`, `vice-amber`, `stock`) and core assets (`crates/viui/assets/`).
-  - Extracted `viui-pack-showcase`, `viui-pack-ink-blade`, and `viui-pack-survival-cross` into standalone pure-Rust PengVIn addon mods under `addons/` (zero external crates.io dependencies) plus `addons/viui-pack-template` for modders.
+  - Extracted `viui-pack-ink-blade` and `viui-pack-survival-cross` into standalone pure-Rust PengVIn addon mods under `addons/` (zero external crates.io dependencies) plus `addons/viui-pack-template` for modders.
   - `PackManager` now persists `desired_pack_id` across late addon registration and prioritizes plugin-registered pack directories over stale pre-v0.3 copies.
 - **Weapon Wheel Mouse Selection & Click Fixes:**
   - Read authoritative `FocusController` selection outside the `fwuiManager` lock and prevent shared parents from poisoning `tab_focus` fallback.

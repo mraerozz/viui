@@ -18,7 +18,7 @@ UI / HUD / Interface (or Scripts / Tools).
 VIUI is a standalone PC-native UI framework and hot-reloadable Luau theme engine for PengVIn. It replaces controller-first screens with clean mouse-and-keyboard interfaces out of the box and lets creators redesign any HUD widget, wheel, radio deck, or full-screen menu in hot-reloadable Luau with zero C++ or reverse engineering.
 
 WHAT'S NEW IN v0.3.0
-• Lean Core Framework + Standalone Addon Packs (requires = ["viui"]): Core VIUI ships the redesigned Coastal Wayfinding (editorial) stock UI plus vice-midnight, vice-crimson, vice-amber, and stock presets. Luau showcase packs (viui-pack-showcase, viui-pack-ink-blade, viui-pack-survival-cross) and a starter mod (viui-pack-template) now ship as separate standalone addon mods.
+• Lean Core Framework + Standalone Addon Packs (requires = ["viui"]): Core VIUI ships the redesigned Coastal Wayfinding (editorial) stock UI plus vice-midnight, vice-crimson, vice-amber, and stock presets. Luau theme packs now ship as separate standalone addon mods: VIUI Pack — Ink & Blade (https://github.com/mraerozz/viui-pack-ink-blade) and VIUI Pack — Survival Cross (https://github.com/mraerozz/viui-pack-survival-cross), plus addons/viui-pack-template for modders.
 • Per-Meter Dynamic Vitals: HP, ARM, FOC, and STM animate independently beside the minimap with bottom-up compaction — no empty 0% armor bars, no idle focus bars, and zero overlap with vehicle name banners.
 • Fixed Weapon Wheel Mouse Selection & Clicks: Authoritative focus tracking, motion-synced hover highlighting, reliable weapon/item/tab clicks, and stronger selection contrast.
 • Coastal Wayfinding Redesign: Unified PC-first Pause, Settings, PengVIn options, Save/Load, Help, Alert, Photo Studio, Radio, Vehicle Panel, Hotbar, and live Shift+F8 Studio Editor.
@@ -67,7 +67,7 @@ Leave unchecked. VIUI is a standalone PengVIn mod.
 11. `docs/screenshots/stock_saveload.jpg`
 12. `docs/screenshots/stock_help.jpg`
 13. `docs/screenshots/stock_photo.jpg`
-14. `docs/screenshots/showcase_luau_live.jpg`
+14. `docs/screenshots/showcase_pause_ink.jpg`
 
 ## 8. Version (optional)
 

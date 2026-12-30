@@ -50,9 +50,8 @@ Core VIUI (`libviui.so`) stays lean and ships only the built-in presets. Install
 
 | Addon Mod | Path | What It Adds |
 | :--- | :--- | :--- |
-| **VIUI Pack — All-in-One Showcase** | `addons/viui-pack-showcase` | Flagship combo: corner HUD, shoulder-anchored cross wheel, ink-wash menus, and neon car stereo. |
-| **VIUI Pack — Ink & Blade** | `addons/viui-pack-ink-blade` | Dark ink-wash & torn-paper Pause, Settings, Help, Save/Load, Alert, and Photo Studio menus. |
-| **VIUI Pack — Survival Cross** | `addons/viui-pack-survival-cross` | Minimalist cross weapon/item selector with monochrome or color icons + segmented corner HUD. |
+| **VIUI Pack — Ink & Blade** | [`mraerozz/viui-pack-ink-blade`](https://github.com/mraerozz/viui-pack-ink-blade) | Dark ink-wash & torn-paper Pause, Settings, Help, Save/Load, Alert, and Photo Studio menus. |
+| **VIUI Pack — Survival Cross** | [`mraerozz/viui-pack-survival-cross`](https://github.com/mraerozz/viui-pack-survival-cross) | Minimalist cross weapon/item selector with monochrome or color icons + segmented corner HUD. |
 | **VIUI Pack — Starter Template** | `addons/viui-pack-template` | Minimal 55-line Rust registrar + starter Luau HUD pack for building and sharing your own addon mod. |
 
 ---
@@ -66,8 +65,8 @@ Core VIUI (`libviui.so`) stays lean and ships only the built-in presets. Install
 | ![Wheel](images/stock_weapon_wheel.jpg) | ![Editor](images/stock_f8_editor.jpg) |
 | **Dynamic HUD (Per-Meter)** | **PC Radio Deck** |
 | ![HUD](images/stock_hud_gameplay.jpg) | ![Radio](images/stock_radio.jpg) |
-| **Vehicle Control Panel** | **Luau Addon Showcase** |
-| ![Vehicle](images/stock_vehicle_panel.jpg) | ![Showcase](images/showcase_luau_live.jpg) |
+| **Vehicle Control Panel** | **Ink & Blade Addon Pack** |
+| ![Vehicle](images/stock_vehicle_panel.jpg) | ![Ink & Blade](images/04_showcase_pause_ink.jpg) |
 
 ---
 
@@ -108,7 +107,8 @@ Native PengVIn mods can integrate directly with VIUI over the PengVIn event bus 
 cargo build --profile release --locked
 
 # Any standalone addon pack mod (pure Rust, zero crates.io downloads)
-cargo build --profile release --locked --manifest-path addons/viui-pack-showcase/Cargo.toml
+cargo build --profile release --locked --manifest-path addons/viui-pack-ink-blade/Cargo.toml
+cargo build --profile release --locked --manifest-path addons/viui-pack-survival-cross/Cargo.toml
 ```
 
 ---

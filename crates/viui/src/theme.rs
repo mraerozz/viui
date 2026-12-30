@@ -1189,23 +1189,6 @@ fn previous_ink_script(fingerprint: (usize, u64)) -> bool {
 }
 
 #[cfg(test)]
-fn previous_showcase_script(fingerprint: (usize, u64)) -> bool {
-    matches!(
-        fingerprint,
-        (128628, 0x4a948b019bf8e4d9) | (130578, 0x5e1635df1020860b)
-            | (130820, 0x93b85918cf3973bf)
-            | (136776, 0x2b5587018bbd6d54)
-            | (141762, 0xef6931ef29c7da4b)
-            | (142205, 0xdb891da128214ca9)
-            | (143006, 0x6ce4ec9e58bbf6b7)
-            | (142906, 0xfd28d94cbb2f0014)
-            | (150160, 0x08260e8ec7f07c53)
-            | (143204, 0x887d1773c94e9280)
-            | (143956, 0xeab001cc4712819c)
-    )
-}
-
-#[cfg(test)]
 fn previous_survival_script(fingerprint: (usize, u64)) -> bool {
     matches!(
         fingerprint,
@@ -1315,11 +1298,6 @@ fn seed_svg_sheets(dir: &Path, id: &str) -> Result<(), String> {
         ),
         "survival-cross" => (
             include_bytes!("../../../addons/viui-pack-survival-cross/packs/survival-cross/assets/icons.svg"),
-            include_bytes!("../../../addons/viui-pack-survival-cross/packs/survival-cross/assets/radio/logos.svg"),
-        ),
-        // Showcase uses the ink Help reader and the cross pack's radio assets.
-        "viui-showcase" => (
-            include_bytes!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/icons.svg"),
             include_bytes!("../../../addons/viui-pack-survival-cross/packs/survival-cross/assets/radio/logos.svg"),
         ),
         _ => return Ok(()),
@@ -1497,7 +1475,6 @@ mod tests {
         for (addon, pack) in [
             ("viui-pack-ink-blade", "ink-blade"),
             ("viui-pack-survival-cross", "survival-cross"),
-            ("viui-pack-showcase", "viui-showcase"),
         ] {
             let path = addons.join(addon).join("packs").join(pack).join("assets/NotoSans-CondensedMedium.ttf");
             assert_eq!(fs::read(path).unwrap().as_slice(), font);
@@ -1690,22 +1667,7 @@ version="1""#).unwrap();
     }
 
     #[test]
-    fn showcase_release_fingerprints_are_pack_specific() {
-        let manifest: PackManifest = toml::from_str(include_str!("../../../addons/viui-pack-showcase/packs/viui-showcase/pack.toml")).unwrap();
-        assert_eq!(manifest.version, "0.1.10");
-        assert!(previous_showcase_script((141762, 0xef6931ef29c7da4b)));
-        assert!(previous_showcase_script((142205, 0xdb891da128214ca9)));
-        assert!(previous_showcase_script((143006, 0x6ce4ec9e58bbf6b7)));
-        assert!(previous_showcase_script((142906, 0xfd28d94cbb2f0014)));
-        assert!(previous_showcase_script((150160, 0x08260e8ec7f07c53)));
-        assert!(previous_showcase_script((143956, 0xeab001cc4712819c)));
-        assert!(previous_showcase_script((143204, 0x887d1773c94e9280)));
-        assert!(previous_showcase_script((136776, 0x2b5587018bbd6d54)));
-        assert!(!previous_showcase_script((136776, 0x2b5587018bbd6d55)));
-        assert!(previous_showcase_script((130820, 0x93b85918cf3973bf)));
-        assert!(!previous_showcase_script((130820, 0x93b85918cf3973be)));
-        let script = include_bytes!("../../../addons/viui-pack-showcase/packs/viui-showcase/ui.luau");
-        assert!(!previous_showcase_script((script.len(), fnv1a64(script))));
+    fn addon_release_fingerprints_are_pack_specific() {
         let ink = (91442, 0x39883c30fd403862);
         let cross = (14646, 0x6bd5f183876a7b07);
         assert!(previous_ink_script(ink));
@@ -2123,7 +2085,6 @@ version = "1""#).unwrap();
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons");
         for (addon, id, accent, frame) in [
             ("viui-pack-ink-blade", "ink-blade", "#DCD9D0FF", MinimapFrameStyle::VignetteMask),
-            ("viui-pack-showcase", "viui-showcase", "#DCD9D0FF", MinimapFrameStyle::VignetteMask),
             ("viui-pack-survival-cross", "survival-cross", "#C8D4CEFF", MinimapFrameStyle::Brackets),
             ("viui-pack-template", "my-pack", "#4BC4D5", MinimapFrameStyle::None),
         ] {

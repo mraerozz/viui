@@ -1,8 +1,0 @@
-name = "VIUI Pack — All-in-One Showcase"
-version = "0.3.0"
-author = "mraerozz"
-description = "Flagship Luau UI pack addon for VIUI: corner HUD, cross weapon selector, ink-wash menus, and neon car stereo."
-library = "libviui_pack_showcase.so"
-enabled = false
-abi = "1.6"
-requires = ["viui"]
