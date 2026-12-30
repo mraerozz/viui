@@ -3,6 +3,8 @@
 //! - Live Radio station enumeration, active tuning, volume, and skip commands
 //! - Live Weapon inventory, ammo counts, and instant equip commands
 
+use crate::radio_library::{LibraryCommand, RadioLibrary, RepeatMode, Track};
+use std::sync::Arc;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -453,15 +455,26 @@ pub struct RadioSnapshot {
     pub tuned_hash: Option<u32>,
     pub volume: f32,
     pub track_time_s: f32,
+    pub track_clock_unavailable: bool,
     pub track_duration_s: f32,
     pub track_sound_hash: u32,
+    pub current_track_title: String,
+    pub current_track_artist: String,
+    pub current_track_category_hash: u32,
+    pub current_track_media_hash: u32,
+    pub library: Arc<RadioLibrary>,
+    pub playlist_id: Option<String>,
+    pub playlist_position: Option<usize>,
+    pub playback: Playback,
+    pub last_replay_error: Option<&'static str>,
     pub now_playing: String,
     pub stations: Vec<RadioStationEntry>,
     pub last_tune_debug: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum RadioCommand {
+    Library(LibraryCommand),
     TuneStation { index: Option<i32>, hash: u32 },
     TurnOn,
     TurnOff,
@@ -1141,6 +1154,319 @@ fn snapshot_current_radio_track(mem: Memory, station_hash: u32) -> Option<SavedR
     guard.current_track(guard.station(station_hash)?)
 }
 
+fn play_saved_radio_track(
+    mem: Memory,
+    station_hash: u32,
+    saved: SavedRadioTrack,
+) -> Result<(), &'static str> {
+    let guard = RadioLockGuard::acquire(mem).ok_or("radio lock unavailable")?;
+    let station = guard.station(station_hash).ok_or("station unavailable")?;
+    guard
+        .replay_radio_track(station, saved)
+        .ok_or("track reconstruction failed")
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+pub enum Playback {
+    #[default]
+    Idle,
+    Tuning,
+    Reconstructing,
+    Playing,
+    Failed,
+}
+
+impl Playback {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Tuning => "tuning",
+            Self::Reconstructing => "reconstructing",
+            Self::Playing => "playing",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum PlaybackRequest {
+    Tune(u32),
+    Replay(u32, SavedRadioTrack),
+}
+
+#[derive(Default)]
+struct PlaylistController {
+    state: Playback,
+    id: Option<String>,
+    cursor: Option<usize>,
+    pending: Option<usize>,
+    remaining: VecDeque<usize>,
+    visited: HashSet<usize>,
+    target: Track,
+    origin: Option<u32>,
+    elapsed: Duration,
+    sampled_at: Option<Instant>,
+    progress: Option<(f32, f32)>,
+    last_error: Option<&'static str>,
+    seek_until: Option<Instant>,
+}
+
+impl PlaylistController {
+    fn cancel(&mut self) {
+        *self = Self::default();
+    }
+
+    fn fail(&mut self, reason: &'static str) {
+        self.cancel();
+        self.state = Playback::Failed;
+        self.last_error = Some(reason);
+    }
+
+    fn select(&mut self, track: Track, position: Option<usize>) {
+        self.target = track;
+        self.pending = position;
+        self.origin = None;
+        self.state = Playback::Tuning;
+        self.elapsed = Duration::ZERO;
+        self.sampled_at = None;
+        self.progress = None;
+    }
+
+    // Remap positions, since two occurrences of the same song are independent.
+    fn reindex(&mut self, map: impl Fn(usize) -> Option<usize>) {
+        self.cursor = self.cursor.and_then(&map);
+        self.pending = self.pending.and_then(&map);
+        if (self.state == Playback::Playing && self.cursor.is_none())
+            || (self.state != Playback::Playing && self.pending.is_none())
+        {
+            self.cancel();
+            return;
+        }
+        self.visited = self.visited.drain().filter_map(&map).collect();
+        self.remaining = self.remaining.drain(..).filter_map(map).collect();
+    }
+
+    fn try_next(&mut self, lib: &RadioLibrary, reason: &'static str) {
+        if let Some(p) = self.id.as_deref().and_then(|id| lib.playlist(id)) {
+            while let Some(i) = self.remaining.pop_front() {
+                if let Some(t) = p.tracks.get(i).and_then(|id| lib.track(id)) {
+                    self.select(t.clone(), Some(i));
+                    return;
+                }
+            }
+        }
+        self.fail(reason);
+    }
+
+    // Build one finite pass, including duplicate songs as distinct positions.
+    fn advance(&mut self, lib: &RadioLibrary, explicit: Option<usize>, back: bool, natural: bool) {
+        let Some(p) = self.id.as_deref().and_then(|id| lib.playlist(id)) else {
+            self.cancel();
+            return;
+        };
+        let len = p.tracks.len();
+        let at = self.pending.or(self.cursor).unwrap_or_default();
+        let mut order: Vec<_> = (0..len).collect();
+        if let Some(start) = explicit {
+            order.rotate_left(start);
+            if p.repeat != RepeatMode::All {
+                order.truncate(len - start);
+            }
+        } else if natural && p.repeat == RepeatMode::One {
+            order = vec![at];
+        } else if p.shuffle {
+            use std::hash::BuildHasher;
+            self.visited.insert(at);
+            if self.visited.len() == len && p.repeat == RepeatMode::All {
+                self.visited.clear();
+            }
+            order.retain(|i| !self.visited.contains(i));
+            let seed = std::collections::hash_map::RandomState::new();
+            order.sort_unstable_by_key(|i| (*i == at, seed.hash_one(i)));
+        } else if back {
+            order.reverse();
+            order.rotate_left(len - at);
+            if p.repeat != RepeatMode::All {
+                order.truncate(at);
+            }
+        } else {
+            order.rotate_left(at + 1);
+            if p.repeat != RepeatMode::All {
+                order.truncate(len - at - 1);
+            }
+        }
+        if order.is_empty() {
+            self.cancel();
+            return;
+        }
+        self.remaining = order.into();
+        self.try_next(lib, "no available playlist track");
+    }
+
+    fn suspend(&mut self) {
+        self.sampled_at = None;
+        self.progress = None;
+    }
+
+    fn poll(&mut self, r: &RadioSnapshot, dt: Duration) -> Option<PlaybackRequest> {
+        if matches!(self.state, Playback::Idle | Playback::Failed) {
+            return None;
+        }
+        if !r.has_radio || !r.radio_on {
+            self.cancel();
+            return None;
+        }
+        if r.paused || self.seek_until.is_some_and(|until| Instant::now() < until) {
+            self.suspend();
+            return None;
+        }
+        self.elapsed += dt;
+        let station = self.target.station_hash;
+        let committed = r.playing_hash == Some(station);
+        let retuning = r.tuned_hash.is_some_and(|h| h != 0 && h != station);
+        if self.state != Playback::Playing && self.elapsed >= Duration::from_secs(5) {
+            self.try_next(&r.library, "radio playback timeout");
+            return None;
+        }
+        if self.state == Playback::Tuning {
+            if !r.stations.iter().any(|s| s.hash == station) {
+                self.try_next(&r.library, "station unavailable");
+                return None;
+            }
+            if !committed {
+                if self.origin.is_none() {
+                    self.origin = Some(r.playing_hash.unwrap_or_default());
+                    return Some(PlaybackRequest::Tune(station));
+                }
+                if r.playing_hash
+                    .is_some_and(|h| h != 0 && Some(h) != self.origin)
+                {
+                    self.cancel();
+                }
+                return None;
+            }
+            if retuning {
+                return None;
+            }
+            self.state = Playback::Reconstructing;
+            self.elapsed = Duration::ZERO;
+            return Some(PlaybackRequest::Replay(
+                station,
+                SavedRadioTrack {
+                    category_hash: self.target.category_hash,
+                    media_hash: self.target.track_sound_hash,
+                },
+            ));
+        }
+        if !committed || retuning {
+            if r.playing_hash.is_some_and(|h| h != 0 && h != station) {
+                self.cancel();
+            } else {
+                self.suspend();
+            }
+            return None;
+        }
+        let Some((_, category, media)) = r.identity() else {
+            return None;
+        };
+        let matches =
+            category == self.target.category_hash && media == self.target.track_sound_hash;
+        let time = r.track_time_s;
+        let duration = r.track_duration_s;
+        if r.track_clock_unavailable || !time.is_finite() || time < 0. {
+            return None;
+        }
+        if self.state == Playback::Reconstructing {
+            if !matches {
+                self.progress = None;
+                return None;
+            }
+            if self.progress.is_some_and(|(prev, _)| time > prev) {
+                self.state = Playback::Playing;
+                self.cursor = self.pending.take();
+                self.remaining.clear();
+                self.last_error = None;
+            }
+        } else {
+            let finished = self.progress.is_some_and(|(prev, len)| {
+                len.is_finite()
+                    && len > 0.
+                    && prev > 0.
+                    && prev <= len + 0.5
+                    && prev >= len - (len * 0.1).min(1.5)
+                    && (!matches || (time < prev && time <= (len * 0.1).min(1.5)))
+            });
+            if finished {
+                self.advance(&r.library, None, false, true);
+                return None;
+            }
+            if !matches {
+                self.cancel();
+                return None;
+            }
+        }
+        self.progress = Some((time, duration));
+        None
+    }
+}
+
+impl RadioSnapshot {
+    fn identity(&self) -> Option<(u32, u32, u32)> {
+        let station = self.playing_hash?;
+        (self.has_radio
+            && self.radio_on
+            && station != 0
+            && station == self.active_hash
+            && self.current_track_category_hash != 0
+            && self.current_track_media_hash != 0
+            && self.current_track_media_hash == self.track_sound_hash
+            && self.tuned_hash.is_none_or(|h| h == 0 || h == station))
+        .then_some((
+            station,
+            self.current_track_category_hash,
+            self.track_sound_hash,
+        ))
+    }
+
+    pub fn current_song(&self) -> Option<Track> {
+        let (station, category, media) = self.identity()?;
+        Some(Track {
+            id: Track::key(station, category, media),
+            station_hash: station,
+            category_hash: category,
+            track_sound_hash: media,
+            title: self.current_track_title.clone(),
+            artist: self.current_track_artist.clone(),
+            duration_s: self.track_duration_s,
+        })
+    }
+
+    pub fn accepts(&self, cmd: &LibraryCommand) -> bool {
+        self.library.valid(
+            cmd,
+            self.playlist_id.as_deref(),
+            self.current_song().as_ref(),
+        )
+    }
+
+    pub fn library_status(&self) -> serde_json::Value {
+        serde_json::json!({
+            "favorites_count": self.library.favorites.len(),
+            "playlists_count": self.library.playlists.len(),
+            "playback_state": self.playback_state(),
+            "playlist_id": self.playlist_id,
+            "playlist_position": self.playlist_position,
+            "current_category_hash": self.current_track_category_hash,
+            "current_media_hash": self.current_track_media_hash,
+            "last_replay_error": self.last_replay_error
+        })
+    }
+
+    pub fn playback_state(&self) -> &'static str {
+        self.playback.name()
+    }
+}
+
 fn replay_previous_radio_track(
     mem: Memory,
     station_hash: u32,
@@ -1162,6 +1488,8 @@ pub struct GameStateProvider {
     pub hud: HudTelemetrySnapshot,
     pub weapon_loc_debug: HashMap<u32, Vec<String>>,
     pending_vehicle_cmds: VecDeque<VehicleCommand>,
+    playlist: PlaylistController,
+    library_path: Option<std::path::PathBuf>,
     pending_radio_cmds: VecDeque<RadioCommand>,
     pending_weapon_cmds: VecDeque<WeaponCommand>,
     pending_draw_weapon: Option<(u32, [u64; 2], u8)>,
@@ -1213,6 +1541,8 @@ impl Default for GameStateProvider {
             hud: HudTelemetrySnapshot::default(),
             weapon_loc_debug: HashMap::new(),
             pending_vehicle_cmds: VecDeque::new(),
+            playlist: PlaylistController::default(),
+            library_path: None,
             pending_radio_cmds: VecDeque::new(),
             pending_weapon_cmds: VecDeque::new(),
             pending_draw_weapon: None,
@@ -1286,6 +1616,111 @@ impl GameStateProvider {
         true
     }
 
+    pub fn with_library(path: std::path::PathBuf) -> Self {
+        let mut provider = Self::default();
+        match RadioLibrary::load(&path) {
+            Ok(lib) => {
+                provider.radio.library = Arc::new(lib);
+                provider.library_path = Some(path);
+            }
+            Err(e) => eprintln!(
+                "VIUI radio library {} unreadable, preserving file: {e}",
+                path.display()
+            ),
+        }
+        provider
+    }
+
+    fn publish_playback(&mut self) {
+        self.radio.playback = self.playlist.state;
+        self.radio.playlist_id.clone_from(&self.playlist.id);
+        self.radio.playlist_position = self.playlist.cursor.map(|i| i + 1);
+        self.radio.last_replay_error = self.playlist.last_error;
+    }
+
+    fn library_action(&mut self, cmd: LibraryCommand) -> Result<(), String> {
+        use LibraryCommand::*;
+        let current = self.radio.current_song();
+        let lib = &self.radio.library;
+        let active = self.playlist.id.as_deref();
+        if !lib.valid(&cmd, active, current.as_ref()) {
+            return Err("invalid or stale library action".into());
+        }
+        match cmd {
+            Stop => self.playlist.cancel(),
+            Play(id, i) => {
+                self.playlist.cancel();
+                self.playlist.id = Some(id);
+                self.playlist.advance(lib, Some(i), false, false);
+            }
+            Song(id) => {
+                let t = lib
+                    .track(&id)
+                    .cloned()
+                    .or(current)
+                    .ok_or("song unavailable")?;
+                self.playlist.cancel();
+                self.playlist.select(t, None);
+            }
+            edit => {
+                let mut next = (**lib).clone();
+                next.edit(edit.clone(), active, current)?;
+                next.save(self.library_path.as_deref().ok_or("library unavailable")?)?;
+                match edit {
+                    Remove(id, i) if Some(id.as_str()) == active => {
+                        self.playlist.reindex(|pos| match pos.cmp(&i) {
+                            std::cmp::Ordering::Equal => None,
+                            std::cmp::Ordering::Greater => Some(pos - 1),
+                            std::cmp::Ordering::Less => Some(pos),
+                        });
+                    }
+                    Move(id, from, to) if Some(id.as_str()) == active => {
+                        self.playlist.reindex(|pos| Some(if pos == from {
+                            to
+                        } else if from < pos && pos <= to {
+                            pos - 1
+                        } else if to <= pos && pos < from {
+                            pos + 1
+                        } else {
+                            pos
+                        }));
+                    }
+                    Shuffle(_) => self.playlist.visited.clear(),
+                    _ => {}
+                }
+                self.radio.library = Arc::new(next);
+            }
+        }
+        Ok(())
+    }
+
+    fn drive_playlist(
+        &mut self,
+        natives: Natives,
+        mem: Memory,
+        ped: [u64; 2],
+        veh: Option<[u64; 2]>,
+    ) {
+        let now = Instant::now();
+        let dt = self.playlist.sampled_at.replace(now).map_or(Duration::ZERO, |last| now - last);
+        match self.playlist.poll(&self.radio, dt) {
+            Some(PlaybackRequest::Tune(hash)) => self.execute_radio_cmd(
+                natives,
+                mem,
+                ped,
+                veh,
+                RadioCommand::TuneStation { index: None, hash },
+            ),
+            Some(PlaybackRequest::Replay(hash, saved)) => {
+                if let Err(e) = play_saved_radio_track(mem, hash, saved) {
+                    self.playlist.try_next(&self.radio.library, e);
+                }
+            }
+            None => {}
+        }
+        self.publish_playback();
+    }
+
     pub fn queue_radio_cmd(&mut self, cmd: RadioCommand) {
         if self.pending_radio_cmds.len() < 16 {
             self.pending_radio_cmds.push_back(cmd);
@@ -1349,6 +1784,9 @@ impl GameStateProvider {
     }
 
     pub fn unfreeze_radio_on_shutdown(&mut self, natives: Natives) {
+        self.pending_radio_cmds.clear();
+        self.playlist.cancel();
+        self.publish_playback();
         if self.paused_station_hash != 0 && (natives.raw().on_script_thread)() {
             self.unfreeze_if_paused(natives);
         }
@@ -1395,10 +1833,12 @@ impl GameStateProvider {
         native_vitals_vis: Option<bool>,
         native_top_right_vis: bool,
         fast_radio_poll: bool,
+        game_paused: bool,
     ) {
         if !player_ready || !(natives.raw().on_script_thread)() {
             self.vehicle = VehicleSnapshot::default();
             self.radio.has_radio = false;
+            self.playlist.suspend();
             self.weapons.ready = false;
             self.hud.ready = false;
             self.pending_vehicle_cmds.clear();
@@ -1416,6 +1856,7 @@ impl GameStateProvider {
         }
 
         let Some(ped) = player_ped(natives) else {
+            self.playlist.suspend();
             self.vehicle = VehicleSnapshot::default();
             self.weapons.ready = false;
             self.hud.ready = false;
@@ -1455,18 +1896,43 @@ impl GameStateProvider {
         }
 
         // 2. Radio commands & throttled station enumeration (100ms while Radio/X-menu is open).
+        if self.pending_radio_cmds.iter().any(|cmd| matches!(cmd, RadioCommand::Library(LibraryCommand::Favorite))) {
+            let expected = self.radio.identity();
+            self.refresh_radio(natives, mem, veh);
+            if self.radio.identity() != expected {
+                self.pending_radio_cmds.retain(|cmd| !matches!(cmd, RadioCommand::Library(LibraryCommand::Favorite)));
+                eprintln!("VIUI radio library: song changed before favorite request");
+            }
+        }
         while let Some(cmd) = self.pending_radio_cmds.pop_front() {
+            match cmd {
+                RadioCommand::TurnOff | RadioCommand::TuneStation { .. } => self.playlist.cancel(),
+                RadioCommand::SeekTrack(_) | RadioCommand::RestartTrack => {
+                    self.playlist.suspend();
+                    self.playlist.seek_until = Some(Instant::now() + Duration::from_secs(1));
+                }
+                _ => {}
+            }
             self.execute_radio_cmd(natives, mem, ped, veh, cmd);
             self.last_radio_scan = Instant::now() - Duration::from_secs(10);
         }
-        let radio_interval = if fast_radio_poll {
+        let radio_interval = if fast_radio_poll || self.playlist.id.is_some() {
             Duration::from_millis(100)
         } else {
             Duration::from_millis(400)
         };
-        if self.last_radio_scan.elapsed() >= radio_interval {
+        let scan_elapsed = self.last_radio_scan.elapsed();
+        if scan_elapsed >= radio_interval {
             self.last_radio_scan = Instant::now();
             self.refresh_radio(natives, mem, veh);
+            if matches!(self.playlist.state, Playback::Idle | Playback::Failed) {
+                self.publish_playback();
+            } else if game_paused || Self::gameplay_guards(natives).into_iter().any(|v| v) {
+                self.playlist.suspend();
+                self.publish_playback();
+            } else {
+                self.drive_playlist(natives, mem, ped, veh);
+            }
         }
 
         // 3. Weapon commands & throttled inventory refresh.
@@ -1802,6 +2268,18 @@ impl GameStateProvider {
     ) {
         let target = veh.unwrap_or(ped);
         match cmd {
+            RadioCommand::Library(action) => {
+                if let Err(e) = self.library_action(action) {
+                    eprintln!("VIUI radio library: {e}");
+                }
+            }
+            RadioCommand::PrevTrack | RadioCommand::SkipTrack if self.playlist.id.is_some() => {
+                self.playlist.advance(&self.radio.library, None, cmd == RadioCommand::PrevTrack, false);
+            }
+            RadioCommand::PrevTrack | RadioCommand::SkipTrack if self.playlist.state != Playback::Idle => {
+                self.playlist.cancel();
+                self.execute_radio_cmd(natives, mem, ped, veh, cmd);
+            }
             RadioCommand::TuneStation { index, hash } => {
                 if hash == 0
                     || !self.radio.stations.iter().any(|s| s.hash == hash && index.is_none_or(|i| i == s.index))
@@ -2069,6 +2547,8 @@ impl GameStateProvider {
         }
 
         let mut now_playing = String::new();
+        let (mut current_track_title, mut current_track_artist) = (String::new(), String::new());
+        let (mut current_track_category_hash, mut current_track_media_hash) = (0, 0);
         if radio_on
             && let Some(veh) = veh
         {
@@ -2086,6 +2566,8 @@ impl GameStateProvider {
             } else {
                 None
             };
+            current_track_title = song.clone().unwrap_or_default();
+            current_track_artist = artist.clone().unwrap_or_default();
             now_playing = match (artist, song) {
                 (Some(a), Some(s)) => format!("{a} - {s}"),
                 (None, Some(s)) => s,
@@ -2105,15 +2587,18 @@ impl GameStateProvider {
         let paused = self.paused_station_hash != 0 && self.paused_station_hash == active_hash;
 
         let (mut track_time_s, mut track_duration_s, mut track_sound_hash) = (0.0_f32, 0.0_f32, 0u32);
+        let mut track_clock_unavailable = true;
         if radio_on && active_hash != 0 {
             if let Some(track) = snapshot_current_radio_track(mem, active_hash) {
+                current_track_category_hash = track.category_hash;
+                current_track_media_hash = track.media_hash;
                 record_track_history(&mut self.radio_track_history, active_hash, track);
             }
             if natives.exists(H_GET_CURRENT_TRACK_TIME) {
-                track_time_s =
-                    call_f32(natives, H_GET_CURRENT_TRACK_TIME, &[u64::from(active_hash)])
-                        .filter(|v| v.is_finite() && *v >= 0.0)
-                        .unwrap_or(0.0);
+                let clock = call_f32(natives, H_GET_CURRENT_TRACK_TIME, &[u64::from(active_hash)])
+                    .filter(|v| v.is_finite() && *v >= 0.0);
+                track_clock_unavailable = clock.is_none();
+                track_time_s = clock.unwrap_or_default();
             }
             if natives.exists(H_GET_CURRENT_TRACK_DURATION) {
                 track_duration_s =
@@ -2140,11 +2625,18 @@ impl GameStateProvider {
             tuned_hash,
             volume,
             track_time_s,
+            track_clock_unavailable,
             track_duration_s,
             track_sound_hash,
+            current_track_title,
+            current_track_artist,
+            current_track_category_hash,
+            current_track_media_hash,
+            library: Arc::clone(&self.radio.library),
             now_playing,
             stations,
             last_tune_debug: prev_dbg,
+            ..Default::default()
         };
     }
 
@@ -3483,14 +3975,7 @@ impl GameStateProvider {
         self.cached_inv_items = entries;
     }
 
-    fn refresh_hud_telemetry(
-        &mut self,
-        natives: Natives,
-        mem: Memory,
-        ped: [u64; 2],
-        native_vitals_vis: Option<bool>,
-        native_top_right_vis: bool,
-    ) {
+    fn gameplay_guards(natives: Natives) -> [bool; 4] {
         let initial_loading = natives.exists(H_GET_IS_INITIAL_LOADING_SCREEN_ACTIVE)
             && call_bool(natives, H_GET_IS_INITIAL_LOADING_SCREEN_ACTIVE, &[]);
         let loading = natives.exists(H_GET_IS_LOADING_SCREEN_ACTIVE)
@@ -3499,6 +3984,18 @@ impl GameStateProvider {
             && call_bool(natives, H_IS_SCREEN_FADED_OUT, &[]);
         let cutscene = natives.exists(H_IS_CUTSCENE_PLAYING)
             && call_bool(natives, H_IS_CUTSCENE_PLAYING, &[]);
+        [initial_loading, loading, faded_out, cutscene]
+    }
+
+    fn refresh_hud_telemetry(
+        &mut self,
+        natives: Natives,
+        mem: Memory,
+        ped: [u64; 2],
+        native_vitals_vis: Option<bool>,
+        native_top_right_vis: bool,
+    ) {
+        let [initial_loading, loading, faded_out, cutscene] = Self::gameplay_guards(natives);
         let gameplay_cam = !natives.exists(H_IS_GAMEPLAY_CAM_RENDERING)
             || call_bool(natives, H_IS_GAMEPLAY_CAM_RENDERING, &[]);
         let gameplay_active =
@@ -5185,6 +5682,232 @@ fn transfer_inventory_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn playlist_fixture(
+        mode: RepeatMode,
+        shuffle: bool,
+        start: usize,
+    ) -> (PlaylistController, RadioSnapshot) {
+        let mut r = RadioSnapshot {
+            has_radio: true,
+            radio_on: true,
+            playing_hash: Some(1),
+            active_hash: 1,
+            current_track_category_hash: 9,
+            current_track_media_hash: 11,
+            track_sound_hash: 11,
+            track_duration_s: 60.,
+            ..Default::default()
+        };
+        let lib = Arc::make_mut(&mut r.library);
+        for station in 1..=2 {
+            r.stations.push(RadioStationEntry {
+                index: station as i32,
+                hash: station,
+                name: station.to_string(),
+            });
+            lib.remember(Track {
+                id: Track::key(station, 9, station + 10),
+                station_hash: station,
+                category_hash: 9,
+                track_sound_hash: station + 10,
+                ..Default::default()
+            });
+        }
+        lib.playlists.push(crate::radio_library::PlaylistEntry {
+            id: "p1".into(),
+            name: "Mix".into(),
+            tracks: vec![
+                Track::key(1, 9, 11),
+                Track::key(2, 9, 12),
+                Track::key(1, 9, 11),
+            ],
+            repeat: mode,
+            shuffle,
+        });
+        let mut c = PlaylistController {
+            id: Some("p1".into()),
+            ..Default::default()
+        };
+        c.advance(lib, Some(start), false, false);
+        (c, r)
+    }
+
+    fn confirm_song(c: &mut PlaylistController, r: &mut RadioSnapshot) {
+        let position = c.pending;
+        let station = c.target.station_hash;
+        r.active_hash = station;
+        r.playing_hash = Some(station);
+        r.track_sound_hash = c.target.track_sound_hash;
+        r.current_track_media_hash = r.track_sound_hash;
+        assert_eq!(
+            c.poll(r, Duration::ZERO),
+            Some(PlaybackRequest::Replay(
+                station,
+                saved_track(r.track_sound_hash)
+            ))
+        );
+        r.track_time_s = 0.;
+        for _ in 0..2 {
+            assert_eq!(c.poll(r, Duration::ZERO), None);
+            assert_eq!(c.state, Playback::Reconstructing);
+        }
+        r.track_time_s = 59.5;
+        assert_eq!(c.poll(r, Duration::ZERO), None);
+        assert_eq!(c.state, Playback::Playing);
+        assert_eq!(c.cursor, position);
+    }
+
+    #[test]
+    fn playlist_same_station_rollover_advances_once_then_waits_for_commit() {
+        let (mut c, mut r) = playlist_fixture(RepeatMode::Off, false, 0);
+        confirm_song(&mut c, &mut r);
+        r.track_time_s = 0.;
+        assert_eq!(c.poll(&r, Duration::ZERO), None);
+        assert_eq!(c.pending, Some(1));
+        assert_eq!(c.poll(&r, Duration::ZERO), Some(PlaybackRequest::Tune(2)));
+        r.tuned_hash = Some(2);
+        assert_eq!(c.poll(&r, Duration::ZERO), None);
+        assert_eq!(c.cursor, Some(0));
+        confirm_song(&mut c, &mut r);
+        assert_eq!(c.cursor, Some(1));
+        c.advance(&r.library, None, true, false);
+        assert_eq!(c.pending, Some(0));
+    }
+
+    #[test]
+    fn playlist_repeat_modes_on_media_change() {
+        for (mode, next) in [
+            (RepeatMode::Off, None),
+            (RepeatMode::One, Some(2)),
+            (RepeatMode::All, Some(0)),
+        ] {
+            let (mut c, mut r) = playlist_fixture(mode, false, 2);
+            confirm_song(&mut c, &mut r);
+            r.track_sound_hash = 33;
+            assert!(r.current_song().is_none());
+            c.poll(&r, Duration::ZERO);
+            assert_eq!(c.state, Playback::Playing);
+            r.current_track_media_hash = 33;
+            c.poll(&r, Duration::ZERO);
+            assert_eq!(c.pending, next);
+            assert_eq!(
+                c.state,
+                if next.is_some() {
+                    Playback::Tuning
+                } else {
+                    Playback::Idle
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn playlist_shuffle_off_visits_each_position_once() {
+        let (mut c, mut r) = playlist_fixture(RepeatMode::Off, true, 0);
+        let mut seen = HashSet::new();
+        for _ in 0..3 {
+            confirm_song(&mut c, &mut r);
+            assert!(seen.insert(c.cursor.unwrap()));
+            r.track_time_s = 0.;
+            c.poll(&r, Duration::ZERO);
+        }
+        assert_eq!(c.state, Playback::Idle);
+    }
+
+    #[test]
+    fn playlist_unavailable_and_timeout_stop_after_one_pass() {
+        let (mut c, mut r) = playlist_fixture(RepeatMode::All, false, 1);
+        r.paused = true;
+        c.poll(&r, Duration::from_secs(8));
+        assert_eq!(c.pending, Some(1));
+        r.paused = false;
+        assert_eq!(c.poll(&r, Duration::ZERO), Some(PlaybackRequest::Tune(2)));
+        c.poll(&r, Duration::from_secs(5));
+        assert_eq!(c.pending, Some(2));
+        r.stations.clear();
+        for _ in 0..2 {
+            c.poll(&r, Duration::ZERO);
+        }
+        assert_eq!(c.state, Playback::Failed);
+        assert!(c.last_error.is_some());
+        assert_eq!(c.id, None);
+        Arc::make_mut(&mut r.library).tracks.clear();
+        c.id = Some("p1".into());
+        c.advance(&r.library, Some(0), false, false);
+        assert_eq!(c.state, Playback::Failed);
+    }
+
+    #[test]
+    fn playlist_suspend_seek_and_cancellation() {
+        for cause in 0..4 {
+            let (mut c, mut r) = playlist_fixture(RepeatMode::All, false, 0);
+            confirm_song(&mut c, &mut r);
+            c.seek_until = Some(Instant::now() + Duration::from_secs(1));
+            r.track_time_s = 0.;
+            c.poll(&r, Duration::ZERO);
+            c.seek_until = None;
+            c.poll(&r, Duration::ZERO);
+            assert_eq!(c.state, Playback::Playing);
+            match cause {
+                0 => r.has_radio = false,
+                1 => r.radio_on = false,
+                2 => r.playing_hash = Some(2),
+                _ => c.cancel(),
+            }
+            c.poll(&r, Duration::ZERO);
+            assert_eq!(c.state, Playback::Idle);
+            assert_eq!((c.id, c.cursor), (None, None));
+        }
+    }
+
+    #[test]
+    fn playlist_edits_preserve_duplicate_positions_and_rollback_on_save_failure() {
+        use LibraryCommand::*;
+        let (mut c, mut radio) = playlist_fixture(RepeatMode::All, false, 2);
+        confirm_song(&mut c, &mut radio);
+        let mut provider = GameStateProvider { radio, playlist: c, ..Default::default() };
+        let path = std::env::temp_dir().join(format!("viui-edit-{}.toml", std::process::id()));
+        let move_song = Move("p1".into(), 2, 0);
+        let before = provider.radio.library.clone();
+        assert!(provider.library_action(move_song.clone()).is_err());
+        assert_eq!(provider.radio.library, before);
+        assert_eq!(provider.playlist.cursor, Some(2));
+        provider.library_path = Some(path.clone());
+        provider.library_action(move_song).unwrap();
+        assert_eq!(provider.playlist.cursor, Some(0));
+        provider.library_action(Remove("p1".into(), 1)).unwrap();
+        assert_eq!(provider.playlist.cursor, Some(0));
+        provider.library_action(Repeat(RepeatMode::One)).unwrap();
+        provider.library_action(Shuffle(true)).unwrap();
+        provider.library_action(Rename("p1".into(), "Edited".into())).unwrap();
+        provider.library_action(Create("New".into())).unwrap();
+        provider.library_action(Add("p2".into(), Track::key(1, 9, 11))).unwrap();
+        let lib = RadioLibrary::load(&path).unwrap();
+        assert_eq!(lib, *provider.radio.library);
+        assert_eq!(lib.playlists[0].repeat, RepeatMode::One);
+        assert!(lib.playlists[0].shuffle);
+        assert_eq!(lib.playlists[1].tracks.len(), 1);
+        provider.library_action(Remove("p1".into(), 0)).unwrap();
+        assert_eq!(provider.playlist.state, Playback::Idle);
+    }
+
+    #[test]
+    fn playlist_requires_valid_duration_and_clock_for_completion() {
+        let (mut c, mut r) = playlist_fixture(RepeatMode::All, false, 0);
+        confirm_song(&mut c, &mut r);
+        r.track_clock_unavailable = true;
+        r.track_time_s = 0.;
+        c.poll(&r, Duration::ZERO);
+        assert_eq!(c.state, Playback::Playing);
+        r.track_clock_unavailable = false;
+        r.track_duration_s = f32::NAN;
+        r.track_time_s = 59.9;
+        c.poll(&r, Duration::ZERO);
+        r.track_time_s = 0.;
+        c.poll(&r, Duration::ZERO);
+        assert_eq!(c.state, Playback::Playing);
+    }
 
     fn saved_track(media_hash: u32) -> SavedRadioTrack {
         SavedRadioTrack { category_hash: 9, media_hash }

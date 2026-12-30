@@ -112,3 +112,39 @@ Copy `addons/viui-pack-template/` from this repository:
    cargo build --profile release --locked --manifest-path addons/<your-pack>/Cargo.toml
    ```
 5. Users install your addon mod alongside VIUI and pick your pack immediately inside Pause or `Shift+F8`!
+
+## Build a mix from the radio panel
+
+Call this helper inside your existing `on_render_radio(ctx)` before returning
+`true`. Draw `ctx.radio.current_track.title`, `playlist_position` and
+`playback_state` in your panel. Press R to favorite the current song, Right
+to create the first playlist, then Right again to append the newest favorite.
+Enter starts playback. Later presses of Right can add the same song again.
+
+```luau
+local function mixKeys(ctx)
+    local r, k, a = ctx.radio, ctx.keys, viui.actions
+    local p = r.playlists[1]
+    local song = r.song_favorites[#r.song_favorites]
+    if k.back then
+        a.radio_close()
+    elseif k.r and r.current_track.id then
+        a.radio_toggle_song_favorite()
+    elseif k.right and not p then
+        a.radio_playlist_create("Road mix")
+    elseif k.right and song then
+        a.radio_playlist_add(p.id, song.id)
+    elseif k.enter and p and #p.track_ids > 0 then
+        a.radio_playlist_play(p.id, 1)
+    elseif k.up and p and r.playlist_id == p.id then
+        a.radio_playlist_shuffle(not p.shuffle)
+    elseif k.down and p and r.playlist_id == p.id then
+        a.radio_playlist_repeat(p["repeat"] == "all" and "off" or "all")
+    elseif k.delete then
+        a.radio_playlist_stop()
+    end
+end
+```
+
+Use Up to toggle shuffle and Down to toggle repeat-all on the active mix.
+Delete releases playlist control. Back closes the panel and keeps the mix playing.

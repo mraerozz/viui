@@ -30,6 +30,7 @@ mod layout;
 mod luau_runtime;
 mod pause_dashboard;
 mod photo_slider;
+mod radio_library;
 mod radio_logos;
 mod radio_panel;
 mod render;
@@ -49,7 +50,7 @@ use std::time::{Duration, Instant};
 
 use pengvin_mod::actions::{ActionId, KeyChord};
 use pengvin_mod::config::ConfigId;
-use pengvin_mod::events::EVENT_EXCLUDE_SELF;
+use pengvin_mod::events::{EVENT_EXCLUDE_SELF, EventFn, Events};
 use pengvin_mod::input::{
     BLOCK_KEYBOARD, MOD_ALT, MOD_CTRL, MOD_SHIFT, VK_SHIFT, VK_RSHIFT, PAD_B, Pad, VK_0, VK_9, VK_BACK, VK_DELETE, VK_DOWN, VK_E, VK_ESCAPE, VK_F, VK_F8, VK_F9, VK_F10,
     VK_LEFT, VK_LSHIFT, VK_Q, VK_R, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
@@ -59,7 +60,9 @@ use pengvin_mod::{Host, LogLevel, NativeMod, Utf8, declare_mod};
 use viui_sdk::{
     InputMode, PackDirRegistration, PanelActionEvent, PanelSpec, PluginRegistration,
     TOPIC_PANEL_ACTION, TOPIC_READY, TOPIC_REGISTER_PACK_DIR, TOPIC_REGISTER_PANEL,
-    TOPIC_REGISTER_PLUGIN, TOPIC_THEME_CHANGED,
+    TOPIC_REGISTER_PLUGIN, TOPIC_THEME_CHANGED, TOPIC_STATE_QUERY, TOPIC_STATE_REPLY,
+    TOPIC_STATE_CHANGED, TOPIC_UNREGISTER_PANEL, STATE_SCHEMA_VERSION, MAX_EVENT_PAYLOAD_BYTES,
+    StateQueryRequest, StateReplyEvent, StateChangedEvent, ViuiStateSnapshot, UnregisterPanelRequest,
 };
 
 use custom_alert::{AlertUiAction, CustomAlertModal};
@@ -97,6 +100,94 @@ static LIVE_INSTANCE: AtomicUsize = AtomicUsize::new(0);
 struct PluginHostState {
     plugins: Vec<PluginRegistration>,
     panels: Vec<PanelSpec>,
+    keep_cursor_visible: bool,
+    queries: Vec<StateQueryRequest>,
+    previous: Option<Arc<ViuiStateSnapshot>>,
+    revision: u64,
+}
+
+struct StateBatch {
+    state: Arc<ViuiStateSnapshot>,
+    revision: u64,
+    changed: Vec<String>,
+    queries: Vec<StateQueryRequest>,
+}
+
+impl StateBatch {
+    fn publish(self, mut emit: impl FnMut(&str, &str)) {
+        if !self.changed.is_empty() {
+            let event = StateChangedEvent {
+                schema: STATE_SCHEMA_VERSION,
+                revision: self.revision,
+                changed: self.changed,
+            };
+            if let Some(payload) = viui_sdk::event_payload(&event) {
+                emit(TOPIC_STATE_CHANGED, &payload);
+            }
+        }
+        for request in self.queries {
+            let event = StateReplyEvent {
+                schema: STATE_SCHEMA_VERSION,
+                client_id: request.client_id,
+                request_id: request.request_id,
+                revision: self.revision,
+                state: (*self.state).clone(),
+            };
+            if let Some(payload) = viui_sdk::event_payload(&event) {
+                emit(TOPIC_STATE_REPLY, &payload);
+            }
+        }
+    }
+}
+
+impl PluginHostState {
+    fn collect_events(&mut self, state: ViuiStateSnapshot) -> StateBatch {
+        let mut changed = Vec::new();
+        if let Some(old) = &self.previous {
+            for (key, differs) in [
+                ("enabled", old.enabled != state.enabled),
+                ("theme", old.theme != state.theme),
+                ("hud", old.hud != state.hud),
+                ("layout", old.layout != state.layout),
+            ] {
+                if differs {
+                    changed.push(key.to_owned());
+                }
+            }
+        }
+        if !changed.is_empty() {
+            self.revision += 1;
+        }
+        let state = Arc::new(state);
+        self.previous = Some(Arc::clone(&state));
+        StateBatch {
+            state,
+            revision: self.revision,
+            changed,
+            queries: std::mem::take(&mut self.queries),
+        }
+    }
+
+    fn unregister(&mut self, request: &UnregisterPanelRequest) -> bool {
+        let before = self.panels.len();
+        self.panels
+            .retain(|p| p.plugin_id != request.plugin_id || p.panel_id != request.panel_id);
+        before != self.panels.len()
+    }
+
+    fn input_mode(&self, mut mode: InputMode) -> InputMode {
+        for panel in &self.panels {
+            if !panel.visible {
+                continue;
+            }
+            mode = match (mode, panel.input_mode) {
+                (InputMode::ModalCursor, _) | (_, InputMode::ModalCursor) => InputMode::ModalCursor,
+                (InputMode::HoldWheel, _) | (_, InputMode::HoldWheel) => InputMode::HoldWheel,
+                _ => InputMode::HudPassive,
+            };
+        }
+        mode
+    }
 }
 
 /// A deadline bounds failure recovery. Successful actions never wait for it.
@@ -1719,7 +1810,7 @@ impl ViuiMod {
                 InputMode::HudPassive
             };
         }
-        let mut mode = if rt.vehicle_panel.open
+        let mode = if rt.vehicle_panel.open
             || (rt.radio_panel.open && rt.packs.active_pack().layout.find("radio_panel").is_none_or(|e| e.visible))
             || rt.weapon_panel.is_visibly_open()
             || rt.vehicle_menu.as_ref().is_some_and(|m| m.page_hash == vehicle_menu::MAIN_PAGE)
@@ -1736,17 +1827,21 @@ impl ViuiMod {
         } else {
             InputMode::HudPassive
         };
-        for panel in &rt.plugins.panels {
-            if !panel.visible {
-                continue;
-            }
-            mode = match (mode, panel.input_mode) {
-                (InputMode::ModalCursor, _) | (_, InputMode::ModalCursor) => InputMode::ModalCursor,
-                (InputMode::HoldWheel, _) | (_, InputMode::HoldWheel) => InputMode::HoldWheel,
-                _ => InputMode::HudPassive,
-            };
-        }
-        mode
+        rt.plugins.input_mode(mode)
+    }
+
+    fn publish_state(&self, mut rt: std::sync::MutexGuard<'_, RuntimeState>) {
+        let pack = rt.packs.active_pack();
+        let state = ViuiStateSnapshot {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            theme: pack.snapshot(),
+            hud: rt.modular_hud.mode.snapshot(&rt.game_state.hud),
+            layout: pack.layout.state_snapshots(),
+        };
+        let batch = rt.plugins.collect_events(state);
+        // Delivery is synchronous. Callbacks may immediately query or remove panels.
+        drop(rt);
+        batch.publish(|topic, payload| self.emit_plugin_event(topic, payload));
     }
 
     fn sync_hooks(&self, rt: &mut RuntimeState) -> Option<String> {
@@ -1884,6 +1979,7 @@ impl NativeMod for ViuiMod {
             PathBuf::from(host.data_dir())
         };
         let radio_panel = RadioPanel::new(&data_dir);
+        let game_state = GameStateProvider::with_library(data_dir.join("radio_library.toml"));
         let radio_logos = radio_logos::RadioLogos::new(data_dir.join("cache/radio_logos"));
         let svg_atlas = radio_logos.atlas();
         let packs = PackManager::new(data_dir);
@@ -1934,7 +2030,7 @@ impl NativeMod for ViuiMod {
                 weapon_panel: WeaponPanel::default(),
                 modular_hud: ModularHud::default(),
                 input: InputRouter::default(),
-                game_state: GameStateProvider::default(),
+                game_state,
                 fonts: CustomFontCache::default(),
                 svg_atlas,
                 luau: LuauRuntime::default(),
@@ -2265,27 +2361,9 @@ impl NativeMod for ViuiMod {
             .on_trigger(on_action_weapon, user);
 
         // Subscribe to viui-sdk plugin registration bus and announce host readiness.
-        let events = host.events();
-        let mut subs = Vec::new();
-        if let Some(h) = events.subscribe(TOPIC_REGISTER_PLUGIN, on_evt_register_plugin, user) {
-            subs.push(h);
+        if !init_plugin_bus(host.events(), user, &self.sub_handles) {
+            host.log(LogLevel::Warn, "viui: plugin bus initialization failed");
         }
-        if let Some(h) = events.subscribe(TOPIC_REGISTER_PACK_DIR, on_evt_register_pack_dir, user) {
-            subs.push(h);
-        }
-        if let Some(h) = events.subscribe(TOPIC_REGISTER_PANEL, on_evt_register_panel, user) {
-            subs.push(h);
-        }
-        if let Ok(mut guard) = self.sub_handles.lock() {
-            *guard = subs;
-        }
-
-        let ready_payload = serde_json::json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "protocol": viui_sdk::VIUI_PROTOCOL_VERSION,
-        })
-        .to_string();
-        self.emit_plugin_event(TOPIC_READY, &ready_payload);
 
         register_console_commands(host);
 
@@ -2349,6 +2427,8 @@ impl NativeMod for ViuiMod {
             rt.game_state.reset_slowmo(self.host.natives());
             rt.game_state.unfreeze_radio_on_shutdown(self.host.natives());
             rt.input.release_all(self.host.input());
+            rt.plugins.keep_cursor_visible = false;
+            self.publish_state(rt);
             return;
         }
 
@@ -2519,6 +2599,7 @@ impl NativeMod for ViuiMod {
             native_vitals_vis,
             native_top_right_vis,
             fast_radio_poll,
+            any_pause,
         );
         // Use the live page even when closing leaves a populated, visible tree behind.
         let in_vehicle = rt.game_state.vehicle.in_vehicle;
@@ -2988,6 +3069,7 @@ impl NativeMod for ViuiMod {
                 || settings_vis
                 || game_interactive
         };
+        rt.plugins.keep_cursor_visible = any_passive_ui;
         if !any_passive_ui {
             rt.input.set_passive_capture_zone(None);
         }
@@ -2996,7 +3078,7 @@ impl NativeMod for ViuiMod {
         rt.input
             .sync_arbitration(self.host.input(), mode, any_passive_ui);
         // Host listeners can synchronously re-enter the mod.
-        drop(rt);
+        self.publish_state(rt);
         if let Some(payload) = theme_event {
             self.emit_plugin_event(TOPIC_THEME_CHANGED, &payload);
         }
@@ -5190,6 +5272,62 @@ unsafe extern "C" fn on_evt_register_pack_dir(user: usize, _name: Utf8, payload:
     }
 }
 
+fn init_plugin_bus(events: Events, user: usize, handles: &Mutex<Vec<u64>>) -> bool {
+    let topics: [(&str, EventFn); 5] = [
+        (TOPIC_REGISTER_PLUGIN, on_evt_register_plugin),
+        (TOPIC_REGISTER_PACK_DIR, on_evt_register_pack_dir),
+        (TOPIC_REGISTER_PANEL, on_evt_register_panel),
+        (TOPIC_STATE_QUERY, on_evt_state_query),
+        (TOPIC_UNREGISTER_PANEL, on_evt_unregister_panel),
+    ];
+    let subscriptions: Vec<_> = topics
+        .into_iter()
+        .filter_map(|(topic, callback)| events.subscribe(topic, callback, user))
+        .collect();
+    let complete = subscriptions.len() == topics.len();
+    *handles.lock().unwrap_or_else(|e| e.into_inner()) = subscriptions;
+    if !complete {
+        return false;
+    }
+    let ready = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": viui_sdk::VIUI_PROTOCOL_VERSION,
+    });
+    events.emit(TOPIC_READY, &ready.to_string(), EVENT_EXCLUDE_SELF)
+}
+
+unsafe extern "C" fn on_evt_state_query(user: usize, _name: Utf8, payload: Utf8) {
+    unsafe {
+        with_mod(user, |m| {
+            if let Some(query) = payload
+                .text(MAX_EVENT_PAYLOAD_BYTES)
+                .and_then(StateQueryRequest::parse)
+                && let Ok(mut rt) = m.rt.lock()
+            {
+                rt.plugins.queries.push(query);
+            }
+        });
+    }
+}
+
+unsafe extern "C" fn on_evt_unregister_panel(user: usize, _name: Utf8, payload: Utf8) {
+    unsafe {
+        with_mod(user, |m| {
+            if let Some(request) = payload
+                .text(MAX_EVENT_PAYLOAD_BYTES)
+                .and_then(UnregisterPanelRequest::parse)
+                && let Ok(mut rt) = m.rt.lock()
+                && rt.plugins.unregister(&request)
+                && m.enabled.load(Ordering::Relaxed)
+            {
+                let mode = m.current_input_mode(&rt);
+                let keep_cursor = rt.plugins.keep_cursor_visible;
+                rt.input.sync_arbitration(m.host.input(), mode, keep_cursor);
+            }
+        });
+    }
+}
+
 unsafe extern "C" fn on_evt_register_panel(user: usize, _name: Utf8, payload: Utf8) {
     unsafe {
         with_mod(user, |m| {
@@ -5270,6 +5408,20 @@ fn update_layout_element(elem: &mut layout::HudElementLayout, args: &[&str]) -> 
     Ok(())
 }
 
+fn keypad_probe_json(
+    actions: Vec<String>,
+    roots: serde_json::Value,
+    movies: Vec<u32>,
+) -> serde_json::Value {
+    serde_json::json!({
+        "active_action_count": actions.len(),
+        "active_actions": actions,
+        "scene_roots": roots,
+        "scaleform_movies": movies.into_iter().map(|h| format!("{h:#010x}")).collect::<Vec<_>>(),
+        "atm_candidate_hash": "0x81b00dfb",
+    })
+}
+
 fn register_console_commands(host: Host) {
     let _ = host.register_command(
         "ui_back",
@@ -5282,6 +5434,19 @@ fn register_console_commands(host: Host) {
                 Ok(m.ui_back(&mut rt, generation, None).to_owned())
             })
         },
+    );
+    let _ = host.register_command(
+        "keypad_probe",
+        "List active action hashes, scene roots and discovered Scaleform movies.",
+        "[]",
+        |_args| with_live(|m| {
+            let mem = m.host.memory();
+            Ok(keypad_probe_json(
+                m.hooks.dump_active_actions(mem),
+                m.hooks.dump_scene_summary(mem),
+                m.hooks.discovered_movies(),
+            ).to_string())
+        }),
     );
     let _ = host.register_command(
         "status",
@@ -5470,6 +5635,7 @@ fn register_console_commands(host: Host) {
                         "doors_locked": v.doors_locked,
                         "is_convertible": v.is_convertible,
                     },
+                    "radio_library": r.library_status(),
                     "radio": {
                         "has_radio": r.has_radio,
                         "radio_on": r.radio_on,
@@ -5694,7 +5860,7 @@ fn register_console_commands(host: Host) {
 
     let _ = host.register_command(
         "radio",
-        "Control PC Radio Interface: open | close | toggle | on | off | prev | restart | pause | resume | toggle_pause | skip | next | seek <sec> | tune <idx> | pin <idx> | vol <0..1>",
+        "Control PC Radio Interface: open | close | toggle | on | off | prev | restart | pause | resume | toggle_pause | skip | next | seek <sec> | tune <idx> | pin <idx> | vol <0..1> | fav_song | play_song <id> | library",
         "[{\"name\":\"action\",\"type\":\"string\"},{\"name\":\"arg\",\"type\":\"string\"}]",
         |args| {
             with_live(|m| {
@@ -5710,6 +5876,26 @@ fn register_console_commands(host: Host) {
                     "close" => rt.radio_panel.close(),
                     "toggle" => {
                         rt.radio_panel.toggle();
+                    }
+                    "library" => {
+                        let r = &rt.game_state.radio;
+                        let mut summary = r.library_status();
+                        summary["current_track"] = serde_json::json!(r.current_song());
+                        summary["favorites"] = serde_json::json!(r.library.favorites);
+                        summary["playlists"] = serde_json::json!(r.library.playlists);
+                        return Ok(summary.to_string());
+                    }
+                    "fav_song" | "play_song" => {
+                        let cmd = if act == "fav_song" {
+                            radio_library::LibraryCommand::Favorite
+                        } else {
+                            let id = args.get(1).filter(|id| id.len() <= 64).ok_or("expected song id")?;
+                            radio_library::LibraryCommand::Song((*id).into())
+                        };
+                        if !rt.game_state.radio.accepts(&cmd) {
+                            return Err("unavailable radio song".into());
+                        }
+                        rt.game_state.queue_radio_cmd(RadioCommand::Library(cmd));
                     }
                     "on" => rt.game_state.queue_radio_cmd(RadioCommand::TurnOn),
                     "off" => rt.game_state.queue_radio_cmd(RadioCommand::TurnOff),
@@ -6964,6 +7150,157 @@ fn minimap_view(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_state() -> ViuiStateSnapshot {
+        ViuiStateSnapshot {
+            enabled: false,
+            theme: viui_sdk::ThemeSnapshot {
+                pack_id: "sample".into(),
+                pack_name: "Sample".into(),
+                accent_hex: "#abcdef".into(),
+                bg_hex: "#000000".into(),
+                text_hex: "#ffffff".into(),
+                corner_radius: 4.0,
+            },
+            hud: HudDisplayMode::Dynamic.snapshot(&Default::default()),
+            layout: layout::HudLayout::default().state_snapshots(),
+        }
+    }
+
+    #[test]
+    fn disabled_host_replies_once_per_query_and_coalesces_revisions() {
+        let mut host = PluginHostState::default();
+        let mut state = sample_state();
+        for id in ["one", "two"] {
+            host.queries.push(StateQueryRequest {
+                schema: STATE_SCHEMA_VERSION,
+                client_id: "test".into(),
+                request_id: id.into(),
+            });
+        }
+        let mut ids = Vec::new();
+        host.collect_events(state.clone()).publish(|topic, raw| {
+            assert_eq!(topic, TOPIC_STATE_REPLY);
+            let reply: StateReplyEvent = serde_json::from_str(raw).unwrap();
+            assert_eq!(reply.schema, STATE_SCHEMA_VERSION);
+            assert_eq!(reply.revision, 0);
+            assert_eq!(reply.client_id, "test");
+            assert_eq!(reply.state, state);
+            ids.push(reply.request_id);
+        });
+        assert_eq!(ids, ["one", "two"]);
+        host.collect_events(state.clone())
+            .publish(|_, _| panic!("unchanged"));
+        state.enabled = true;
+        state.theme.corner_radius += 1.0;
+        state.hud.show_health = true;
+        state.layout[0].visible = !state.layout[0].visible;
+        state.layout[1].scale += 0.1;
+        let mut changes = Vec::new();
+        for revision in 1..=2 {
+            host.collect_events(state.clone()).publish(|topic, raw| {
+                assert_eq!(topic, TOPIC_STATE_CHANGED);
+                let event: StateChangedEvent = serde_json::from_str(raw).unwrap();
+                assert_eq!(event.schema, STATE_SCHEMA_VERSION);
+                assert_eq!(event.revision, revision);
+                changes.push(event.changed);
+            });
+            host.collect_events(state.clone())
+                .publish(|_, _| panic!("unchanged"));
+            state.hud.show_armor = true;
+        }
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0], ["enabled", "theme", "hud", "layout"]);
+        assert_eq!(changes[1], ["hud"]);
+    }
+
+    #[test]
+    fn unregister_is_scoped_idempotent_and_releases_modal_capture() {
+        let mut host = PluginHostState::default();
+        let panel = PanelSpec {
+            plugin_id: "first".into(),
+            panel_id: "main".into(),
+            visible: true,
+            title: "Test".into(),
+            buttons: vec![],
+            input_mode: InputMode::ModalCursor,
+        };
+        host.panels.push(panel.clone());
+        host.panels.push(PanelSpec {
+            plugin_id: "second".into(),
+            ..panel
+        });
+        let mut request = UnregisterPanelRequest {
+            plugin_id: "first".into(),
+            panel_id: "main".into(),
+        };
+        assert!(host.unregister(&request));
+        assert!(!host.unregister(&request));
+        assert_eq!(
+            host.input_mode(InputMode::HudPassive),
+            InputMode::ModalCursor
+        );
+        request.plugin_id = "second".into();
+        assert!(host.unregister(&request));
+        assert_eq!(
+            host.input_mode(InputMode::HudPassive),
+            InputMode::HudPassive
+        );
+        assert_eq!(host.input_mode(InputMode::HoldWheel), InputMode::HoldWheel);
+    }
+
+    #[test]
+    fn standalone_bus_subscribes_before_ready_without_external_listeners() {
+        use pengvin_mod::events::EventsApi;
+        unsafe extern "C" fn subscribe(ctx: usize, name: Utf8, _: EventFn, _: usize) -> u64 {
+            let topics = unsafe { &mut *(ctx as *mut Vec<String>) };
+            topics.push(unsafe { name.text(128) }.unwrap_or_default().into());
+            topics.len() as u64
+        }
+        unsafe extern "C" fn unsubscribe(_: usize, _: u64) -> bool {
+            true
+        }
+        unsafe extern "C" fn emit(ctx: usize, name: Utf8, _: Utf8, _: u32) -> bool {
+            let topics = unsafe { &mut *(ctx as *mut Vec<String>) };
+            topics.push(unsafe { name.text(128) }.unwrap_or_default().into());
+            true
+        }
+        let mut topics = Vec::<String>::new();
+        let events = Events::new(EventsApi {
+            ctx: std::ptr::addr_of_mut!(topics) as usize,
+            subscribe,
+            unsubscribe,
+            emit,
+        });
+        let handles = Mutex::new(Vec::new());
+        assert!(init_plugin_bus(events, 0, &handles));
+        assert_eq!(handles.into_inner().unwrap(), [1, 2, 3, 4, 5]);
+        assert_eq!(
+            topics,
+            [
+                TOPIC_REGISTER_PLUGIN,
+                TOPIC_REGISTER_PACK_DIR,
+                TOPIC_REGISTER_PANEL,
+                TOPIC_STATE_QUERY,
+                TOPIC_UNREGISTER_PANEL,
+                TOPIC_READY
+            ]
+        );
+    }
+
+    #[test]
+    fn keypad_probe_reports_hashes_and_roots_in_one_object() {
+        let roots = serde_json::json!([{"idx": 1, "nodes": 3, "root_id": "0x0000000000000002"}]);
+        let result = keypad_probe_json(vec!["0x00000003".into()], roots.clone(), vec![4]);
+        assert_eq!(
+            result,
+            serde_json::json!({
+                "active_action_count": 1, "active_actions": ["0x00000003"],
+                "scene_roots": roots, "scaleform_movies": ["0x00000004"],
+                "atm_candidate_hash": "0x81b00dfb",
+            })
+        );
+    }
 
     #[test]
     fn prewarm_discovery_is_sorted_flat_and_bounded() {

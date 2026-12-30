@@ -35,6 +35,25 @@ pub enum HudDisplayMode {
 }
 
 impl HudDisplayMode {
+    pub const fn wire_name(self) -> &'static str {
+        match self {
+            Self::Dynamic => "dynamic",
+            Self::AlwaysOn => "always_on",
+            Self::Off => "off",
+        }
+    }
+
+    pub fn snapshot(self, data: &HudTelemetrySnapshot) -> viui_sdk::HudStateSnapshot {
+        let shown = |dynamic| self == Self::AlwaysOn || (self == Self::Dynamic && dynamic);
+        viui_sdk::HudStateSnapshot {
+            mode: self.wire_name().into(),
+            show_health: shown(data.show_health_dynamic),
+            show_armor: shown(data.show_armor_dynamic),
+            show_focus: shown(data.show_focus_dynamic),
+            show_stamina: shown(data.show_stamina_bar),
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Dynamic => "Dynamic",
@@ -1084,6 +1103,21 @@ pub fn render_prompts_bar(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_hud_wire_modes_and_visibility() {
+        let data = HudTelemetrySnapshot { show_health_dynamic: true, ..Default::default() };
+        let off = HudDisplayMode::Off.snapshot(&data);
+        assert_eq!(off.mode, "off");
+        assert!(!off.show_health);
+        let dynamic = HudDisplayMode::Dynamic.snapshot(&data);
+        assert_eq!(dynamic.mode, "dynamic");
+        assert!(dynamic.show_health && !dynamic.show_armor);
+        let always = HudDisplayMode::AlwaysOn.snapshot(&data);
+        assert_eq!(always.mode, "always_on");
+        assert!(always.show_health && always.show_armor && always.show_focus && always.show_stamina);
+    }
+
 
     #[test]
     fn stamina_and_vitals_follow_separate_dynamic_flags() {

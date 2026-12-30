@@ -35,6 +35,20 @@ impl Anchor {
         Self::BottomRight,
     ];
 
+    fn wire_name(self) -> &'static str {
+        match self {
+            Self::TopLeft => "top_left",
+            Self::TopCenter => "top_center",
+            Self::TopRight => "top_right",
+            Self::CenterLeft => "center_left",
+            Self::Center => "center",
+            Self::CenterRight => "center_right",
+            Self::BottomLeft => "bottom_left",
+            Self::BottomCenter => "bottom_center",
+            Self::BottomRight => "bottom_right",
+        }
+    }
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::TopLeft => "Top-Left",
@@ -456,6 +470,22 @@ impl Default for HudLayout {
 }
 
 impl HudLayout {
+    pub fn state_snapshots(&self) -> Vec<viui_sdk::LayoutElementSnapshot> {
+        self.elements
+            .iter()
+            .map(|e| viui_sdk::LayoutElementSnapshot {
+                id: e.id.clone(),
+                visible: e.visible,
+                anchor: e.anchor.wire_name().into(),
+                offset_x: e.offset_x,
+                offset_y: e.offset_y,
+                scale: e.scale,
+                editor_box: e.editor_box,
+                show_background: e.show_background,
+            })
+            .collect()
+    }
+
     pub fn find(&self, id: &str) -> Option<&HudElementLayout> {
         self.elements.iter().find(|e| e.id == id)
     }
@@ -630,6 +660,24 @@ pub fn transform_minimap_norm_rect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_layout_exports_only_public_fields() {
+        let mut layout = HudLayout::default();
+        let e = &mut layout.elements[0];
+        e.target = ElementTarget::FwuiNode { node_id: 0x1234 };
+        e.anchor = Anchor::BottomRight;
+        e.show_background = Some(false);
+        let snapshots = layout.state_snapshots();
+        assert_eq!(snapshots.len(), layout.elements.len());
+        let e = &layout.elements[0];
+        assert_eq!(serde_json::to_value(&snapshots[0]).unwrap(), serde_json::json!({
+            "id": e.id, "visible": e.visible, "anchor": "bottom_right",
+            "offset_x": e.offset_x, "offset_y": e.offset_y, "scale": e.scale,
+            "editor_box": e.editor_box, "show_background": false
+        }));
+    }
+
 
     #[test]
     fn hidden_movie_viewport_collapses_scissor_and_moves_offscreen() {

@@ -120,3 +120,36 @@ end
 
 ### Tip: Prewarming & Performance
 Keep custom PNGs inside `assets/` and avoid allocating large tables inside render loops. VIUI automatically prewarms pack PNGs, bundled fonts, SVG icons, and sliced/UV canvas assets incrementally during idle gameplay frames before menus open.
+
+## Song favorites and playlists
+
+The radio snapshot and all nested rows and arrays are frozen. Song favorites live in
+`radio_library.toml` (version 1) alongside the independent station favorites file.
+
+| Field on `ctx.radio` | Contents |
+| --- | --- |
+| `current_track` | `{ id, station_hash, category_hash, track_sound_hash, title, artist, duration_s, is_favorite }`. The ID is nil until the playing station and locked media agree with the live sound. |
+| `song_favorites` | Ordered track rows with the same fields. Unresolved IDs keep their place. |
+| `playlists` | Ordered rows with `id`, `name`, `shuffle`, `track_ids` and `["repeat"]`. Use brackets because `repeat` is a Luau keyword. Duplicate song IDs are allowed. |
+| `playlist_id`, `playlist_position` | Active list ID and last confirmed 1-based position. Either can be nil. The position changes only after the requested media clock advances. |
+| `playback_state` | `idle`, `tuning`, `reconstructing`, `playing` or `failed`. |
+
+Use opaque IDs from the snapshot. All positions are 1-based integers. Names must contain
+visible text and fit in 96 UTF-8 bytes. IDs are limited to 64 bytes. Invalid requests
+are discarded. Return literal `true` from the render hook to submit actions.
+Read a newly created playlist's ID from a later snapshot.
+
+| Function on `viui.actions` | Effect |
+| --- | --- |
+| `radio_toggle_song_favorite()` | Toggle the verified current song. |
+| `radio_play_song(track_id)` | Play a known or current song once. |
+| `radio_playlist_create(name)`, `radio_playlist_rename(id, name)` | Create or rename a list. |
+| `radio_playlist_add(id, track_id)` | Append a known or current song. |
+| `radio_playlist_remove(id, position)`, `radio_playlist_move(id, from, to)` | Remove or move one occurrence. Removing the playing entry ends playlist control. |
+| `radio_playlist_play(id, position)`, `radio_playlist_stop()` | Start at a position or release playback control while leaving the radio on. |
+| `radio_playlist_repeat(mode)`, `radio_playlist_shuffle(enabled)` | Set the active list's repeat mode (`"off"`, `"one"`, `"all"`) or boolean shuffle flag. |
+
+With the vehicle radio on, `radio_prev_track()` and `radio_next_track()` navigate
+the active playlist. Closing F10 leaves it running. Manual tuning, powering off,
+leaving the vehicle or disabling VIUI releases control. Missing tracks are skipped
+within one pass and remain saved.

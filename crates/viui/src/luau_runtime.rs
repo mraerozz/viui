@@ -45,6 +45,7 @@ use crate::input::PointerFrame;
 use crate::layout::HudLayout;
 use crate::radio_panel::RadioPanel;
 use crate::render::{CustomFontCache, Rect};
+use crate::radio_library::{LibraryCommand, RepeatMode, Track};
 use crate::state::{HudTelemetrySnapshot, RadioCommand, RadioSnapshot, VehicleCommand, VehicleSnapshot};
 use crate::svg_atlas::{SvgAtlasCache, station_slug};
 use crate::theme::{ColorRgba, ResolvedTheme};
@@ -1491,11 +1492,15 @@ impl LuauRuntime {
             }
         };
 
-        let actions = self.draw_state.drain_actions();
+        let mut actions = self.draw_state.drain_actions();
         self.draw_state.clear_setting_ptrs();
         // A hook owns this frame only on literal true. Never pass a declined
         // hook's effects to the renderer that takes over the same interaction.
         if matches!(result, Ok(Value::Boolean(true))) {
+            actions.retain(|action| match action {
+                LuauAction::RadioCommand(RadioCommand::Library(cmd)) => radio.is_some_and(|r| r.accepts(cmd)),
+                _ => true,
+            });
             self.frames_rendered = self.frames_rendered.saturating_add(1);
             return (true, actions);
         }
@@ -1532,6 +1537,100 @@ fn read_color(val: Option<Value>, default: [f32; 4]) -> [f32; 4] {
     let a = t.raw_get::<f32>(4).unwrap_or(default[3]);
     [r, g, b, a]
 }
+
+fn library_command(action: &str, args: &[Value]) -> Option<LibraryCommand> {
+    use LibraryCommand::*;
+    fn string(v: &Value, limit: usize) -> Option<String> {
+        let Value::String(s) = v else { return None };
+        if s.as_bytes().len() > limit {
+            return None;
+        }
+        let s = s.to_str().ok()?;
+        (!s.trim().is_empty() && !s.chars().any(char::is_control)).then(|| s.to_string())
+    }
+    let id = |v: &Value| string(v, 64);
+    let pos = |v: &Value| radio_uint(v.clone())?.checked_sub(1).map(|i| i as usize);
+    Some(match (action, args) {
+        ("radio_toggle_song_favorite", []) => Favorite,
+        ("radio_play_song", [v]) => Song(id(v)?),
+        ("radio_playlist_create", [n]) => Create(string(n, 96)?),
+        ("radio_playlist_rename", [v, n]) => Rename(id(v)?, string(n, 96)?),
+        ("radio_playlist_add", [v, t]) => Add(id(v)?, id(t)?),
+        ("radio_playlist_remove", [v, i]) => Remove(id(v)?, pos(i)?),
+        ("radio_playlist_move", [v, i, j]) => Move(id(v)?, pos(i)?, pos(j)?),
+        ("radio_playlist_play", [v, i]) => Play(id(v)?, pos(i)?),
+        ("radio_playlist_stop", []) => Stop,
+        ("radio_playlist_repeat", [v]) => Repeat(match id(v)?.as_str() {
+            "off" => RepeatMode::Off,
+            "one" => RepeatMode::One,
+            "all" => RepeatMode::All,
+            _ => return None,
+        }),
+        ("radio_playlist_shuffle", [Value::Boolean(enabled)]) => Shuffle(*enabled),
+        _ => return None,
+    })
+}
+
+fn set_radio_library(lua: &Lua, rt: &Table, r: &RadioSnapshot) -> mlua::Result<()> {
+    let lib = &r.library;
+    let row = |t: &Track, favorite: bool| -> mlua::Result<Table> {
+        let row = lua.create_table()?;
+        if !t.id.is_empty() {
+            row.set("id", t.id.as_str())?;
+        }
+        row.set("station_hash", t.station_hash)?;
+        row.set("category_hash", t.category_hash)?;
+        row.set("track_sound_hash", t.track_sound_hash)?;
+        row.set("artist", t.artist.as_str())?;
+        row.set("title", t.title.as_str())?;
+        row.set("duration_s", t.duration_s)?;
+        row.set("is_favorite", favorite)?;
+        row.set_readonly(true);
+        Ok(row)
+    };
+    let current = r.current_song().unwrap_or_else(|| Track {
+        station_hash: r.active_hash,
+        category_hash: r.current_track_category_hash,
+        track_sound_hash: r.track_sound_hash,
+        title: r.current_track_title.clone(),
+        artist: r.current_track_artist.clone(),
+        duration_s: r.track_duration_s,
+        ..Default::default()
+    });
+    rt.set(
+        "current_track",
+        row(&current, lib.favorites.contains(&current.id))?,
+    )?;
+    let favorites = lua.create_table()?;
+    for (i, id) in lib.favorites.iter().enumerate() {
+        let missing = Track {
+            id: id.clone(),
+            ..Default::default()
+        };
+        favorites.raw_set(i + 1, row(lib.track(id).unwrap_or(&missing), true)?)?;
+    }
+    favorites.set_readonly(true);
+    rt.set("song_favorites", favorites)?;
+    let playlists = lua.create_table()?;
+    for (i, p) in lib.playlists.iter().enumerate() {
+        let entry = lua.create_table()?;
+        entry.set("id", p.id.as_str())?;
+        entry.set("name", p.name.as_str())?;
+        entry.set("repeat", p.repeat.name())?;
+        entry.set("shuffle", p.shuffle)?;
+        let ids = lua.create_sequence_from(p.tracks.iter().map(String::as_str))?;
+        ids.set_readonly(true);
+        entry.set("track_ids", ids)?;
+        entry.set_readonly(true);
+        playlists.raw_set(i + 1, entry)?;
+    }
+    playlists.set_readonly(true);
+    rt.set("playlists", playlists)?;
+    rt.set("playlist_id", r.playlist_id.as_deref())?;
+    rt.set("playlist_position", r.playlist_position)?;
+    rt.set("playback_state", r.playback_state())
+}
+
 
 fn radio_uint(value: Value) -> Option<u32> {
     match value {
@@ -2212,6 +2311,20 @@ fn install_viui_api(lua: &Lua, state: Arc<ScopedDrawState>) -> mlua::Result<()> 
     }
 
     let actions = lua.create_table()?;
+    for action in [
+        "radio_toggle_song_favorite", "radio_play_song", "radio_playlist_create",
+        "radio_playlist_rename", "radio_playlist_add", "radio_playlist_remove",
+        "radio_playlist_move", "radio_playlist_play", "radio_playlist_stop",
+        "radio_playlist_repeat", "radio_playlist_shuffle",
+    ] {
+        let st = Arc::clone(&state);
+        actions.set(action, lua.create_function(move |_, args: mlua::Variadic<Value>| {
+            if let Some(cmd) = library_command(action, &args) {
+                st.push_action(LuauAction::RadioCommand(RadioCommand::Library(cmd)));
+            }
+            Ok(())
+        })?)?;
+    }
     {
         let st = Arc::clone(&state);
         actions.set(
@@ -3026,6 +3139,7 @@ fn build_ctx_table(
         }
         favorites.set_readonly(true);
         rt.set("favorites", favorites)?;
+        set_radio_library(lua, &rt, radio)?;
         rt.set("now_playing", radio.now_playing.as_str())?;
         rt.set("track_time_s", radio.track_time_s)?;
         rt.set("track_duration_s", radio.track_duration_s)?;
@@ -4267,6 +4381,93 @@ mod tests {
         rt.load_pack("radio", &dir, 2, None);
         assert!(!rt.has_radio_hook() && !rt.status().has_radio_hook);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn radio_library_frozen_validated_and_decline_discards() {
+        let mut radio = RadioSnapshot {
+            has_radio: true,
+            radio_on: true,
+            active_hash: u32::MAX,
+            playing_hash: Some(u32::MAX),
+            current_track_category_hash: 2,
+            current_track_media_hash: 3,
+            track_sound_hash: 3,
+            playlist_id: Some("p1".into()),
+            playlist_position: Some(1),
+            ..Default::default()
+        };
+        let t = radio.current_song().unwrap();
+        let lib = Arc::make_mut(&mut radio.library);
+        lib.favorites.push(t.id.clone());
+        lib.playlists.push(crate::radio_library::PlaylistEntry {
+            id: "p1".into(),
+            tracks: vec![t.id.clone(), t.id.clone()],
+            ..Default::default()
+        });
+        lib.remember(t);
+        for accepted in [true, false] {
+            let mut rt = LuauRuntime::default();
+            let src=r#"
+                function on_render_radio(ctx)
+                    local a,r=viui.actions,ctx.radio
+                    local t,p=r.current_track,r.playlists[1]
+                    assert(t.station_hash==4294967295 and t.is_favorite)
+                    assert(t.id==r.song_favorites[1].id and p.track_ids[2]==t.id)
+                    assert(p["repeat"]=="off" and not p.shuffle)
+                    assert(r.playlist_position==1 and r.playlist_id=="p1" and r.playback_state=="idle")
+                    for _,obj in ipairs({r,t,r.song_favorites,r.song_favorites[1],r.playlists,p,p.track_ids}) do
+                        assert(table.isfrozen(obj))
+                        assert(not pcall(function() obj[1]=false end))
+                    end
+                    a.radio_play_song("missing")
+                    a.radio_playlist_play("missing",1)
+                    a.radio_playlist_move(p.id,1,3)
+                    a.radio_playlist_play(p.id,0)
+                    a.radio_playlist_remove(p.id,1.5)
+                    a.radio_playlist_remove(p.id,"1")
+                    a.radio_playlist_add(p.id,"bad")
+                    a.radio_playlist_rename(p.id,"  ")
+                    a.radio_playlist_create(string.rep("x",97))
+                    a.radio_playlist_repeat("bad")
+                    a.radio_playlist_shuffle(1)
+                    a.radio_playlist_stop(1)
+                    a.radio_toggle_song_favorite()
+                    a.radio_play_song(t.id)
+                    a.radio_playlist_create("Mix")
+                    a.radio_playlist_rename(p.id,"Name")
+                    a.radio_playlist_add(p.id,t.id)
+                    a.radio_playlist_move(p.id,1,2)
+                    a.radio_playlist_remove(p.id,1)
+                    a.radio_playlist_play(p.id,2)
+                    a.radio_playlist_repeat("one")
+                    a.radio_playlist_shuffle(true)
+                    a.radio_playlist_stop()
+                    return ACCEPTED
+                end
+            "#.replace("ACCEPTED",&accepted.to_string());
+            rt.load_pack("radio", Path::new("."), 1, Some(&src));
+            let (handled, actions) = rt.render_radio(
+                &crate::svg_atlas::tests::test_overlay(),
+                &mut CustomFontCache::default(),
+                &mut SvgAtlasCache::default(),
+                FrameTiming::default(),
+                PointerFrame::default(),
+                &test_theme(),
+                &radio,
+                &VehicleSnapshot::default(),
+            );
+            assert_eq!(handled, accepted, "{:?}", rt.last_error);
+            if accepted {
+                assert_eq!(actions.len(), 11, "{actions:?}");
+                assert!(matches!(
+                    &actions[5],
+                    LuauAction::RadioCommand(RadioCommand::Library(LibraryCommand::Move(_, 0, 1)))
+                ));
+            } else {
+                assert!(actions.is_empty());
+            }
+        }
     }
 
     #[test]

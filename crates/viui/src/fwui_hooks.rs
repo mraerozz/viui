@@ -9967,39 +9967,42 @@ impl HookBridge {
         Self::any_action_active(mem, &WHEEL_ACTIONS)
     }
 
-    // ABI verified 0x14501bdd0 / 0x1441cc45f and Rico ActionTable: stride 0x160,
-    // hash at +128, active bit at +158. The setter returns true even for an inactive slot.
-    fn any_action_active(mem: Memory, actions: &[u32]) -> bool {
+    // ABI verified 0x1441cb983: count, array, stride 0x160. 0x1416f6b36 tests
+    // +0x158 bit 1 and 0x141a17438 reads the u32 action hash at +0x128.
+    fn active_actions(mem: Memory) -> Option<impl Iterator<Item = u32>> {
         let base = GAME_BASE.load(Ordering::Acquire);
         if base == 0 {
-            return false;
+            return None;
         }
-        let Some(count) = (unsafe { mem.read_val::<u32>(base + ACTION_COUNT_RVA) }) else {
-            return false;
-        };
-        if count == 0 || (count as usize) > ACTION_MAX {
-            return false;
+        let count = unsafe { mem.read_val::<u32>(base + ACTION_COUNT_RVA) }? as usize;
+        if count == 0 || count > ACTION_MAX {
+            return None;
         }
-        let Some(arr) = (unsafe { mem.read_val::<usize>(base + ACTION_ARRAY_RVA) })
-            .filter(|&p| p >= 0x10000)
-        else {
-            return false;
-        };
-        for i in 0..(count as usize) {
+        let arr = unsafe { mem.read_val::<usize>(base + ACTION_ARRAY_RVA) }
+            .filter(|&p| p >= 0x10000)?;
+        arr.checked_add(count * ACTION_STRIDE)?;
+        Some((0..count).filter_map(move |i| {
             let entry = arr + i * ACTION_STRIDE;
-            let Some(flags) = (unsafe { mem.read_val::<u32>(entry + 0x158) }) else {
-                continue;
-            };
+            let flags = unsafe { mem.read_val::<u32>(entry + 0x158) }?;
             if (flags & 2) == 0 {
-                continue;
+                return None;
             }
-            if let Some(hash) = (unsafe { mem.read_val::<u32>(entry + 0x128) })
-                && actions.contains(&hash)
-            {
-                return true;
-            }
-        }
-        false
+            unsafe { mem.read_val::<u32>(entry + 0x128) }
+        }))
+    }
+
+    // ABI verified 0x1441cb983: same read-only ActionTable walk as active_activity_reason.
+    pub fn dump_active_actions(&self, mem: Memory) -> Vec<String> {
+        Self::active_actions(mem)
+            .into_iter()
+            .flatten()
+            .map(|hash| format!("{hash:#010x}"))
+            .collect()
+    }
+
+    // ABI verified 0x1416f6b36: active_actions filters on the +0x158 enable bit.
+    fn any_action_active(mem: Memory, actions: &[u32]) -> bool {
+        Self::active_actions(mem).is_some_and(|mut hashes| hashes.any(|h| actions.contains(&h)))
     }
 
     /// Returns the active workout/gym, minigame, hotwire, or cellphone reason in the title's
@@ -10008,6 +10011,7 @@ impl HookBridge {
     /// Matches `crates/rico/src/keyboard_events/screen.rs:109-120`
     /// and `keyboard_events.rs:1438,1457-1522,4096`: gym and trigger minigames are gated with
     /// `!walking` (`!on(PLAY_ACTION)`).
+    // ABI verified 0x141a17438: active_actions yields the u32 hash at +0x128.
     pub fn active_activity_reason(&self, mem: Memory) -> Option<&'static str> {
         // ABI verified rico/keyboard_events/screen.rs:109: INPUT_MOVE_UP_ONLY (`walking` guard).
         const PLAY_ACTION: u32 = 0x8FD0_15D8;
@@ -10022,17 +10026,6 @@ impl HookBridge {
         const MINIGAME_LEFT: u32 = joaat_lower("INPUT_MINIGAME_LEFT_ACTION");
         const MINIGAME_RIGHT: u32 = joaat_lower("INPUT_MINIGAME_RIGHT_ACTION");
 
-        let base = GAME_BASE.load(Ordering::Acquire);
-        if base == 0 {
-            return None;
-        }
-        let count = unsafe { mem.read_val::<u32>(base + ACTION_COUNT_RVA) }?;
-        if count == 0 || (count as usize) > ACTION_MAX {
-            return None;
-        }
-        let arr = unsafe { mem.read_val::<usize>(base + ACTION_ARRAY_RVA) }
-            .filter(|&p| p >= 0x10000)?;
-
         let mut walking = false;
         let mut veh_accel = false;
         let mut phone = false;
@@ -10043,17 +10036,7 @@ impl HookBridge {
         let mut mg_left = false;
         let mut mg_right = false;
 
-        for i in 0..(count as usize) {
-            let entry = arr + i * ACTION_STRIDE;
-            let Some(flags) = (unsafe { mem.read_val::<u32>(entry + 0x158) }) else {
-                continue;
-            };
-            if (flags & 2) == 0 {
-                continue;
-            }
-            let Some(hash) = (unsafe { mem.read_val::<u32>(entry + 0x128) }) else {
-                continue;
-            };
+        for hash in Self::active_actions(mem)? {
             match hash {
                 PLAY_ACTION => walking = true,
                 VEH_ACCEL_ACTION => veh_accel = true,

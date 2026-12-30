@@ -54,7 +54,9 @@ See [VISION.md](./VISION.md) Standard #4: **Built-In Rust Stock core must be com
 ---
 
 ## 4. Backlog
-- [ ] **Radio Song Favorites & Custom Playlists:** Favorite the currently playing track for direct playback / custom playlists.
-- [ ] **Dynamic Car Radio Volume by Vehicle Speed:** Scale ambient/radio loudness smoothly with driving speed.
-- [ ] **Direct Keyboard Number Input for In-World Keypads:** Type digits `0–9` / Numpad directly into PIN keypads.
+- [x] **v0.4.0 Framework Features (static + unit-tested, pending live DP-2 pass):**
+  - **Radio Library & Custom Playlists Luau API (`crates/viui/src/radio_library.rs`, `state.rs`, `luau_runtime.rs`):** Versioned `radio_library.toml` keyed by `(station_hash, category_hash, track_sound_hash)` beside `radio_favorites.toml`, non-destructive `play_saved_radio_track`, `PlaylistController` state machine (`Idle`/`Tuning`/`Reconstructing`/`Playing`/`Failed`), 6 frozen `ctx.radio` fields, 11 validated `viui.actions.radio_*` commands, and `mod.viui.radio fav_song|play_song|library` diagnostics. Keeps Stock F10 minimal.
+  - **`viui-sdk` State/Panel Interop (`crates/viui-sdk/src/lib.rs`, `layout.rs`, `hud_widgets.rs`, `lib.rs`):** Additive `STATE_SCHEMA_VERSION = 1` topics (`viui:state_query`, `viui:state_reply`, `viui:state_changed`, `viui:unregister_panel`) with 32 KiB cap, coalesced monotonic revisions, lock-free emission, and idempotent panel removal with modal cleanup (zero `vise` dependency).
+  - **Keypad diagnostic (`mod.viui.keypad_probe`):** Read-only dump of all active `ActionTable` hashes, scene roots, and Scaleform movies to support future keypad/ATM capture.
+- [ ] **Direct Keyboard Number Input for In-World Keypads:** Needs one live capture at an in-world keypad/ATM using `mod.viui.keypad_probe` + `mod.viui.trace` (candidate `joaat("atm") = 0x81b00dfb` at `0x61b2aec`).
 - [ ] **Standalone Mod Polish:** Long-list scrolling polish in `menu-mouse`; coordinate exclusive focus handoff when both `menu-mouse` and VIUI are active.

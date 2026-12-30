@@ -96,6 +96,114 @@ pub struct ThemeSnapshot {
     pub corner_radius: f32,
 }
 
+pub const STATE_SCHEMA_VERSION: u32 = 1;
+pub const MAX_EVENT_PAYLOAD_BYTES: usize = 32_768;
+pub const TOPIC_STATE_QUERY: &str = "viui:state_query";
+pub const TOPIC_STATE_REPLY: &str = "viui:state_reply";
+pub const TOPIC_STATE_CHANGED: &str = "viui:state_changed";
+pub const TOPIC_UNREGISTER_PANEL: &str = "viui:unregister_panel";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StateQueryRequest {
+    pub schema: u32,
+    pub client_id: String,
+    pub request_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StateReplyEvent {
+    pub schema: u32,
+    pub client_id: String,
+    pub request_id: String,
+    pub revision: u64,
+    pub state: ViuiStateSnapshot,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StateChangedEvent {
+    pub schema: u32,
+    pub revision: u64,
+    pub changed: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ViuiStateSnapshot {
+    pub enabled: bool,
+    pub theme: ThemeSnapshot,
+    pub hud: HudStateSnapshot,
+    pub layout: Vec<LayoutElementSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HudStateSnapshot {
+    pub mode: String,
+    pub show_health: bool,
+    pub show_armor: bool,
+    pub show_focus: bool,
+    pub show_stamina: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LayoutElementSnapshot {
+    pub id: String,
+    pub visible: bool,
+    pub anchor: String,
+    pub offset_x: f32,
+    pub offset_y: f32,
+    pub scale: f32,
+    pub editor_box: [f32; 4],
+    pub show_background: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct UnregisterPanelRequest {
+    pub plugin_id: String,
+    pub panel_id: String,
+}
+
+/// Identifiers are at most 128 UTF-8 bytes and must contain non-whitespace text.
+pub fn valid_identifier(id: &str) -> bool {
+    id.len() <= 128 && !id.trim().is_empty() && !id.chars().any(char::is_control)
+}
+
+pub fn event_payload<T: Serialize>(value: &T) -> Option<String> {
+    serde_json::to_string(value)
+        .ok()
+        .filter(|s| s.len() <= MAX_EVENT_PAYLOAD_BYTES)
+}
+
+impl StateQueryRequest {
+    pub fn is_valid(&self) -> bool {
+        self.schema == STATE_SCHEMA_VERSION
+            && valid_identifier(&self.client_id)
+            && valid_identifier(&self.request_id)
+    }
+
+    pub fn parse(payload: &str) -> Option<Self> {
+        if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+            return None;
+        }
+        serde_json::from_str::<Self>(payload)
+            .ok()
+            .filter(Self::is_valid)
+    }
+}
+
+impl UnregisterPanelRequest {
+    pub fn is_valid(&self) -> bool {
+        valid_identifier(&self.plugin_id) && valid_identifier(&self.panel_id)
+    }
+
+    pub fn parse(payload: &str) -> Option<Self> {
+        if payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+            return None;
+        }
+        serde_json::from_str::<Self>(payload)
+            .ok()
+            .filter(Self::is_valid)
+    }
+}
+
 struct ClientInner {
     events: Events,
     reg: PluginRegistration,
@@ -174,6 +282,34 @@ impl ViuiClient {
             .emit(TOPIC_REGISTER_PANEL, &payload, EVENT_EXCLUDE_SELF)
     }
 
+    /// Match replies by both this client's registration ID and the request ID.
+    pub fn query_state(&self, request_id: &str) -> bool {
+        let request = StateQueryRequest {
+            schema: STATE_SCHEMA_VERSION,
+            client_id: self.inner.reg.id.clone(),
+            request_id: request_id.into(),
+        };
+        request.is_valid()
+            && event_payload(&request).is_some_and(|payload| {
+                self.inner
+                    .events
+                    .emit(TOPIC_STATE_QUERY, &payload, EVENT_EXCLUDE_SELF)
+            })
+    }
+
+    pub fn unregister_panel(&self, panel_id: &str) -> bool {
+        let request = UnregisterPanelRequest {
+            plugin_id: self.inner.reg.id.clone(),
+            panel_id: panel_id.into(),
+        };
+        request.is_valid()
+            && event_payload(&request).is_some_and(|payload| {
+                self.inner
+                    .events
+                    .emit(TOPIC_UNREGISTER_PANEL, &payload, EVENT_EXCLUDE_SELF)
+            })
+    }
+
     pub fn detach(&self) {
         let handle = self
             .ready_sub
@@ -207,6 +343,38 @@ unsafe extern "C" fn on_viui_ready(user: usize, _name: Utf8, _payload: Utf8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_validation_checks_wire_size_before_decoding() {
+        let q = StateQueryRequest {
+            schema: STATE_SCHEMA_VERSION,
+            client_id: "client".into(),
+            request_id: "42".into(),
+        };
+        let mut raw = event_payload(&q).unwrap();
+        raw.push_str(&" ".repeat(MAX_EVENT_PAYLOAD_BYTES - raw.len()));
+        assert_eq!(StateQueryRequest::parse(&raw), Some(q.clone()));
+        raw.push(' ');
+        assert_eq!(StateQueryRequest::parse(&raw), None);
+        assert!(event_payload(&raw).is_none());
+        assert_eq!(StateQueryRequest::parse("{"), None);
+        let wrong = StateQueryRequest { schema: 2, ..q };
+        assert_eq!(
+            StateQueryRequest::parse(&event_payload(&wrong).unwrap()),
+            None
+        );
+        let mut request = UnregisterPanelRequest {
+            plugin_id: "plugin".into(),
+            panel_id: "panel".into(),
+        };
+        let raw = event_payload(&request).unwrap();
+        assert_eq!(UnregisterPanelRequest::parse(&raw), Some(request.clone()));
+        for invalid in ["", "  ", "control\n", &"x".repeat(129)] {
+            request.panel_id = invalid.into();
+            assert!(UnregisterPanelRequest::parse(&event_payload(&request).unwrap()).is_none());
+            assert!(!valid_identifier(invalid));
+        }
+    }
 
     #[test]
     fn panel_spec_round_trips_json() {
