@@ -458,20 +458,17 @@ impl VehicleMenuRenderer {
         let s = (w / 1280.).min(h / 720.);
         let gap = 10. * s;
         let side = (156. * s).min(v.x.min(w - v.x - v.w) - 2. * gap);
+        let corner = t.corner_radius.min(2.0);
         let card = |r: Rect, bg: ColorRgba| {
-            ov.rect(r.x, r.y, r.w, r.h, bg.to_array(), t.corner_radius);
-            ov.outline(r.x, r.y, r.w, r.h, t.surface_border.to_array(), t.corner_radius, s);
+            ov.rect(r.x, r.y, r.w, r.h, bg.with_alpha(0.94).to_array(), corner);
+            ov.outline(r.x, r.y, r.w, r.h, t.surface_border.to_array(), corner, s.max(1.));
         };
-        let mut line = |r: Rect, text: &str, px: f32, color: ColorRgba| {
+        let line = |r: Rect, text: &str, px: f32, color: ColorRgba| {
             if text.is_empty() {
                 return;
             }
-            let size = px * s;
-            let width = fonts.measure_named(ov, "", text, size).0;
-            let size = size * ((r.w - 10. * s) / width.max(1.)).clamp(0.65, 1.);
-            ov.push_clip(r.x, r.y, r.w, r.h);
-            fonts.draw_text_aligned(ov, "", r.x + r.w * 0.5, r.y + (r.h - size) * 0.5, text, size, color, 1);
-            ov.pop_clip();
+            let size = (px * s).max(12. * s);
+            crate::ui_kit::body(ov, Rect::new(r.x + 6. * s, r.y, (r.w - 12. * s).max(0.), r.h), text, size, color, 1);
         };
         // Outline only. The native mask remains responsible for partial edge cells.
         ov.outline(
@@ -480,8 +477,8 @@ impl VehicleMenuRenderer {
             v.w + 6. * s,
             v.h + 6. * s,
             t.surface_border.to_array(),
-            t.corner_radius,
-            2. * s,
+            corner,
+            1.5 * s,
         );
         let mut anchors = Vec::new();
         for c in m.cells.iter().filter(|c| c.intersects_viewport) {
@@ -496,15 +493,15 @@ impl VehicleMenuRenderer {
                     r.y - s,
                     r.w + 2. * s,
                     r.h + 2. * s,
-                    t.accent.to_array(),
-                    t.corner_radius,
+                    crate::ui_kit::BONE.to_array(),
+                    corner,
                     2. * s,
                 );
                 ov.pop_clip();
             }
             if c.texture_key == 0 {
                 ov.push_clip(v.x, v.y, v.w, v.h);
-                line(r, if c.centered { &m.title } else { "—" }, 14., t.text_primary);
+                line(r, if c.centered { &m.title } else { "-" }, 14., t.text_primary);
                 ov.pop_clip();
             }
         }
@@ -516,64 +513,76 @@ impl VehicleMenuRenderer {
         {
             let r = Rect::new(modes.x, v.y + i as f32 * v.h / 3., side, v.h / 3.);
             let active = tab == m.tab || (tab == OnDemand && m.tab == Episodes);
-            if active {
-                ov.rect(r.x, r.y, r.w, r.h, t.accent_soft.to_array(), t.corner_radius);
-                ov.rect(r.x, r.y + 3. * s, 3. * s, r.h - 6. * s, t.accent.to_array(), s);
-            }
-            line(r, label, 16., if active { t.text_primary } else { t.text_muted });
+            crate::ui_kit::draw_setting_row(ov, r, active, false);
+            crate::ui_kit::display(
+                ov,
+                fonts,
+                Rect::new(r.x + 10. * s, r.y, (r.w - 16. * s).max(0.), r.h),
+                label,
+                19. * s,
+                if active { crate::ui_kit::BONE } else { t.text_muted },
+                0,
+            );
         }
         let count = if m.secondary_action.is_some() { 2. } else { 1. };
         for (i, text) in std::iter::once(&m.primary_action).chain(m.secondary_action.iter()).enumerate() {
             let r =
                 Rect::new(v.x + v.w + gap, v.y + v.h * 0.5 + (i as f32 - count * 0.5) * 36. * s, side, 31. * s);
-            card(r, t.surface_bg);
-            line(r, text, 16., if i == 0 { t.accent } else { t.text_primary });
+            if i == 0 {
+                crate::ui_kit::draw_wayfinding_bar(ov, r, crate::ui_kit::BONE);
+                crate::ui_kit::body(ov, r, text, 14.5 * s, t.surface_bg, 1);
+            } else {
+                card(r, t.surface_bg);
+                line(r, text, 14., t.text_primary);
+            }
         }
         let y = v.y + v.h + gap;
         if m.tab == Episodes {
             let row = (32. * s).min((h - y - 56. * s) / m.episodes.len() as f32);
             card(Rect::new(v.x, y, v.w, 32. * s + row * m.episodes.len() as f32), t.surface_bg);
-            line(Rect::new(v.x, y, v.w, 30. * s), "Episodes", 17., t.accent);
+            crate::ui_kit::display(ov, fonts, Rect::new(v.x + 10. * s, y, v.w - 20. * s, 30. * s), "Episodes", 20. * s, t.accent, 0);
             for (i, e) in m.episodes.iter().enumerate() {
                 let r = Rect::new(v.x, y + 30. * s + i as f32 * row, v.w, row);
-                if e.active {
-                    ov.rect(r.x, r.y, r.w, r.h, t.accent_soft.to_array(), t.corner_radius);
-                    if let (Some(_), Some(marker)) = (e.marker_node_ptr, e.marker_rect) {
-                        let size = m.screen(marker, w, h).h.min(r.h * 0.5);
-                        ov.rect(r.x + 5. * s, r.y + (r.h - size) * 0.5, 3. * s, size, t.accent.to_array(), s);
-                    }
+                crate::ui_kit::draw_setting_row(ov, r, e.active, false);
+                crate::ui_kit::draw_hairline(ov, r.x, r.y + r.h, r.w, t);
+                if e.active
+                    && let (Some(_), Some(marker)) = (e.marker_node_ptr, e.marker_rect)
+                {
+                    let size = m.screen(marker, w, h).h.min(r.h * 0.5);
+                    ov.rect(r.x + 5. * s, r.y + (r.h - size) * 0.5, 3. * s, size, crate::ui_kit::BONE.to_array(), 0.);
                 }
-                line(r, &e.label, 16., if e.active { t.accent } else { t.text_primary });
+                line(r, &e.label, 14.5, if e.active { crate::ui_kit::BONE } else { t.text_primary });
             }
         } else {
             let extra = m.artist.is_some() || m.progress().is_some();
             card(Rect::new(v.x, y, v.w, if extra { 88. * s } else { 64. * s }), t.surface_bg);
-            line(Rect::new(v.x, y + 3. * s, v.w, 30. * s), &m.title, 22., t.text_primary);
-            line(Rect::new(v.x, y + 33. * s, v.w, 24. * s), &m.detail, 17., t.accent);
+            crate::ui_kit::display(ov, fonts, Rect::new(v.x + 10. * s, y + 3. * s, v.w - 20. * s, 30. * s), &m.title, 24. * s, t.text_primary, 1);
+            line(Rect::new(v.x, y + 33. * s, v.w, 24. * s), &m.detail, 15., t.accent);
             if let (Some(progress), Some(elapsed), Some(duration)) = (m.progress(), &m.elapsed, &m.duration) {
                 let edge = 64. * s;
                 let bar = v.w - 2. * edge;
-                ov.rect(v.x + edge, y + 69. * s, bar, 4. * s, t.surface_alt.to_array(), s);
-                ov.rect(v.x + edge, y + 69. * s, bar * progress, 4. * s, t.accent.to_array(), s);
-                line(Rect::new(v.x, y + 60. * s, edge, 22. * s), elapsed, 14., t.text_muted);
-                line(Rect::new(v.x + v.w - edge, y + 60. * s, edge, 22. * s), duration, 14., t.text_muted);
+                ov.rect(v.x + edge, y + 69. * s, bar, 3. * s, [133. / 255., 129. / 255., 122. / 255., 0.85], 0.);
+                ov.rect(v.x + edge, y + 69. * s, bar * progress, 3. * s, crate::ui_kit::BONE.to_array(), 0.);
+                line(Rect::new(v.x, y + 60. * s, edge, 22. * s), elapsed, 13., t.text_muted);
+                line(Rect::new(v.x + v.w - edge, y + 60. * s, edge, 22. * s), duration, 13., t.text_muted);
             } else if let Some(artist) = &m.artist {
-                line(Rect::new(v.x, y + 59. * s, v.w, 22. * s), artist, 15., t.text_muted);
+                line(Rect::new(v.x, y + 59. * s, v.w, 22. * s), artist, 14., t.text_muted);
             }
         }
         if let Some(meta) = &m.vehicle {
             let r = Rect::new(w - 282. * s, h - 210. * s, 258. * s, 100. * s);
             card(r, t.surface_bg);
-            line(Rect::new(r.x, r.y + 4. * s, r.w, 20. * s), &meta.make, 14., t.accent);
-            line(Rect::new(r.x, r.y + 23. * s, r.w, 25. * s), &meta.model, 18., t.text_primary);
+            crate::ui_kit::body(ov, Rect::new(r.x + 12. * s, r.y + 4. * s, r.w - 24. * s, 18. * s), &meta.make, 12. * s, t.accent, 0);
+            crate::ui_kit::display(ov, fonts, Rect::new(r.x + 12. * s, r.y + 22. * s, r.w - 24. * s, 26. * s), &meta.model, 22. * s, crate::ui_kit::BONE, 0);
+            crate::ui_kit::draw_hairline(ov, r.x + 12. * s, r.y + 50. * s, r.w - 24. * s, t);
             for (i, (label, value)) in
                 [(&meta.access_label, &meta.access_value), (&meta.sell_label, &meta.sell_value)]
                     .into_iter()
                     .enumerate()
             {
-                let y = r.y + (49. + 22. * i as f32) * s;
-                line(Rect::new(r.x, y, r.w * 0.5, 22. * s), label, 14., t.text_muted);
-                line(Rect::new(r.x + r.w * 0.5, y, r.w * 0.5, 22. * s), value, 14., t.text_primary);
+                let ry = r.y + (52. + 22. * i as f32) * s;
+                crate::ui_kit::body(ov, Rect::new(r.x + 12. * s, ry, (r.w - 24. * s) * 0.5, 22. * s), label, 12.5 * s, t.text_muted, 0);
+                crate::ui_kit::body(ov, Rect::new(r.x + r.w * 0.5, ry, r.w * 0.5 - 12. * s, 22. * s), value, 12.5 * s, t.text_primary, 2);
             }
         }
         crate::radio_panel::draw_spectrum(ov, t, Rect::new(modes.x, v.y + v.h + gap, side, 36. * s), spectrum);

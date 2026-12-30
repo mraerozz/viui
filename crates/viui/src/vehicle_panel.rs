@@ -7,9 +7,10 @@ use pengvin_mod::overlay::Overlay;
 
 use crate::input::PointerFrame;
 use crate::layout::HudLayout;
-use crate::render::{CustomFontCache, Rect, draw_button, draw_panel_shell_ex};
+use crate::render::{CustomFontCache, Rect, draw_panel_shell_ex};
 use crate::state::{DOOR_LABELS, VehicleCommand, VehicleSnapshot};
 use crate::theme::ResolvedTheme;
+use crate::ui_kit::{BONE, body, disabled, draw_hairline, draw_setting_row, draw_shortcut, draw_toggle};
 
 pub struct VehicleControlPanel {
     pub open: bool,
@@ -58,9 +59,9 @@ impl VehicleControlPanel {
         };
 
         let status = if vehicle.in_vehicle {
-            "LIVE  [Shift+F9]"
+            "LIVE"
         } else {
-            "ON FOOT  [Shift+F9]"
+            "ON FOOT"
         };
         let show_bg = layout
             .find("vehicle_panel")
@@ -70,142 +71,144 @@ impl VehicleControlPanel {
         let pad = 12.0;
         let inner_x = rect.x + pad;
         let inner_w = (rect.w - pad * 2.0).max(120.0);
-        let y = rect.y + 48.0;
+        let y = rect.y + 46.0;
 
         if !vehicle.in_vehicle {
-            surface.text(
-                inner_x + inner_w * 0.5,
-                rect.y + rect.h * 0.48,
-                "Enter a vehicle to control doors, lights & engine.",
-                0.80,
-                theme.text_muted.to_array(),
+            let mid_y = rect.y + rect.h * 0.44;
+            draw_hairline(surface, inner_x, mid_y - 24.0, inner_w, theme);
+            body(
+                surface,
+                Rect::new(inner_x, mid_y - 12.0, inner_w, 26.0),
+                "Enter a vehicle to control doors,",
+                13.5,
+                theme.text_muted,
                 1,
+            );
+            body(
+                surface,
+                Rect::new(inner_x, mid_y + 12.0, inner_w, 26.0),
+                "lights & engine.",
+                13.5,
+                theme.text_muted,
+                1,
+            );
+            draw_hairline(surface, inner_x, mid_y + 48.0, inner_w, theme);
+            draw_shortcut(
+                surface,
+                Rect::new(inner_x, rect.y + rect.h - 40.0, inner_w, 28.0),
+                1.0,
+                theme,
+                ("Shift+F9", "", "Toggle Panel"),
             );
             return None;
         }
 
-        let lights_label = match vehicle.headlight_state {
-            1 => "Lights: Low",
-            2 => "Lights: High",
-            _ => "Lights: Off",
+        let lights_val = match vehicle.headlight_state {
+            1 => "Low",
+            2 => "High",
+            _ => "Off",
         };
         let roof_down = vehicle.roof_state == 1 || vehicle.roof_state == 2;
-        let roof_label = if !vehicle.is_convertible {
-            "Roof: N/A"
+        let roof_val = if !vehicle.is_convertible {
+            "N/A"
         } else if roof_down {
-            "Roof: Down"
+            "Down"
         } else {
-            "Roof: Up"
+            "Up"
         };
 
-        let items: [(&str, bool, bool, VehicleCommand); 14] = [
-            (
-                if vehicle.engine_running { "Engine: ON" } else { "Engine: OFF" },
-                vehicle.engine_running,
-                true,
-                VehicleCommand::ToggleEngine,
-            ),
-            (
-                lights_label,
-                vehicle.headlight_state > 0,
-                true,
-                VehicleCommand::CycleHeadlights,
-            ),
-            (
-                if vehicle.left_blinker_on { "< Left: ON" } else { "< Left Blinker" },
-                vehicle.left_blinker_on,
-                true,
-                VehicleCommand::ToggleLeftBlinker,
-            ),
-            (
-                if vehicle.right_blinker_on { "Right: ON >" } else { "Right Blinker >" },
-                vehicle.right_blinker_on,
-                true,
-                VehicleCommand::ToggleRightBlinker,
-            ),
-            (
-                if vehicle.hazards_on { "Hazards: ON" } else { "Hazards: OFF" },
-                vehicle.hazards_on,
-                true,
-                VehicleCommand::ToggleHazards,
-            ),
-            (
-                if vehicle.doors_locked { "Doors: Locked" } else { "Doors: Open" },
-                vehicle.doors_locked,
-                true,
-                VehicleCommand::ToggleLocks,
-            ),
-            (
-                DOOR_LABELS[4],
-                vehicle.door_open[4],
-                true,
-                VehicleCommand::ToggleDoor(4),
-            ),
-            (
-                DOOR_LABELS[5],
-                vehicle.door_open[5],
-                true,
-                VehicleCommand::ToggleDoor(5),
-            ),
-            (
-                DOOR_LABELS[0],
-                vehicle.door_open[0],
-                true,
-                VehicleCommand::ToggleDoor(0),
-            ),
-            (
-                DOOR_LABELS[2],
-                vehicle.door_open[2],
-                true,
-                VehicleCommand::ToggleDoor(2),
-            ),
-            (
-                DOOR_LABELS[1],
-                vehicle.door_open[1],
-                true,
-                VehicleCommand::ToggleDoor(1),
-            ),
-            (
-                DOOR_LABELS[3],
-                vehicle.door_open[3],
-                true,
-                VehicleCommand::ToggleDoor(3),
-            ),
+        enum RowState<'a> {
+            Toggle(bool),
+            Value(&'a str),
+        }
+        let items: [(&str, RowState<'_>, bool, VehicleCommand); 14] = [
+            ("Engine", RowState::Toggle(vehicle.engine_running), true, VehicleCommand::ToggleEngine),
+            ("Lights", RowState::Value(lights_val), true, VehicleCommand::CycleHeadlights),
+            ("Left Blinker", RowState::Toggle(vehicle.left_blinker_on), true, VehicleCommand::ToggleLeftBlinker),
+            ("Right Blinker", RowState::Toggle(vehicle.right_blinker_on), true, VehicleCommand::ToggleRightBlinker),
+            ("Hazards", RowState::Toggle(vehicle.hazards_on), true, VehicleCommand::ToggleHazards),
+            ("Door Locks", RowState::Toggle(vehicle.doors_locked), true, VehicleCommand::ToggleLocks),
+            (DOOR_LABELS[4], RowState::Toggle(vehicle.door_open[4]), true, VehicleCommand::ToggleDoor(4)),
+            (DOOR_LABELS[5], RowState::Toggle(vehicle.door_open[5]), true, VehicleCommand::ToggleDoor(5)),
+            (DOOR_LABELS[0], RowState::Toggle(vehicle.door_open[0]), true, VehicleCommand::ToggleDoor(0)),
+            (DOOR_LABELS[2], RowState::Toggle(vehicle.door_open[2]), true, VehicleCommand::ToggleDoor(2)),
+            (DOOR_LABELS[1], RowState::Toggle(vehicle.door_open[1]), true, VehicleCommand::ToggleDoor(1)),
+            (DOOR_LABELS[3], RowState::Toggle(vehicle.door_open[3]), true, VehicleCommand::ToggleDoor(3)),
             (
                 "Close All",
-                vehicle.door_open.iter().any(|&open| open),
+                RowState::Value(if vehicle.door_open.iter().any(|&o| o) { "Open" } else { "Shut" }),
                 true,
                 VehicleCommand::CloseAllDoors,
             ),
-            (
-                roof_label,
-                vehicle.is_convertible && roof_down,
-                vehicle.is_convertible,
-                VehicleCommand::ToggleRoof,
-            ),
+            ("Roof", RowState::Value(roof_val), vehicle.is_convertible, VehicleCommand::ToggleRoof),
         ];
 
         let cols = 2;
-        let rows = (items.len() + 1) / cols;
-        let gap = 6.0;
-        let btn_w = (inner_w - gap) * 0.5;
-        let avail_h = (rect.y + rect.h - 14.0 - y).max(160.0);
-        let btn_h = ((avail_h - gap * (rows as f32 - 1.0)) / rows as f32).clamp(24.0, 42.0);
+        let rows = items.len().div_ceil(cols);
+        let gap = 10.0;
+        let col_w = (inner_w - gap) * 0.5;
+        let avail_h = (rect.y + rect.h - 38.0 - y).max(160.0);
+        let row_h = ((avail_h - 2.0 * (rows as f32 - 1.0)) / rows as f32).clamp(26.0, 38.0);
 
         let mut clicked = None;
-        for (i, (label, active, enabled, cmd)) in items.into_iter().enumerate() {
+        for (i, (label, state, enabled, cmd)) in items.into_iter().enumerate() {
             let col = i % cols;
             let row = i / cols;
-            let bx = inner_x + col as f32 * (btn_w + gap);
-            let by = y + row as f32 * (btn_h + gap);
-            let r = Rect::new(bx, by, btn_w, btn_h);
-            let hovered = interactive && r.contains(pointer.x, pointer.y);
-            draw_button(surface, r, label, active, hovered, enabled, theme);
+            let bx = inner_x + col as f32 * (col_w + gap);
+            let by = y + row as f32 * (row_h + 2.0);
+            let r = Rect::new(bx, by, col_w, row_h);
+            let hovered = interactive && enabled && r.contains(pointer.x, pointer.y);
+            let active = matches!(state, RowState::Toggle(true))
+                || (matches!(state, RowState::Value(v) if v != "Off" && v != "N/A" && v != "Shut" && v != "Up"));
+            draw_setting_row(surface, r, active, hovered);
+            draw_hairline(surface, r.x, r.y + r.h, r.w, theme);
+            let ink = if !enabled {
+                disabled(theme)
+            } else if active {
+                BONE
+            } else {
+                theme.text_primary
+            };
+            body(
+                surface,
+                Rect::new(r.x + 8.0, r.y, (r.w - 52.0).max(20.0), r.h),
+                label,
+                13.0,
+                ink,
+                0,
+            );
+            match state {
+                RowState::Toggle(on) => {
+                    draw_toggle(surface, Rect::new(r.x, r.y, r.w - 6.0, r.h), 0.9, on, enabled, theme);
+                }
+                RowState::Value(val) => {
+                    body(
+                        surface,
+                        Rect::new(r.x + r.w - 48.0, r.y, 42.0, r.h),
+                        val,
+                        12.5,
+                        if !enabled {
+                            disabled(theme)
+                        } else if active {
+                            theme.accent
+                        } else {
+                            theme.text_muted
+                        },
+                        2,
+                    );
+                }
+            }
             if interactive && enabled && pointer.left_pressed && hovered {
                 clicked = Some(cmd);
             }
         }
-        let _ = y;
+        draw_shortcut(
+            surface,
+            Rect::new(inner_x, rect.y + rect.h - 32.0, inner_w, 26.0),
+            0.92,
+            theme,
+            ("Shift+F9", "", "Toggle Panel"),
+        );
 
         clicked
     }

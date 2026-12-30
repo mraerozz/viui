@@ -51,9 +51,16 @@ impl RadioSnapshot {
 
 pub fn draw_spectrum(surface: &Overlay, theme: &ResolvedTheme, r: Rect, spectrum: &[f32; 20]) {
     let pitch = r.w / 20.;
+    let bar_r = theme.corner_radius.min(1.0);
     for (i, &band) in spectrum.iter().enumerate() {
-        let h = r.h * band.clamp(0.06, 1.);
-        surface.rect(r.x + pitch * i as f32, r.y + r.h - h, pitch * 0.72, h, theme.accent.to_array(), 1.);
+        let frac = band.clamp(0.06, 1.);
+        let h = r.h * frac;
+        let col = if frac > 0.65 {
+            crate::ui_kit::BONE
+        } else {
+            theme.accent
+        };
+        surface.rect(r.x + pitch * i as f32, r.y + r.h - h, pitch * 0.72, h, col.to_array(), bar_r);
     }
 }
 
@@ -70,9 +77,12 @@ fn draw_station_tile(
     hovered: bool,
     theme: &ResolvedTheme,
 ) {
-    draw_button(surface, rect, "", active, hovered, true, theme);
+    let pinned = label.starts_with("* ");
+    let clean_label = label.strip_prefix("* ").unwrap_or(label);
+    crate::ui_kit::draw_setting_row(surface, rect, active, hovered);
+    crate::ui_kit::draw_hairline(surface, rect.x, rect.y + rect.h, rect.w, theme);
     let mid_y = rect.y + rect.h * 0.5;
-    let logo_x = rect.x + if active { 18.0 } else { 7.0 };
+    let logo_x = rect.x + if active { 10.0 } else { 6.0 };
     let logo = atlas.draw_radio_logo(
         surface,
         hash,
@@ -84,21 +94,30 @@ fn draw_station_tile(
         theme.accent.to_array(),
     );
     let color = if active {
+        crate::ui_kit::BONE
+    } else {
         theme.text_primary
-    } else {
-        theme.text_primary.with_alpha(0.92)
     };
-    let center = if logo {
-        let start = logo_x + 23.0;
-        let width = (rect.x + rect.w - start - 5.0).max(0.0);
-        surface.push_clip(start, rect.y, width, rect.h);
-        start + width * 0.5
-    } else {
-        rect.x + rect.w * 0.5 + if active { 4.0 } else { 0.0 }
-    };
-    surface.text(center, mid_y - 7.5, label, 0.84, color.to_array(), 1);
-    if logo {
-        surface.pop_clip();
+    let text_x = if logo { logo_x + 24.0 } else { logo_x + 2.0 };
+    let pin_w = if pinned { 16.0 } else { 4.0 };
+    let text_w = (rect.x + rect.w - text_x - pin_w).max(0.0);
+    crate::ui_kit::body(
+        surface,
+        Rect::new(text_x, rect.y, text_w, rect.h),
+        clean_label,
+        13.0,
+        color,
+        0,
+    );
+    if pinned {
+        crate::ui_kit::body(
+            surface,
+            Rect::new(rect.x + rect.w - 16.0, rect.y, 12.0, rect.h),
+            "*",
+            14.0,
+            theme.accent,
+            2,
+        );
     }
 }
 
@@ -292,12 +311,12 @@ impl RadioPanel {
         let mut command = None;
 
         // 1. Pinned Favorites bar.
-        surface.text(
-            ix,
-            cy,
-            "PINNED FAVORITES  (Right-click any station to pin/unpin)",
-            0.72,
-            theme.text_muted.to_array(),
+        crate::ui_kit::body(
+            surface,
+            Rect::new(ix, cy - 2.0, iw, 18.0),
+            "PINNED FAVORITES  (Right-click to pin)",
+            12.0,
+            theme.text_muted,
             0,
         );
         cy += 18.0;
@@ -305,13 +324,15 @@ impl RadioPanel {
         let fav_entries: Vec<_> = radio.favorite_stations(&self.favorites).collect();
 
         if fav_entries.is_empty() {
-            surface.rect(ix, cy, iw, 32.0, theme.surface_alt.with_alpha(0.45).to_array(), 6.0);
-            surface.text(
-                ix + iw * 0.5,
-                cy + 9.0,
+            let empty_r = Rect::new(ix, cy, iw, 32.0);
+            surface.rect(empty_r.x, empty_r.y, empty_r.w, empty_r.h, theme.surface_alt.with_alpha(0.35).to_array(), theme.corner_radius.min(2.0));
+            surface.outline(empty_r.x, empty_r.y, empty_r.w, empty_r.h, theme.surface_border.to_array(), theme.corner_radius.min(2.0), 1.0);
+            crate::ui_kit::body(
+                surface,
+                empty_r,
                 "No pinned stations yet — right-click a station below to pin it here.",
-                0.76,
-                theme.text_muted.to_array(),
+                12.5,
+                theme.text_muted,
                 1,
             );
             cy += 42.0;
@@ -363,17 +384,19 @@ impl RadioPanel {
         }
         self.scroll_row = self.scroll_row.min(max_scroll);
 
-        surface.text(
-            ix,
-            cy,
-            &format!(
-                "ALL STATIONS ({})   Scroll: {}/{}",
-                radio.stations.len(),
-                self.scroll_row + 1,
-                max_scroll + 1
-            ),
-            0.72,
-            theme.text_muted.to_array(),
+        let total_stations = radio.stations.len();
+        let range_start = if total_stations == 0 {
+            0
+        } else {
+            self.scroll_row * cols + 1
+        };
+        let range_end = (self.scroll_row * cols + visible_rows * cols).min(total_stations);
+        crate::ui_kit::body(
+            surface,
+            Rect::new(ix, cy - 2.0, iw, 18.0),
+            &format!("ALL STATIONS ({total_stations})   {range_start}-{range_end} of {total_stations}"),
+            12.0,
+            theme.text_muted,
             0,
         );
         cy += 18.0;
@@ -471,34 +494,32 @@ impl RadioPanel {
             surface.text(eq_x - 8., prog_y - 1.0, &ts, 0.66, theme.text_muted.to_array(), 2);
             label_width -= surface.measure(&ts, 0.66).0 + 8.0;
         }
-        surface.push_clip(ix + inset, prog_y - 4.0, label_width.max(0.0), 20.0);
-        surface.text(
-            ix + inset,
-            prog_y - 1.0,
+        crate::ui_kit::body(
+            surface,
+            Rect::new(ix + inset, prog_y - 4.0, label_width.max(0.0), 18.0),
             status_left,
-            0.66,
+            12.0,
             if radio.paused {
-                theme.accent.to_array()
+                theme.accent
             } else {
-                theme.text_muted.to_array()
+                theme.text_muted
             },
             0,
         );
-        surface.pop_clip();
         let bar_y = prog_y + 16.0;
-        let bar_h = 6.0;
+        let bar_h = 4.0;
         let bar_r = Rect::new(ix + inset, bar_y, iw - inset, bar_h);
-        surface.rect(bar_r.x, bar_r.y, bar_r.w, bar_r.h, theme.surface_alt.to_array(), 3.0);
+        surface.rect(bar_r.x, bar_r.y, bar_r.w, bar_r.h, [133. / 255., 129. / 255., 122. / 255., 0.85], 0.0);
         if has_dur {
             let frac = (radio.track_time_s / radio.track_duration_s).clamp(0.0, 1.0);
-            let fill_w = (bar_r.w * frac).max(if frac > 0.005 { 4.0 } else { 0.0 });
+            let fill_w = (bar_r.w * frac).max(if frac > 0.005 { 3.0 } else { 0.0 });
             if fill_w > 0.0 {
                 let fill_col = if radio.paused {
                     theme.text_muted.to_array()
                 } else {
-                    theme.accent.to_array()
+                    crate::ui_kit::BONE.to_array()
                 };
-                surface.rect(bar_r.x, bar_r.y, fill_w, bar_r.h, fill_col, 3.0);
+                surface.rect(bar_r.x, bar_r.y, fill_w, bar_r.h, fill_col, 0.0);
             }
             if interactive {
                 let seek_hit = Rect::new(bar_r.x - 4.0, bar_r.y - 8.0, bar_r.w + 8.0, 22.0);

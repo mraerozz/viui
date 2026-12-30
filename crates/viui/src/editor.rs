@@ -85,10 +85,10 @@ impl Default for HudThemeEditor {
             tab: EditorTab::Layout,
             selected_elem: 0,
             drag: DragMode::None,
-            dock_pos: [24.0, 56.0],
+            dock_pos: [368.0, 32.0],
             pack_page: 0,
             export_counter: 1,
-            status_line: "Drag HUD boxes on screen or edit theme tokens live.".into(),
+            status_line: "Drag boxes or edit tokens live.".into(),
         }
     }
 }
@@ -142,7 +142,7 @@ impl HudThemeEditor {
 
         // Clamp dock inside screen.
         let dock_w = 348.0_f32;
-        let dock_h = 552.0_f32.min((sh - 24.0).max(400.0));
+        let dock_h = 528.0_f32.min((sh - 24.0).max(400.0));
         self.dock_pos[0] = self.dock_pos[0].clamp(12.0, (sw - dock_w - 12.0).max(12.0));
         self.dock_pos[1] = self.dock_pos[1].clamp(12.0, (sh - dock_h - 12.0).max(12.0));
         let dock_rect = Rect::new(self.dock_pos[0], self.dock_pos[1], dock_w, dock_h);
@@ -195,10 +195,31 @@ impl HudThemeEditor {
             _ => {}
         }
 
-        // Draw HUD gizmos & check for click-to-drag/resize (only when cursor is outside the dock).
+        let mut draw_order: Vec<(usize, Rect, Rect, bool, bool, bool)> = Vec::with_capacity(elem_count);
         for idx in 0..elem_count {
             let elem = &packs.active_pack().layout.elements[idx];
-            let rect = editor_gizmo_rect(elem, live_minimap_rect, sw, sh);
+            let rect = if elem.is_vital()
+                && theme.corner_radius <= 2.0
+                && !elem.is_modified()
+                && elem.editor_box[3] < 0.015
+                && sh >= 600.0
+            {
+                let slot = match elem.id.as_str() {
+                    "hud_health" => 0,
+                    "hud_armor" => 1,
+                    "hud_focus" => 2,
+                    "hud_stamina" => 3,
+                    _ => 0,
+                };
+                Rect::new(
+                    0.022 * sw,
+                    (0.638 + slot as f32 * 0.020) * sh,
+                    0.188 * sw,
+                    (0.018 * sh).max(13.0),
+                )
+            } else {
+                editor_gizmo_rect(elem, live_minimap_rect, sw, sh)
+            };
             let handle_h = rect.h.min(18.0);
             let handle = Rect::new(rect.x + rect.w - 18.0, rect.y + rect.h - handle_h, 18.0, handle_h);
             let is_sel = idx == self.selected_elem;
@@ -230,8 +251,39 @@ impl HudThemeEditor {
                 e.scale = (e.scale + step).clamp(0.45, 2.0);
                 out.pack_changed = true;
             }
-            let elem = &packs.active_pack().layout.elements[idx];
+            draw_order.push((idx, rect, handle, is_sel, hovered_box, hovered_handle));
+        }
+        for item in &mut draw_order {
+            item.3 = item.0 == self.selected_elem;
+        }
+        draw_order.sort_by_key(|item| item.3);
 
+        let rects_overlap = |a: Rect, b: Rect| -> bool {
+            a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+        };
+        let short_gizmo_label = |id: &str, fallback: &str| -> String {
+            match id {
+                "minimap" => "Minimap",
+                "hud" => "HUD Layer",
+                "hud_wanted" => "Wanted",
+                "hud_help_tips" => "Help Tips",
+                "hud_money" => "Wallet & Bank",
+                "hud_weapon" => "Weapon & Ammo",
+                "hud_prompts" => "Prompts",
+                "hud_calls" => "Calls",
+                "hud_sms" => "SMS & Feed",
+                "vehicle_panel" => "Vehicle Panel",
+                "radio_panel" => "Radio Tuner",
+                "weapon_panel" => "Weapon Hotbar",
+                _ => fallback,
+            }
+            .to_owned()
+        };
+        let mut placed_labels: Vec<Rect> = vec![dock_rect];
+        let gr = theme.corner_radius.min(3.0);
+
+        for (idx, rect, handle, is_sel, hovered_box, hovered_handle) in draw_order {
+            let elem = &packs.active_pack().layout.elements[idx];
             let fill = if !elem.visible {
                 theme.danger.with_alpha(0.14)
             } else if is_sel {
@@ -239,78 +291,135 @@ impl HudThemeEditor {
             } else if hovered_box {
                 theme.accent.with_alpha(0.12)
             } else {
-                theme.surface_bg.with_alpha(0.45)
+                theme.surface_bg.with_alpha(0.22)
             };
             let border = if !elem.visible {
                 theme.danger
-            } else if is_sel || hovered_box {
+            } else if is_sel {
+                crate::ui_kit::BONE
+            } else if hovered_box {
                 theme.accent
             } else {
-                theme.surface_border
+                theme.surface_border.with_alpha(0.55)
             };
 
-            surface.rect(rect.x, rect.y, rect.w, rect.h, fill.to_array(), 8.0);
-            surface.outline(
-                rect.x,
-                rect.y,
-                rect.w,
-                rect.h,
-                border.to_array(),
-                8.0,
-                if is_sel { 2.2 } else { 1.2 },
-            );
+            if !elem.is_vital() || is_sel || hovered_box || hovered_handle || !elem.visible {
+                surface.rect(rect.x, rect.y, rect.w, rect.h, fill.to_array(), gr);
+                surface.outline(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    border.to_array(),
+                    gr,
+                    if is_sel { 2.0 } else { 1.0 },
+                );
+            }
 
             if elem.is_vital() {
-                let size = (rect.h / 20.0).min(0.76).min((rect.w - 24.0) / 120.0);
-                surface.rect(
-                    rect.x, rect.y, 8.0 + 120.0 * size, rect.h,
-                    theme.surface_bg.with_alpha(0.96).to_array(), 2.0,
-                );
-                surface.text(
-                    rect.x + 4.0,
-                    rect.y + (rect.h - 18.0 * size) * 0.5,
-                    &elem.label,
-                    size,
-                    theme.text_primary.to_array(),
-                    0,
-                );
-            } else {
-                let badge = if elem.visible {
-                    format!(
+                if is_sel {
+                    let badge = format!(
                         "{}  ({:.0}% | {:+.0}%, {:+.0}%)",
                         elem.label,
                         elem.scale * 100.0,
                         elem.offset_x * 100.0,
                         elem.offset_y * 100.0
-                    )
-                } else {
-                    format!("{}  [HIDDEN]", elem.label)
-                };
-                surface.rect(
-                    rect.x + 8.0,
-                    rect.y + 8.0,
-                    (rect.w - 16.0).max(40.0),
-                    24.0,
-                    theme.surface_bg.with_alpha(0.88).to_array(),
-                    5.0,
+                    );
+                    let meas_w = surface
+                        .measure(&badge, crate::ui_kit::body_scale(surface, 12.0))
+                        .0;
+                    let badge_w = (meas_w + 16.0).min(sw - 16.0);
+                    let badge_h = 22.0;
+                    let br = Rect::new(rect.x + rect.w + 6.0, rect.y - 4.0, badge_w, badge_h);
+                    surface.rect(br.x, br.y, br.w, br.h, theme.surface_bg.with_alpha(0.95).to_array(), gr);
+                    surface.outline(br.x, br.y, br.w, br.h, crate::ui_kit::BONE.to_array(), gr, 1.0);
+                    crate::ui_kit::body(
+                        surface,
+                        Rect::new(br.x + 8.0, br.y, (br.w - 16.0).max(0.0), br.h),
+                        &badge,
+                        12.0,
+                        crate::ui_kit::BONE,
+                        0,
+                    );
+                }
+            } else if is_sel {
+                let badge = format!(
+                    "{}  ({:.0}% | {:+.0}%, {:+.0}%)",
+                    elem.label,
+                    elem.scale * 100.0,
+                    elem.offset_x * 100.0,
+                    elem.offset_y * 100.0
                 );
-                surface.text(
-                    rect.x + 14.0,
-                    rect.y + 13.0,
+                let meas_w = surface
+                    .measure(&badge, crate::ui_kit::body_scale(surface, 12.0))
+                    .0;
+                let badge_w = (meas_w + 16.0).min(sw - 16.0);
+                let badge_h = 22.0;
+                let bx = (rect.x + 4.0).clamp(8.0, (sw - badge_w - 8.0).max(8.0));
+                let by = if rect.y + badge_h + 24.0 <= sh {
+                    rect.y + 4.0
+                } else {
+                    (rect.y - badge_h - 4.0).max(8.0)
+                };
+                let br = Rect::new(bx, by, badge_w, badge_h);
+                surface.rect(br.x, br.y, br.w, br.h, theme.surface_bg.with_alpha(0.95).to_array(), gr);
+                surface.outline(br.x, br.y, br.w, br.h, crate::ui_kit::BONE.to_array(), gr, 1.0);
+                crate::ui_kit::body(
+                    surface,
+                    Rect::new(br.x + 8.0, br.y, (br.w - 16.0).max(0.0), br.h),
                     &badge,
-                    0.76,
-                    theme.text_primary.to_array(),
+                    12.0,
+                    crate::ui_kit::BONE,
                     0,
                 );
+                placed_labels.push(br);
+            } else {
+                let mut text = short_gizmo_label(&elem.id, &elem.label);
+                if !elem.visible {
+                    text.push_str(" [OFF]");
+                }
+                let meas_w = surface
+                    .measure(&text, crate::ui_kit::body_scale(surface, 12.0))
+                    .0;
+                let badge_w = (meas_w + 14.0).min((rect.w - 8.0).max(32.0));
+                let badge_h = 20.0_f32.min((rect.h - 4.0).max(16.0));
+                let candidates = [
+                    Rect::new(rect.x + 4.0, rect.y + 4.0, badge_w, badge_h),
+                    Rect::new(rect.x + rect.w - badge_w - 4.0, rect.y + 4.0, badge_w, badge_h),
+                    Rect::new(rect.x + 4.0, rect.y + rect.h - badge_h - 4.0, badge_w, badge_h),
+                    Rect::new(rect.x + 4.0, (rect.y + 28.0).min(rect.y + rect.h - badge_h - 2.0), badge_w, badge_h),
+                ];
+                let chosen = candidates
+                    .into_iter()
+                    .find(|&cand| !placed_labels.iter().any(|&p| rects_overlap(cand, p)))
+                    .unwrap_or(candidates[0]);
+                surface.rect(
+                    chosen.x,
+                    chosen.y,
+                    chosen.w,
+                    chosen.h,
+                    theme.surface_bg.with_alpha(0.88).to_array(),
+                    gr,
+                );
+                crate::ui_kit::body(
+                    surface,
+                    Rect::new(chosen.x + 7.0, chosen.y, (chosen.w - 14.0).max(0.0), chosen.h),
+                    &text,
+                    12.0,
+                    theme.text_primary,
+                    0,
+                );
+                placed_labels.push(chosen);
             }
 
-            // Resize handle at bottom-right corner.
-            let h_col = if hovered_handle || matches!(self.drag, DragMode::ResizeElement(i) if i == idx) {
-                theme.accent
-            } else {
-                theme.text_muted
-            };
-            surface.rect(handle.x, handle.y, handle.w, handle.h, h_col.with_alpha(0.85).to_array(), 4.0);
+            if is_sel || hovered_box || hovered_handle {
+                let h_col = if hovered_handle || matches!(self.drag, DragMode::ResizeElement(i) if i == idx) {
+                    crate::ui_kit::BONE
+                } else {
+                    theme.text_muted
+                };
+                surface.rect(handle.x, handle.y, handle.w, handle.h, h_col.with_alpha(0.90).to_array(), 0.0);
+            }
         }
 
         // 3. Draw Inspector Dock.
@@ -347,7 +456,29 @@ impl HudThemeEditor {
         {
             let r = Rect::new(content_x + i as f32 * (tab_w + 6.0), tab_y, tab_w, 28.0);
             let hov = r.contains(pointer.x, pointer.y);
-            draw_button(surface, r, label, self.tab == tab, hov, true, &theme);
+            let active = self.tab == tab;
+            if active {
+                surface.rect(r.x, r.y, r.w, r.h, crate::ui_kit::BONE.to_array(), 0.0);
+                surface.rect(r.x, r.y + r.h - 2.0, r.w, 2.0, theme.accent.to_array(), 0.0);
+            } else {
+                surface.rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    if hov { crate::ui_kit::wash(&theme) } else { theme.surface_alt.with_alpha(0.6) }.to_array(),
+                    0.0,
+                );
+                surface.outline(r.x, r.y, r.w, r.h, theme.surface_border.to_array(), 0.0, 1.0);
+            }
+            crate::ui_kit::body(
+                surface,
+                r,
+                label,
+                13.0,
+                if active { theme.surface_bg } else { theme.text_primary },
+                1,
+            );
             if pointer.left_pressed && hov {
                 self.tab = tab;
             }
@@ -435,7 +566,7 @@ impl HudThemeEditor {
             true,
             &theme,
         );
-        draw_button(surface, close_btn, "Close [Shift+F8]", false, close_hov, true, &theme);
+        draw_button(surface, close_btn, "Close", false, close_hov, true, &theme);
 
         if pointer.left_pressed {
             if veh_hov {
@@ -457,12 +588,12 @@ impl HudThemeEditor {
         }
 
         // Status line at very bottom of dock.
-        surface.text(
-            content_x,
-            dock_rect.y + dock_rect.h - 26.0,
+        crate::ui_kit::body(
+            surface,
+            Rect::new(content_x, dock_rect.y + dock_rect.h - 28.0, content_w, 20.0),
             &self.status_line,
-            0.72,
-            theme.text_muted.to_array(),
+            12.0,
+            theme.text_muted,
             0,
         );
 
@@ -501,15 +632,9 @@ impl HudThemeEditor {
         let next_r = Rect::new(x + w - 36.0, y, 36.0, 28.0);
         let mid_r = Rect::new(x + 42.0, y, w - 84.0, 28.0);
         draw_button(surface, prev_r, "<", false, prev_r.contains(pointer.x, pointer.y), count > 1, theme);
-        surface.rect(mid_r.x, mid_r.y, mid_r.w, mid_r.h, theme.surface_alt.to_array(), 6.0);
-        surface.text(
-            mid_r.x + mid_r.w * 0.5,
-            mid_r.y + 7.0,
-            &elem.label,
-            0.82,
-            theme.text_primary.to_array(),
-            1,
-        );
+        surface.rect(mid_r.x, mid_r.y, mid_r.w, mid_r.h, theme.surface_alt.to_array(), theme.corner_radius.min(2.0));
+        surface.outline(mid_r.x, mid_r.y, mid_r.w, mid_r.h, theme.surface_border.to_array(), theme.corner_radius.min(2.0), 1.0);
+        crate::ui_kit::body(surface, mid_r, &elem.label, 13.0, theme.text_primary, 1);
         draw_button(surface, next_r, ">", false, next_r.contains(pointer.x, pointer.y), count > 1, theme);
         if pointer.left_pressed {
             if prev_r.contains(pointer.x, pointer.y) {
@@ -717,46 +842,32 @@ impl HudThemeEditor {
         }
 
         // Keep the optional readout clear of the fixed footer on short surfaces.
+        let _ = discovered_movies;
         if y + 18.0 > body_bottom {
             return;
         }
-        surface.text(
-            x,
-            y,
+        crate::ui_kit::body(
+            surface,
+            Rect::new(x, y, w, 18.0),
             &format!(
                 "Offset X: {:+.1}%   Offset Y: {:+.1}%",
                 elem.offset_x * 100.0,
                 elem.offset_y * 100.0
             ),
-            0.78,
-            theme.text_muted.to_array(),
+            12.5,
+            theme.text_muted,
             0,
         );
         y += 22.0;
         if y + 18.0 > body_bottom {
             return;
         }
-        let movie_summary = if discovered_movies.is_empty() {
-            "Scaleform movies: waiting for game frame...".to_owned()
-        } else {
-            let list: Vec<String> = discovered_movies
-                .iter()
-                .take(4)
-                .map(|h| format!("{h:#010x}"))
-                .collect();
-            format!("Live movies ({}): {}", discovered_movies.len(), list.join(", "))
-        };
-        surface.text(x, y, &movie_summary, 0.72, theme.text_muted.to_array(), 0);
-        y += 24.0;
-        if y + 18.0 > body_bottom {
-            return;
-        }
-        surface.text(
-            x,
-            y,
-            "Tip: Drag any box on screen; drag bottom-right corner to resize.",
-            0.72,
-            theme.text_muted.to_array(),
+        crate::ui_kit::body(
+            surface,
+            Rect::new(x, y, w, 18.0),
+            "Drag to move; corner to resize.",
+            12.5,
+            theme.text_muted,
             0,
         );
     }

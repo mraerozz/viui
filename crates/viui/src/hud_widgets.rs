@@ -128,7 +128,7 @@ pub fn draw_minimap_frame(surface: &Overlay, rect: Rect, theme: &ResolvedTheme, 
     match cfg.style {
         MinimapFrameStyle::None => {}
         MinimapFrameStyle::Clean => {
-            stroke(-1.0, ColorRgba::new(0.0, 0.0, 0.0, 0.5), 1.0);
+            stroke(-1.0, ColorRgba::new(0.0, 0.0, 0.0, 0.72), 1.0);
             stroke(0.0, border, t);
         }
         MinimapFrameStyle::Brackets => {
@@ -278,9 +278,29 @@ impl ModularHud {
         let show_wanted = theme.wanted_style.is_custom()
             && (editor_preview || data.wanted_level > 0 || data.wanted_witnesses);
 
-        for bar in vital_bars(data, theme, self.mode, editor_preview) {
+        for (row_idx, bar) in vital_bars(data, theme, self.mode, editor_preview).enumerate() {
             if let Some(elem) = layout.find(bar.id).filter(|elem| elem.visible) {
-                let rect = Rect::from_array(elem.screen_rect_px(sw, sh));
+                let rect = if theme.corner_radius <= 2.0
+                    && !elem.is_modified()
+                    && elem.editor_box[3] < 0.015
+                    && sh >= 600.0
+                {
+                    let slot = match bar.id {
+                        "hud_health" => 0,
+                        "hud_armor" => 1,
+                        "hud_focus" => 2,
+                        "hud_stamina" => 3,
+                        _ => row_idx,
+                    };
+                    Rect::new(
+                        0.022 * sw,
+                        (0.638 + slot as f32 * 0.020) * sh,
+                        0.188 * sw,
+                        (0.018 * sh).max(13.0),
+                    )
+                } else {
+                    Rect::from_array(elem.screen_rect_px(sw, sh))
+                };
                 let show_bg = elem.effective_background(theme.hud_widget_backgrounds);
                 draw_vital_bar(surface, rect, theme, bar, show_bg);
             }
@@ -346,14 +366,25 @@ fn vital_bars(
     };
     let foc_ratio = (data.focus_meter / 100.0).clamp(0.0, 1.0);
 
+    let editorial = theme.corner_radius <= 2.0;
     let hp_col = if hp_ratio < 0.25 {
         theme.danger.to_array()
+    } else if editorial {
+        theme.success.to_array()
     } else {
         [0.18, 0.88, 0.54, 0.96]
     };
-    let arm_col = [0.24, 0.72, 1.0, 0.96];
-    let stm_col = [0.46, 0.92, 0.96, 0.95];
-    let foc_col = if data.focus_active {
+    let arm_col = if editorial {
+        [0.49, 0.69, 0.84, 0.96]
+    } else {
+        [0.24, 0.72, 1.0, 0.96]
+    };
+    let stm_col = if editorial {
+        crate::ui_kit::BONE.to_array()
+    } else {
+        [0.46, 0.92, 0.96, 0.95]
+    };
+    let foc_col = if data.focus_active || editorial {
         theme.accent.to_array()
     } else {
         [1.0, 0.74, 0.24, 0.95]
@@ -378,37 +409,76 @@ fn draw_vital_bar(
     bar: VitalBar,
     show_bg: bool,
 ) {
+    let editorial = theme.corner_radius <= 2.0;
+    let r = if editorial {
+        1.0
+    } else {
+        (theme.corner_radius * 0.7).min(12.0).min(rect.h * 0.5)
+    };
     if show_bg {
-        let r = (theme.corner_radius * 0.7).clamp(5.0, 12.0).min(rect.h * 0.5);
         let border = if bar.highlighted { theme.accent } else { theme.surface_border.with_alpha(0.85) };
-        surface.rect(rect.x, rect.y, rect.w, rect.h, theme.surface_bg.with_alpha(0.84).to_array(), r);
+        surface.rect(rect.x, rect.y, rect.w, rect.h, theme.surface_bg.with_alpha(0.90).to_array(), r);
         surface.outline(
             rect.x, rect.y, rect.w, rect.h, border.to_array(), r,
             if bar.highlighted { 1.6 } else { 1.0 },
         );
+    } else if editorial {
+        // Continuous matte scrim backing keeps labels and fills legible on both bright and dark scenes.
+        surface.rect(rect.x, rect.y, rect.w, rect.h, [14. / 255., 14. / 255., 13. / 255., 0.90], 1.0);
+        surface.outline(rect.x, rect.y, rect.w, rect.h, [0.0, 0.0, 0.0, 0.92], 1.0, 1.0);
     }
 
     let size = (rect.h / 20.0).min(0.78).min(rect.w / 110.0);
-    let pad = 10.0 * size;
-    let text_y = rect.y + (rect.h - 18.0 * size) * 0.5;
+    let pad = if editorial { 6.0 } else { 10.0 * size };
     let x = rect.x + pad;
-    let bar_x = x + 48.0 * size;
-    let w = rect.w - pad * 2.0 - 48.0 * size;
-    let h = rect.h * 0.60;
+    let label_w = if editorial { 44.0 } else { (44.0 * size).max(34.0) };
+    let bar_x = x + label_w;
+    let w = (rect.w - pad * 2.0 - label_w).max(16.0);
+    let h = if editorial { (rect.h - 5.0).max(7.0) } else { (rect.h * 0.58).max(5.0) };
     let y = rect.y + (rect.h - h) * 0.5;
+    let bar_r = if editorial { 1.0 } else { h * 0.45 };
     let (label, track) = if show_bg {
         (theme.text_muted, theme.surface_alt.with_alpha(0.92).to_array())
+    } else if editorial {
+        (crate::ui_kit::BONE, [34. / 255., 33. / 255., 31. / 255., 1.0])
     } else {
-        surface.text(x + size, text_y + size, bar.tag, size, [0.0, 0.0, 0.0, 0.85], 0);
-        (theme.text_primary.with_alpha(0.92), [0.03, 0.05, 0.09, 0.62])
+        (theme.text_primary.with_alpha(0.94), [0.05, 0.05, 0.05, 0.68])
     };
-    surface.text(x, text_y, bar.tag, size, label.to_array(), 0);
-    surface.rect(bar_x, y, w, h, track, h * 0.45);
+    if editorial {
+        crate::ui_kit::body(
+            surface,
+            Rect::new(x, rect.y, (label_w - 4.0).max(12.0), rect.h),
+            bar.tag,
+            12.0,
+            label,
+            0,
+        );
+    } else {
+        let text_y = rect.y + (rect.h - 18.0 * size) * 0.5;
+        if !show_bg {
+            surface.text(x + size, text_y + size, bar.tag, size, [0.0, 0.0, 0.0, 0.85], 0);
+        }
+        surface.text(x, text_y, bar.tag, size, label.to_array(), 0);
+    }
+    surface.rect(bar_x, y, w, h, track, bar_r);
     if !show_bg {
-        surface.outline(bar_x, y, w, h, [0.0, 0.0, 0.0, 0.72], h * 0.45, 1.0);
+        let outline_col = if editorial {
+            // #8E8A82 gives 5.66:1 vs #0E0E0D backing and 4.70:1 vs #22211F track.
+            [142. / 255., 138. / 255., 130. / 255., 1.0]
+        } else {
+            [0.0, 0.0, 0.0, 0.95]
+        };
+        surface.outline(bar_x, y, w, h, outline_col, bar_r, 1.0);
     }
     if bar.ratio > 0.0 {
-        surface.rect(bar_x, y, w * bar.ratio, h, bar.color, h * 0.45);
+        if editorial && !show_bg {
+            let fw = ((w - 2.0) * bar.ratio).max(0.0);
+            if fw > 0.0 {
+                surface.rect(bar_x + 1.0, y + 1.0, fw, (h - 2.0).max(2.0), bar.color, 0.0);
+            }
+        } else {
+            surface.rect(bar_x, y, w * bar.ratio, h, bar.color, bar_r);
+        }
     }
 }
 
@@ -420,14 +490,15 @@ fn draw_money_widget(
     hud: &HudTelemetrySnapshot,
     show_bg: bool,
 ) {
-    let r = (theme.corner_radius * 0.7).clamp(5.0, 12.0);
+    let editorial = theme.corner_radius <= 2.0;
+    let r = (theme.corner_radius * 0.7).min(12.0);
     if show_bg {
         surface.rect(
             rect.x,
             rect.y,
             rect.w,
             rect.h,
-            theme.surface_bg.with_alpha(0.84).to_array(),
+            theme.surface_bg.with_alpha(0.88).to_array(),
             r,
         );
         surface.outline(
@@ -440,31 +511,31 @@ fn draw_money_widget(
             1.0,
         );
         surface.rect(
-            rect.x + 2.0,
+            rect.x,
             rect.y + 8.0,
             3.0,
             (rect.h - 16.0).max(8.0),
-            [0.18, 0.88, 0.54, 0.96],
-            1.5,
+            if editorial { theme.success.to_array() } else { [0.18, 0.88, 0.54, 0.96] },
+            0.0,
         );
     }
 
     let cash_str = format!("CASH  {}", format_dollars(hud.cash));
-    let shadow = ColorRgba::new(0.0, 0.0, 0.0, 0.80);
+    let shadow = ColorRgba::new(0.0, 0.0, 0.0, 0.84);
+    let draw_title = |ov: &Overlay, fonts: &mut CustomFontCache, x: f32, y: f32, text: &str, h_sz: f32, c: ColorRgba| {
+        if editorial {
+            crate::ui_kit::display(ov, fonts, Rect::new(x, y, rect.w - 24.0, h_sz + 4.0), text, h_sz + 3.0, c, 0);
+        } else {
+            fonts.draw_heading(ov, x, y, text, h_sz, c);
+        }
+    };
     if hud.bank > 0 {
         let bank_str = format!("BUCKME  {}", format_dollars(hud.bank));
         let h_sz = (rect.h * 0.30).clamp(12.0, 18.0);
         if !show_bg {
-            fonts.draw_heading(surface, rect.x + 13.5, rect.y + rect.h * 0.14 + 1.5, &bank_str, h_sz, shadow);
+            draw_title(surface, fonts, rect.x + 13.5, rect.y + rect.h * 0.14 + 1.5, &bank_str, h_sz, shadow);
         }
-        fonts.draw_heading(
-            surface,
-            rect.x + 12.0,
-            rect.y + rect.h * 0.14,
-            &bank_str,
-            h_sz,
-            theme.text_primary,
-        );
+        draw_title(surface, fonts, rect.x + 12.0, rect.y + rect.h * 0.14, &bank_str, h_sz, theme.text_primary);
         if !show_bg {
             surface.text(rect.x + 13.5, rect.y + rect.h * 0.58 + 1.5, &cash_str, 0.64, shadow.to_array(), 0);
         }
@@ -475,6 +546,8 @@ fn draw_money_widget(
             0.64,
             if show_bg {
                 theme.text_muted.to_array()
+            } else if editorial {
+                crate::ui_kit::BONE.to_array()
             } else {
                 [0.86, 0.96, 0.90, 0.96]
             },
@@ -483,23 +556,9 @@ fn draw_money_widget(
     } else {
         let h_sz = (rect.h * 0.34).clamp(13.0, 20.0);
         if !show_bg {
-            fonts.draw_heading(
-                surface,
-                rect.x + 13.5,
-                rect.y + (rect.h - 18.0) * 0.5 + 1.5,
-                &cash_str,
-                h_sz,
-                shadow,
-            );
+            draw_title(surface, fonts, rect.x + 13.5, rect.y + (rect.h - 18.0) * 0.5 + 1.5, &cash_str, h_sz, shadow);
         }
-        fonts.draw_heading(
-            surface,
-            rect.x + 12.0,
-            rect.y + (rect.h - 18.0) * 0.5,
-            &cash_str,
-            h_sz,
-            theme.text_primary,
-        );
+        draw_title(surface, fonts, rect.x + 12.0, rect.y + (rect.h - 18.0) * 0.5, &cash_str, h_sz, theme.text_primary);
     }
 }
 
@@ -511,14 +570,15 @@ fn draw_weapon_widget(
     hud: &HudTelemetrySnapshot,
     show_bg: bool,
 ) {
-    let r = (theme.corner_radius * 0.7).clamp(5.0, 12.0);
+    let editorial = theme.corner_radius <= 2.0;
+    let r = (theme.corner_radius * 0.7).min(12.0);
     if show_bg {
         surface.rect(
             rect.x,
             rect.y,
             rect.w,
             rect.h,
-            theme.surface_bg.with_alpha(0.84).to_array(),
+            theme.surface_bg.with_alpha(0.88).to_array(),
             r,
         );
         surface.outline(
@@ -531,12 +591,12 @@ fn draw_weapon_widget(
             1.0,
         );
         surface.rect(
-            rect.x + 2.0,
+            rect.x,
             rect.y + 8.0,
             3.0,
             (rect.h - 16.0).max(8.0),
             theme.accent.to_array(),
-            1.5,
+            0.0,
         );
     }
 
@@ -545,19 +605,26 @@ fn draw_weapon_widget(
     } else {
         hud.active_weapon_name.as_str()
     };
-    let shadow = ColorRgba::new(0.0, 0.0, 0.0, 0.80);
+    let shadow = ColorRgba::new(0.0, 0.0, 0.0, 0.84);
     let h_sz = (rect.h * 0.28).clamp(13.0, 20.0);
-    if !show_bg {
-        fonts.draw_heading(surface, rect.x + 13.5, rect.y + rect.h * 0.14 + 1.5, title, h_sz, shadow);
+    if editorial {
+        if !show_bg {
+            crate::ui_kit::display(surface, fonts, Rect::new(rect.x + 13.5, rect.y + rect.h * 0.12 + 1.5, rect.w - 24.0, h_sz + 6.0), title, h_sz + 4.0, shadow, 0);
+        }
+        crate::ui_kit::display(surface, fonts, Rect::new(rect.x + 12.0, rect.y + rect.h * 0.12, rect.w - 24.0, h_sz + 6.0), title, h_sz + 4.0, theme.text_primary, 0);
+    } else {
+        if !show_bg {
+            fonts.draw_heading(surface, rect.x + 13.5, rect.y + rect.h * 0.14 + 1.5, title, h_sz, shadow);
+        }
+        fonts.draw_heading(
+            surface,
+            rect.x + 12.0,
+            rect.y + rect.h * 0.14,
+            title,
+            h_sz,
+            theme.text_primary,
+        );
     }
-    fonts.draw_heading(
-        surface,
-        rect.x + 12.0,
-        rect.y + rect.h * 0.14,
-        title,
-        h_sz,
-        theme.text_primary,
-    );
 
     let ammo_line = if hud.active_weapon_unarmed {
         "UNARMED".to_owned()
@@ -594,7 +661,7 @@ fn draw_wanted_widget(
     show_bg: bool,
     wanted_icon_path: Option<&str>,
 ) {
-    let r = (theme.corner_radius * 0.7).clamp(5.0, 12.0);
+    let r = (theme.corner_radius * 0.7).min(12.0);
     if show_bg {
         surface.rect(
             rect.x,
@@ -917,8 +984,9 @@ pub fn render_prompts_bar(
         return;
     }
 
+    let editorial = theme.corner_radius <= 2.0;
     let shadow_col = [0.0, 0.0, 0.0, 0.84];
-    let r = (theme.corner_radius * 0.55).clamp(4.0, 10.0);
+    let r = (theme.corner_radius * 0.55).min(10.0);
     let mut pills = plan_prompt_pills(entries, rect, sw, sh, |text, scale| surface.measure(text, scale));
     if let Some(footer) = wheel_footer {
         clear_wheel_footer(&mut pills, footer, sh);
@@ -943,7 +1011,7 @@ pub fn render_prompts_bar(
                 py,
                 pill_w,
                 pill_h,
-                theme.surface_bg.with_alpha(0.86).to_array(),
+                theme.surface_bg.with_alpha(0.88).to_array(),
                 r,
             );
             surface.outline(
@@ -968,31 +1036,37 @@ pub fn render_prompts_bar(
         for (k, badge_w, kh) in pill.badges {
             let badge_h = (pill_h - 8.0 * s).max(20.0);
             let by = py + (pill_h - badge_h) * 0.5;
-            surface.rect(
-                kx,
-                by,
-                badge_w,
-                badge_h,
-                theme.surface_alt.with_alpha(0.95).to_array(),
-                4.0,
-            );
-            surface.outline(
-                kx,
-                by,
-                badge_w,
-                badge_h,
-                theme.accent.with_alpha(0.85).to_array(),
-                4.0,
-                1.0,
-            );
-            surface.text(
-                kx + badge_w * 0.5,
-                by + (badge_h - kh.max(12.0 * s)) * 0.5,
-                k,
-                key_scale,
-                theme.accent.to_array(),
-                1,
-            );
+            if editorial {
+                surface.rect(kx, by, badge_w, badge_h, [17. / 255., 17. / 255., 16. / 255., 0.88], 1.0);
+                surface.outline(kx, by, badge_w, badge_h, theme.text_muted.with_alpha(0.62).to_array(), 1.0, 1.0);
+                surface.text(kx + badge_w * 0.5, by + (badge_h - kh.max(12.0 * s)) * 0.5, k, key_scale, crate::ui_kit::BONE.to_array(), 1);
+            } else {
+                surface.rect(
+                    kx,
+                    by,
+                    badge_w,
+                    badge_h,
+                    theme.surface_alt.with_alpha(0.95).to_array(),
+                    4.0,
+                );
+                surface.outline(
+                    kx,
+                    by,
+                    badge_w,
+                    badge_h,
+                    theme.accent.with_alpha(0.85).to_array(),
+                    4.0,
+                    1.0,
+                );
+                surface.text(
+                    kx + badge_w * 0.5,
+                    by + (badge_h - kh.max(12.0 * s)) * 0.5,
+                    k,
+                    key_scale,
+                    theme.accent.to_array(),
+                    1,
+                );
+            }
             kx += badge_w + 5.0 * s;
         }
         surface.pop_clip();

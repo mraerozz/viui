@@ -403,27 +403,15 @@ pub fn draw_panel_shell_ex(
     show_bg: bool,
 ) {
     if show_bg {
-        let r = theme.corner_radius;
-        // Soft outer drop shadow.
+        let r = theme.corner_radius.min(4.0);
         surface.rect(
-            rect.x + 3.0,
-            rect.y + 5.0,
+            rect.x,
+            rect.y,
             rect.w,
             rect.h,
-            [0.0, 0.0, 0.0, 0.42],
-            r + 2.0,
+            theme.surface_bg.with_alpha(0.95).to_array(),
+            r,
         );
-        // Main panel card.
-        surface.rect(rect.x, rect.y, rect.w, rect.h, theme.surface_bg.to_array(), r);
-        // Subtle header gradient band.
-        let grad = [
-            theme.accent.with_alpha(0.22).to_array(),
-            theme.accent.with_alpha(0.04).to_array(),
-            [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0],
-        ];
-        surface.rect_gradient(rect.x + 1.0, rect.y + 1.0, (rect.w - 2.0).max(0.0), 48.0, &grad);
-        // Border.
         surface.outline(
             rect.x,
             rect.y,
@@ -431,62 +419,66 @@ pub fn draw_panel_shell_ex(
             rect.h,
             theme.surface_border.to_array(),
             r,
-            1.25,
+            1.0,
         );
     }
 
-    // Top accent bar.
-    surface.rect(
-        rect.x + 10.0,
-        rect.y + 1.0,
-        (rect.w - 20.0).max(0.0),
-        2.5,
-        theme.accent.to_array(),
-        1.2,
-    );
+    // Flush 2px top accent rule.
+    surface.rect(rect.x, rect.y, rect.w, 2.0, theme.accent.to_array(), 0.0);
 
+    let sub_w = if subtitle.is_empty() {
+        0.0
+    } else {
+        surface
+            .measure(subtitle, crate::ui_kit::body_scale(surface, 13.0))
+            .0
+            + 16.0
+    };
+    let title_w = (rect.w - 28.0 - sub_w).max(60.0);
     if !show_bg {
-        fonts.draw_heading(
+        crate::ui_kit::display(
             surface,
-            rect.x + 15.5,
-            rect.y + 12.5,
+            fonts,
+            Rect::new(rect.x + 15.0, rect.y + 8.0, title_w, 28.0),
             title,
-            18.0,
+            22.0,
             ColorRgba::new(0.0, 0.0, 0.0, 0.80),
+            0,
         );
     }
-    fonts.draw_heading(surface, rect.x + 14.0, rect.y + 11.0, title, 18.0, theme.text_primary);
+    crate::ui_kit::display(
+        surface,
+        fonts,
+        Rect::new(rect.x + 14.0, rect.y + 7.0, title_w, 28.0),
+        title,
+        22.0,
+        theme.text_primary,
+        0,
+    );
     if !subtitle.is_empty() {
         if !show_bg {
-            surface.text(
-                rect.x + rect.w - 12.5,
-                rect.y + 15.5,
+            crate::ui_kit::body(
+                surface,
+                Rect::new(rect.x + 15.0, rect.y + 9.0, rect.w - 28.0, 26.0),
                 subtitle,
-                0.78,
-                [0.0, 0.0, 0.0, 0.80],
+                13.0,
+                ColorRgba::new(0.0, 0.0, 0.0, 0.80),
                 2,
             );
         }
-        surface.text(
-            rect.x + rect.w - 14.0,
-            rect.y + 14.0,
+        crate::ui_kit::body(
+            surface,
+            Rect::new(rect.x + 14.0, rect.y + 8.0, rect.w - 28.0, 26.0),
             subtitle,
-            0.78,
-            theme.text_muted.to_array(),
+            13.0,
+            theme.text_muted,
             2,
         );
     }
-    surface.line(
-        rect.x + 12.0,
-        rect.y + 39.0,
-        rect.x + rect.w - 12.0,
-        rect.y + 39.0,
-        theme.surface_border.with_alpha(if show_bg { 0.75 } else { 0.45 }).to_array(),
-        1.0,
-    );
+    crate::ui_kit::draw_hairline(surface, rect.x + 12.0, rect.y + 39.0, (rect.w - 24.0).max(0.0), theme);
 }
 
-/// Draws a rounded interactive button with active/hover/disabled states.
+/// Draws a sharp interactive button with active/hover/disabled states.
 pub fn draw_button(
     surface: &Overlay,
     rect: Rect,
@@ -496,33 +488,35 @@ pub fn draw_button(
     enabled: bool,
     theme: &ResolvedTheme,
 ) {
-    let r = (theme.corner_radius * 0.65).clamp(4.0, 12.0);
+    let r = theme.corner_radius.min(6.0);
     let bg = if !enabled {
-        theme.surface_alt.with_alpha(0.35)
+        theme.surface_alt.with_alpha(0.30)
     } else if active {
         if hovered {
-            theme.accent.with_alpha(0.38)
+            theme.accent.with_alpha(0.30)
         } else {
-            theme.accent.with_alpha(0.24)
+            crate::ui_kit::ACTIVE_ROW
         }
     } else if hovered {
-        theme.accent_soft
+        crate::ui_kit::wash(theme)
     } else {
-        theme.surface_alt
+        theme.surface_alt.with_alpha(0.75)
     };
     let border = if !enabled {
         theme.surface_border.with_alpha(0.35)
-    } else if active || hovered {
+    } else if active {
         theme.accent
+    } else if hovered {
+        ColorRgba::new(133. / 255., 129. / 255., 122. / 255., 1.0)
     } else {
         theme.surface_border
     };
     let text_col = if !enabled {
-        theme.text_muted.with_alpha(0.55)
+        crate::ui_kit::disabled(theme)
     } else if active {
-        theme.text_primary
+        crate::ui_kit::BONE
     } else {
-        theme.text_primary.with_alpha(0.92)
+        theme.text_primary
     };
 
     surface.rect(rect.x, rect.y, rect.w, rect.h, bg.to_array(), r);
@@ -533,26 +527,20 @@ pub fn draw_button(
         rect.h,
         border.to_array(),
         r,
-        if active || hovered { 1.4 } else { 1.0 },
+        1.0,
     );
 
-    // Small status indicator pip on the left when active.
     if active && enabled {
-        surface.circle(
-            rect.x + 10.0,
-            rect.y + rect.h * 0.5,
-            3.5,
-            theme.accent.to_array(),
-            0.0,
-        );
+        surface.rect(rect.x, rect.y, 3.0, rect.h, crate::ui_kit::BONE.to_array(), 0.0);
     }
 
-    surface.text(
-        rect.x + rect.w * 0.5 + if active { 4.0 } else { 0.0 },
-        rect.y + rect.h * 0.5 - 7.5,
+    let pad = if active && enabled { 6.0 } else { 4.0 };
+    crate::ui_kit::body(
+        surface,
+        Rect::new(rect.x + pad, rect.y, (rect.w - pad - 4.0).max(0.0), rect.h),
         label,
-        0.84,
-        text_col.to_array(),
+        13.5,
+        text_col,
         1,
     );
 }
@@ -569,41 +557,44 @@ pub fn draw_slider(
     theme: &ResolvedTheme,
 ) {
     let t = norm.clamp(0.0, 1.0);
-    surface.text(
-        rect.x,
-        rect.y,
+    crate::ui_kit::body(
+        surface,
+        Rect::new(rect.x, rect.y - 1.0, rect.w * 0.65, 16.0),
         label,
-        0.80,
-        theme.text_muted.to_array(),
+        13.0,
+        theme.text_muted,
         0,
     );
-    surface.text(
-        rect.x + rect.w,
-        rect.y,
+    crate::ui_kit::body(
+        surface,
+        Rect::new(rect.x + rect.w * 0.65, rect.y - 1.0, rect.w * 0.35, 16.0),
         value_text,
-        0.80,
-        theme.text_primary.to_array(),
+        13.0,
+        theme.text_primary,
         2,
     );
 
     let track_y = rect.y + 18.0;
-    let track_h = 8.0;
+    let cy = track_y + 2.0;
+    let half = 1.5;
+    surface.rect(rect.x, cy - half - 1.0, rect.w, 2.0 * half + 2.0, [0.07, 0.07, 0.06, 1.0], 0.0);
     surface.rect(
         rect.x,
-        track_y,
+        cy - half,
         rect.w,
-        track_h,
-        theme.surface_alt.to_array(),
-        4.0,
+        2.0 * half,
+        [133. / 255., 129. / 255., 122. / 255., 1.0],
+        0.0,
     );
-    let fill_w = (rect.w * t).max(if t > 0.0 { 6.0 } else { 0.0 });
+    let fill_w = (rect.w * t).max(if t > 0.0 { 2.0 } else { 0.0 });
     if fill_w > 0.0 {
-        surface.rect(rect.x, track_y, fill_w, track_h, fill_color.to_array(), 4.0);
+        surface.rect(rect.x, cy - half, fill_w, 2.0 * half, fill_color.to_array(), 0.0);
     }
     let knob_x = rect.x + rect.w * t;
-    let knob_r = if hovered { 7.0 } else { 5.5 };
-    surface.circle(knob_x, track_y + track_h * 0.5, knob_r, theme.text_primary.to_array(), 0.0);
-    surface.circle(knob_x, track_y + track_h * 0.5, knob_r, fill_color.to_array(), 1.5);
+    let d = if hovered { 6.5 } else { 5.5 };
+    let thumb = crate::ui_kit::BONE.to_array();
+    surface.triangle(knob_x - d, cy, knob_x, cy - d, knob_x + d, cy, thumb);
+    surface.triangle(knob_x - d, cy, knob_x + d, cy, knob_x, cy + d, thumb);
 }
 
 /// Draws a color swatch square.

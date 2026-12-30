@@ -1084,7 +1084,7 @@ impl WeaponPanel {
         let count = weapons.weapons.len().min(9);
         let gap = 7.0;
         let card_w = (iw - gap * (count as f32 - 1.0)) / count as f32;
-        let r_corner = (theme.corner_radius * 0.65).clamp(4.0, 10.0);
+        let r_corner = (theme.corner_radius * 0.65).min(10.0);
 
         for (i, w) in weapons.weapons.iter().take(count).enumerate() {
             let cr = Rect::new(ix + i as f32 * (card_w + gap), cy, card_w, ch);
@@ -1092,14 +1092,16 @@ impl WeaponPanel {
             let equipped = w.hash == weapons.current_hash;
 
             let bg = if equipped {
-                theme.accent.with_alpha(0.26)
+                crate::ui_kit::ACTIVE_ROW
             } else if hovered {
-                theme.accent_soft
+                crate::ui_kit::wash(theme)
             } else {
-                theme.surface_alt
+                theme.surface_alt.with_alpha(0.82)
             };
-            let border = if equipped || hovered {
-                theme.accent
+            let border = if equipped {
+                crate::ui_kit::BONE
+            } else if hovered {
+                ColorRgba::new(133. / 255., 129. / 255., 122. / 255., 1.0)
             } else {
                 theme.surface_border
             };
@@ -1112,61 +1114,50 @@ impl WeaponPanel {
                 cr.h,
                 border.to_array(),
                 r_corner,
-                if equipped || hovered { 1.6 } else { 1.0 },
+                1.0,
             );
+            if equipped {
+                surface.rect(cr.x, cr.y, cr.w, 3.0, crate::ui_kit::BONE.to_array(), 0.0);
+            }
 
             let badge = format!("{i}");
-            surface.rect(
-                cr.x + 6.0,
-                cr.y + 6.0,
-                20.0,
-                18.0,
-                if equipped {
-                    theme.accent.to_array()
-                } else {
-                    theme.surface_bg.with_alpha(0.85).to_array()
-                },
-                4.0,
-            );
-            surface.text(
-                cr.x + 16.0,
-                cr.y + 8.0,
+            let badge_r = Rect::new(cr.x + 6.0, cr.y + 7.0, 20.0, 18.0);
+            if equipped {
+                surface.rect(badge_r.x, badge_r.y, badge_r.w, badge_r.h, crate::ui_kit::BONE.to_array(), 1.0);
+            } else {
+                surface.outline(badge_r.x, badge_r.y, badge_r.w, badge_r.h, theme.text_muted.with_alpha(0.58).to_array(), 1.0, 1.0);
+            }
+            crate::ui_kit::body(
+                surface,
+                badge_r,
                 &badge,
-                0.72,
-                if equipped {
-                    [0.04, 0.06, 0.10, 1.0]
-                } else {
-                    theme.text_muted.to_array()
-                },
+                12.0,
+                if equipped { theme.surface_bg } else { theme.text_muted },
                 1,
             );
 
-            surface.text(
-                cr.x + cr.w * 0.5,
-                cr.y + ch * 0.44 - 4.0,
+            crate::ui_kit::body(
+                surface,
+                Rect::new(cr.x + 4.0, cr.y + ch * 0.32, (cr.w - 8.0).max(0.0), 20.0),
                 &w.name,
-                0.76,
-                theme.text_primary.to_array(),
+                13.0,
+                if equipped { crate::ui_kit::BONE } else { theme.text_primary },
                 1,
             );
 
             let ammo_str = if w.is_unarmed {
                 "Holster".to_owned()
             } else if w.ammo >= 0 {
-                format!("Ammo: {}", w.ammo)
+                format!("{}", w.ammo)
             } else {
                 "Ready".to_owned()
             };
-            surface.text(
-                cr.x + cr.w * 0.5,
-                cr.y + ch - 20.0,
+            crate::ui_kit::body(
+                surface,
+                Rect::new(cr.x + 4.0, cr.y + ch - 21.0, (cr.w - 8.0).max(0.0), 18.0),
                 &ammo_str,
-                0.70,
-                if equipped {
-                    theme.accent.to_array()
-                } else {
-                    theme.text_muted.to_array()
-                },
+                12.0,
+                if equipped { theme.accent } else { theme.text_muted },
                 1,
             );
 

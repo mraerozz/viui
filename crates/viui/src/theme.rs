@@ -434,12 +434,13 @@ impl ThemePack {
             minimap_frame: MinimapFrameConfig {
                 style: MinimapFrameStyle::Clean,
                 thickness: 1.0,
-                padding: 2.0,
+                padding: 0.0,
                 corner_radius: 1.0,
                 corner_length: 12.0,
                 glow_strength: 0.0,
                 inner_vignette: 0.0,
                 accent_ticks: false,
+                border_color: Some("#F2EFE878".into()),
                 ..Default::default()
             },
             fwui_tint_enabled: false,
