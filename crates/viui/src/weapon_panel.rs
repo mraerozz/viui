@@ -1573,7 +1573,7 @@ impl WheelLayout {
             self.cy + a.sin() * self.inner,
             self.cx + a.cos() * self.outer,
             self.cy + a.sin() * self.outer,
-            BONE.with_alpha(51. / 255.).to_array(),
+            BONE.with_alpha(0.30).to_array(),
             1.,
         );
         if slot.selected {

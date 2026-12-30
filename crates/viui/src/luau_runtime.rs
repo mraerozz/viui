@@ -96,7 +96,7 @@ pub enum LuauAction {
     SettingsSelectTab(usize),
     SettingsBack,
     SettingsToggleStock,
-    SettingsRestoreDefaults,
+    SettingsRestoreFocused(Option<usize>),
     SettingsMutation(SettingsMutation),
 }
 
@@ -2636,13 +2636,20 @@ fn install_viui_api(lua: &Lua, state: Arc<ScopedDrawState>) -> mlua::Result<()> 
     }
     {
         let st = Arc::clone(&state);
-        actions.set(
-            "settings_restore_defaults",
-            lua.create_function(move |_, ()| {
-                st.push_action(LuauAction::SettingsRestoreDefaults);
-                Ok(())
-            })?,
-        )?;
+        let restore = lua.create_function(move |_, id: Option<usize>| {
+            let intended = match id {
+                Some(id) => {
+                    let Some((ptr, _, _)) = st.resolve_setting_ptr(id) else { return Ok(()); };
+                    Some(ptr)
+                }
+                None => None,
+            };
+            st.push_action(LuauAction::SettingsRestoreFocused(intended));
+            Ok(())
+        })?;
+        actions.set("settings_restore_focused", restore.clone())?;
+        // Legacy packs without an item handle can only request the actual native focus.
+        actions.set("settings_restore_defaults", restore)?;
     }
     {
         let st = Arc::clone(&state);
@@ -5357,6 +5364,9 @@ mod tests {
                 local it = ctx.settings.sections[1].items[1]
                 viui.actions.settings_set_bool(it.id, not it.value_bool)
                 viui.actions.settings_set_bool(999, true)
+                viui.actions.settings_restore_focused(it.id)
+                viui.actions.settings_restore_focused(999)
+                viui.actions.settings_restore_defaults()
                 return true
             end
         "#;
@@ -5375,6 +5385,7 @@ mod tests {
             sections: vec![crate::custom_settings::SettingsSectionInfo {
                 title: "HUD".into(),
                 items: vec![crate::custom_settings::SettingItemInfo {
+                    native: Default::default(),
                     ptr: 0x1234_5678,
                     action_hash: 0,
                     template_hash: 0,
@@ -5425,7 +5436,8 @@ mod tests {
             vec![LuauAction::SettingsMutation(SettingsMutation::SetBool {
                 ptr: 0x1234_5678,
                 value: true,
-            })]
+            }), LuauAction::SettingsRestoreFocused(Some(0x1234_5678)),
+                LuauAction::SettingsRestoreFocused(None)]
         );
     }
 

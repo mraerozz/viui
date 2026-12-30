@@ -2313,6 +2313,13 @@ pub struct PostFxCallRecord {
 static RECENT_POSTFX: Mutex<Vec<PostFxCallRecord>> = Mutex::new(Vec::new());
 
 static SETTINGS_VM_PTR: AtomicUsize = AtomicUsize::new(0);
+// A category rebuild changes the list but keeps the same editing session.
+static SETTINGS_PAGE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn settings_page_generation() -> u64 {
+    SETTINGS_PAGE_GENERATION.load(Ordering::Acquire)
+}
+
 // A repopulated tab can reuse every item address, even on the same VM.
 static SETTINGS_LIST_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -4845,6 +4852,7 @@ unsafe fn hk_page_attach_inner(page: usize) {
                 recompute_subpage_count(&pages);
             }
             if id == SETTINGS_PAGE_ID {
+                SETTINGS_PAGE_GENERATION.fetch_add(1, Ordering::AcqRel);
                 SETTINGS_LIST_GENERATION.fetch_add(1, Ordering::AcqRel);
                 SETTINGS_PAGE_PTR.store(page, Ordering::Release);
                 PENDING_SETTINGS_DIRTY.store(true, Ordering::Release);

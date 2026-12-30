@@ -51,7 +51,7 @@ use pengvin_mod::actions::{ActionId, KeyChord};
 use pengvin_mod::config::ConfigId;
 use pengvin_mod::events::EVENT_EXCLUDE_SELF;
 use pengvin_mod::input::{
-    MOD_SHIFT, PAD_B, Pad, VK_0, VK_9, VK_BACK, VK_DELETE, VK_DOWN, VK_E, VK_ESCAPE, VK_F, VK_F8, VK_F9, VK_F10,
+    BLOCK_KEYBOARD, MOD_ALT, MOD_CTRL, MOD_SHIFT, VK_SHIFT, VK_RSHIFT, PAD_B, Pad, VK_0, VK_9, VK_BACK, VK_DELETE, VK_DOWN, VK_E, VK_ESCAPE, VK_F, VK_F8, VK_F9, VK_F10,
     VK_LEFT, VK_LSHIFT, VK_Q, VK_R, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
 };
 use pengvin_mod::overlay::Overlay;
@@ -68,7 +68,7 @@ use custom_pengvin::CustomPengvinMenu;
 use custom_photo::{CustomPhotoMenu, PhotoUiAction};
 use custom_saveload::{CustomSaveLoadMenu, SaveLoadUiAction};
 use custom_settings::{
-    CustomSettingsMenu, SettingsMutation, apply_settings_mutation,
+    CustomSettingsMenu, SettingsMutation, MutationQueue, RevertStep, TextRequest,
     snapshot_settings_vm_with_labels,
 };
 use editor::{EditorTab, HudThemeEditor};
@@ -641,7 +641,8 @@ struct RuntimeState {
     photo_zone: Option<Rect>,
     last_photo_dispatch: String,
     pending_settings_tab: Option<usize>,
-    pending_settings_mutation: Option<SettingsMutation>,
+    pending_settings_mutation: MutationQueue,
+    settings_input: SettingsInput,
     pending_qs_focus_slot: Option<usize>,
     pending_qs_activation: Option<Request<WheelActivation>>,
     wheel_generation: u64,
@@ -672,12 +673,303 @@ struct RuntimeState {
 
 // Both built-in menus lend their snapshots to Luau. Invalidate their interaction
 // state together with the generation that authorized the queued native pointers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct TextOwner {
+    pengvin: bool,
+    generation: u64,
+    pack: u64,
+}
+
+#[derive(Default)]
+struct SettingsInput {
+    owner: Option<TextOwner>,
+    // Continue consuming repeats and the paired release after the editor closes.
+    consumed: [u64; 4],
+    // The host expires this block at the end of the first unrenewed tick.
+    unblocking: bool,
+}
+
+trait TextHost {
+    fn focus(&self, active: bool) -> bool;
+    fn collect(&self, active: bool);
+    fn block(&self);
+}
+
+impl TextHost for Host {
+    fn focus(&self, active: bool) -> bool {
+        self.input().focus(active)
+    }
+    fn collect(&self, active: bool) {
+        self.input_ext().set_want_text(active);
+        if active {
+            self.input_ext().drain_typed(&mut String::new());
+        }
+    }
+    fn block(&self) {
+        self.input().block_title(BLOCK_KEYBOARD);
+    }
+}
+
+impl SettingsInput {
+    fn acquire(&mut self, host: &impl TextHost, owner: TextOwner, access: SettingsAccess) -> bool {
+        if !access.allows_text() || self.owner.is_some_and(|o| o != owner) || !host.focus(true) {
+            return false;
+        }
+        if self.owner.is_none() {
+            host.collect(true);
+        }
+        self.owner = Some(owner);
+        host.block();
+        true
+    }
+
+    fn release(&mut self, host: &impl TextHost) -> Option<TextOwner> {
+        let owner = self.owner.take()?;
+        host.collect(false);
+        host.focus(false);
+        self.unblocking = true;
+        Some(owner)
+    }
+
+    fn consume(&mut self, vk: u8, down: bool) -> bool {
+        let word = &mut self.consumed[usize::from(vk >> 6)];
+        let mask = 1u64 << (vk & 63);
+        let taken = *word & mask != 0;
+        if !down {
+            *word &= !mask;
+        } else if self.owner.is_some() {
+            *word |= mask;
+        }
+        taken || self.owner.is_some()
+    }
+}
+
+#[derive(Default)]
+struct SettingsAccess {
+    enabled: bool,
+    custom: bool,
+    focused: bool,
+    attached: bool,
+    covered: bool,
+    alert: bool,
+}
+
+impl SettingsAccess {
+    fn allows_text(&self) -> bool {
+        self.enabled && self.custom && self.focused && self.attached && !self.covered && !self.alert
+    }
+}
+
+impl RuntimeState {
+    fn settings_menu(&mut self, pengvin: bool) -> &mut CustomSettingsMenu {
+        if pengvin { &mut self.custom_pengvin } else { &mut self.custom_settings }
+    }
+
+    fn release_text(&mut self, host: Host) {
+        if let Some(owner) = self.settings_input.release(&host) {
+            self.settings_menu(owner.pengvin).cancel_interaction();
+            self.pending_keys = PendingKeys::default();
+        }
+    }
+
+    fn interrupt_settings(&mut self, host: Host) {
+        self.release_text(host);
+        self.custom_settings.cancel_interaction();
+        self.custom_pengvin.cancel_interaction();
+        self.custom_settings.stop_revert();
+        self.custom_pengvin.stop_revert();
+        self.pending_settings_tab = None;
+        self.pending_settings_mutation.clear();
+        if matches!(self.pending_keys.owner, Some(KeyOwner::Settings | KeyOwner::Pengvin)) {
+            self.pending_keys = PendingKeys::default();
+        }
+    }
+
+    fn queue_setting(&mut self, pengvin: bool, mutation: SettingsMutation) {
+        let snap = if pengvin { &self.custom_pengvin.snapshot } else { &self.custom_settings.snapshot };
+        self.pending_settings_mutation.push(snap, mutation);
+    }
+}
+
+impl ViuiMod {
+    fn settings_access(&self, rt: &RuntimeState) -> SettingsAccess {
+        let pengvin = self.hooks.settings_is_pengvin();
+        let menu = if pengvin { &rt.custom_pengvin } else { &rt.custom_settings };
+        SettingsAccess {
+            enabled: self.enabled.load(Ordering::Relaxed),
+            custom: menu.enabled,
+            focused: self.host.input().window_focused(),
+            attached: self.hooks.is_settings_open()
+                && menu.snapshot.vm_ptr != 0
+                && menu.snapshot.vm_ptr == self.hooks.settings_vm_ptr()
+                && menu.snapshot.active_tab == self.hooks.settings_tab_index()
+                && menu.snapshot.is_pengvin == pengvin,
+            covered: self.hooks.is_settings_modal_open()
+                || rt.editor.open
+                || self.hooks.is_photo_page_active()
+                || self.hooks.is_saveload_page_active(),
+            alert: self.hooks.is_alert_active() || rt.alert.active,
+        }
+    }
+
+    fn text_owner(&self, rt: &RuntimeState) -> TextOwner {
+        TextOwner {
+            pengvin: self.hooks.settings_is_pengvin(),
+            generation: fwui_hooks::settings_list_generation(),
+            pack: rt.packs.generation(),
+        }
+    }
+
+    fn request_text(&self, rt: &mut RuntimeState, request: TextRequest) -> bool {
+        if request == TextRequest::Close {
+            rt.release_text(self.host);
+            return false;
+        }
+        let owner = self.text_owner(rt);
+        let access = self.settings_access(rt);
+        if !rt.settings_input.acquire(&self.host, owner, access) {
+            rt.release_text(self.host);
+            return false;
+        }
+        let menu = rt.settings_menu(owner.pengvin);
+        menu.stop_revert();
+        if !menu.begin_text(request) {
+            rt.release_text(self.host);
+            return false;
+        }
+        rt.pending_keys = PendingKeys::default();
+        rt.pending_settings_tab = None;
+        rt.pending_settings_mutation.clear();
+        true
+    }
+
+    fn sync_text(&self, rt: &mut RuntimeState) {
+        let Some(owner) = rt.settings_input.owner else {
+            return;
+        };
+        let access = self.settings_access(rt);
+        let current = self.text_owner(rt);
+        if !rt.settings_menu(owner.pengvin).text_active() || !rt.settings_input.acquire(&self.host, current, access) {
+            rt.interrupt_settings(self.host);
+            return;
+        }
+        let mut typed = String::new();
+        self.host.input_ext().drain_typed(&mut typed);
+        rt.settings_menu(owner.pengvin).typed(&typed);
+    }
+
+    fn settings_key(&self, rt: &mut RuntimeState, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool {
+        // type_key has already run. Always drain before interpreting this edge,
+        // so a fast final digit and Enter are processed in the right order.
+        self.sync_text(rt);
+        let edge = down && repeats == 0;
+        if rt.settings_input.consume(vk, down) {
+            if let Some(owner) = rt.settings_input.owner {
+                let menu = rt.settings_menu(owner.pengvin);
+                let mutation = menu.text_key(vk, modifiers, edge);
+                if !menu.text_active() {
+                    rt.release_text(self.host);
+                    if vk == VK_TAB && edge {
+                        rt.settings_menu(owner.pengvin).traverse(modifiers);
+                    }
+                }
+                if let Some(mutation) = mutation {
+                    rt.queue_setting(owner.pengvin, mutation);
+                }
+            }
+            return true;
+        }
+        if !self.hooks.is_settings_open() || !self.settings_access(rt).allows_text() {
+            return false;
+        }
+        let pengvin = self.hooks.settings_is_pengvin();
+        if edge
+            && vk == VK_F
+            && modifiers & (MOD_CTRL | MOD_ALT) == MOD_CTRL
+            && self.request_text(rt, TextRequest::Search)
+        {
+            return rt.settings_input.consume(vk, down);
+        }
+        if vk == VK_TAB {
+            if edge {
+                rt.settings_menu(pengvin).traverse(modifiers);
+            }
+            return true;
+        }
+        if edge && matches!(vk, VK_ESCAPE | VK_BACK) {
+            rt.interrupt_settings(self.host);
+        }
+        false
+    }
+
+    fn tick_settings(&self, rt: &mut RuntimeState) {
+        let access = self.settings_access(rt);
+        if !access.focused || access.covered || access.alert || !self.hooks.is_settings_open() {
+            rt.interrupt_settings(self.host);
+            return;
+        }
+        let pengvin = self.hooks.settings_is_pengvin();
+        let mut tab = rt.pending_settings_tab.take();
+        if tab.is_some() {
+            rt.settings_menu(pengvin).stop_revert();
+        } else if access.allows_text()
+            && rt.pending_settings_mutation.empty()
+            && rt.settings_option_cache.generation() == Some(fwui_hooks::settings_list_generation())
+        {
+            match rt.settings_menu(pengvin).revert_step() {
+                Some(RevertStep::Tab(i)) => tab = Some(i),
+                Some(RevertStep::Write(m)) => rt.queue_setting(pengvin, m),
+                None => {}
+            }
+        }
+        if let Some(idx) = tab {
+            rt.release_text(self.host);
+            rt.pending_settings_mutation.clear();
+            if !self.hooks.select_settings_tab(self.host.memory(), idx) {
+                rt.settings_menu(pengvin).stop_revert();
+                self.host.log(LogLevel::Warn, &format!("viui: Settings tab {idx} selection failed"));
+            }
+            rt.last_settings_poll = Instant::now() - Duration::from_secs(10);
+            return;
+        }
+        if !access.allows_text() {
+            rt.pending_settings_mutation.clear();
+            return;
+        }
+        let enter_blocked = rt.settings_input.owner.is_some()
+            || rt.settings_input.unblocking
+            || self.host.input().is_key_down(VK_RETURN);
+        if let Some(request) = rt.pending_settings_mutation.pop(enter_blocked)
+            && rt.validate_active_settings(&self.hooks, fwui_hooks::settings_list_generation())
+        {
+            let vm = rt.settings_menu(pengvin).snapshot.vm_ptr;
+            let mem = self.host.memory();
+            let ok = fwui_hooks::with_settings_vm(mem, vm, || {
+                if self.hooks.is_settings_modal_open()
+                    || self.hooks.is_alert_active()
+                    || rt.settings_option_cache.generation() != Some(fwui_hooks::settings_list_generation())
+                    || !self.host.input().window_focused()
+                {
+                    return None;
+                }
+                Some(request.apply(mem, vm))
+            })
+            .unwrap_or(false);
+            if !ok {
+                rt.settings_menu(pengvin).stop_revert();
+            }
+            self.host.log(LogLevel::Info, &format!("viui: settings_mutate ok={ok} {:?}", request.mutation));
+            rt.last_settings_poll = Instant::now() - Duration::from_secs(10);
+        }
+    }
+}
+
 fn validate_settings_generation(
     current: Option<u64>,
     cache: &mut custom_settings::SettingsOptionCache,
     settings: &mut CustomSettingsMenu,
     pengvin: &mut CustomPengvinMenu,
-    pending: &mut Option<SettingsMutation>,
+    pending: &mut MutationQueue,
 ) -> bool {
     if current.is_some() && current == cache.generation() {
         return true;
@@ -685,7 +977,7 @@ fn validate_settings_generation(
     cache.clear();
     settings.clear_snapshot();
     pengvin.clear_snapshot();
-    *pending = None;
+    pending.clear();
     false
 }
 
@@ -1092,7 +1384,12 @@ impl ViuiMod {
         match target {
             BackTarget::Settings | BackTarget::Pengvin => {
                 rt.pending_settings_tab = None;
-                rt.pending_settings_mutation = None;
+                rt.pending_settings_mutation.clear();
+                if target == BackTarget::Pengvin && !rt.custom_pengvin.text_active()
+                    && let Some(back) = custom_pengvin::mods_back(&rt.custom_pengvin.snapshot) {
+                    rt.queue_setting(true, back);
+                    return "queued:mods_back";
+                }
                 "noop:settings_native_back"
             }
             BackTarget::Help => {
@@ -1379,7 +1676,9 @@ impl ViuiMod {
             } else {
                 rt.custom_settings.enabled
             };
-            return if custom && !self.hooks.is_settings_modal_open() {
+            return if rt.settings_input.owner.is_some() {
+                InputMode::ModalCursor
+            } else if custom && !self.hooks.is_settings_modal_open() {
                 InputMode::HoldWheel
             } else {
                 InputMode::HudPassive
@@ -1454,6 +1753,7 @@ impl ViuiMod {
             return;
         }
         if let Ok(mut rt) = self.rt.lock() {
+            if rt.settings_input.owner.is_some() { return; }
             let opened = rt.editor.toggle();
             self.host.log(
                 LogLevel::Info,
@@ -1470,6 +1770,7 @@ impl ViuiMod {
             return;
         }
         if let Ok(mut rt) = self.rt.lock() {
+            if rt.settings_input.owner.is_some() { return; }
             let opened = rt.vehicle_panel.toggle();
             if opened {
                 rt.radio_panel.close();
@@ -1490,6 +1791,7 @@ impl ViuiMod {
             return;
         }
         if let Ok(mut rt) = self.rt.lock() {
+            if rt.settings_input.owner.is_some() { return; }
             if self.hooks.quick_select_owner() == QuickSelectOwner::Vehicle
                 && rt.vehicle_menu.is_some()
             {
@@ -1516,6 +1818,7 @@ impl ViuiMod {
             return;
         }
         if let Ok(mut rt) = self.rt.lock() {
+            if rt.settings_input.owner.is_some() { return; }
             let opened = rt.weapon_panel.toggle();
             if opened {
                 rt.vehicle_panel.close();
@@ -1635,7 +1938,8 @@ impl NativeMod for ViuiMod {
                 photo_zone: None,
                 last_photo_dispatch: String::new(),
                 pending_settings_tab: None,
-                pending_settings_mutation: None,
+                pending_settings_mutation: MutationQueue::default(),
+                settings_input: SettingsInput::default(),
                 pending_qs_focus_slot: None,
                 pending_qs_activation: None,
                 wheel_generation: 0,
@@ -1985,6 +2289,9 @@ impl NativeMod for ViuiMod {
         }
         self.release_input(&mut rt);
         if !enabled {
+            rt.interrupt_settings(self.host);
+            rt.custom_settings.end_session();
+            rt.custom_pengvin.end_session();
             rt.pending_keys = PendingKeys::default();
             rt.pending_pause = None;
             rt.pending_qs_activation = None;
@@ -2072,8 +2379,7 @@ impl NativeMod for ViuiMod {
                 self.hooks.set_photo_custom_mode(true);
             }
             rt.reset_photo();
-            rt.pending_settings_tab = None;
-            rt.pending_settings_mutation = None;
+            rt.interrupt_settings(self.host);
         }
         if rt.pending_replace_esc_sync {
             self.sync_pause_mode(&mut rt);
@@ -2419,44 +2725,10 @@ impl NativeMod for ViuiMod {
         if custom_root && !rt.live_pause_rows.is_empty() {
             transitions::first_snapshot(rt.pause_generation);
         }
-        if let Some(tab_idx) = rt.pending_settings_tab.take() && self.hooks.is_settings_open()
-            && !self.hooks.is_settings_modal_open() {
-            transitions::handoff();
-            if !self.hooks.select_settings_tab(self.host.memory(), tab_idx) {
-                self.host.log(LogLevel::Warn, &format!("viui: Settings tab {tab_idx} selection failed"));
-                transitions::cancel();
-            }
-            rt.last_settings_poll = Instant::now() - Duration::from_secs(10);
-        }
+        self.sync_text(&mut rt);
+        self.tick_settings(&mut rt);
+        rt.settings_input.unblocking = false;
 
-        // Execute queued SettingsVM mutation safely on the script tick thread.
-        if let Some(mutation) = rt.pending_settings_mutation.take()
-            && self.hooks.is_settings_open()
-            && !self.hooks.is_settings_modal_open()
-            && rt.validate_active_settings(&self.hooks, fwui_hooks::settings_list_generation())
-        {
-            let snap = if self.hooks.settings_is_pengvin() {
-                &rt.custom_pengvin.snapshot
-            } else {
-                &rt.custom_settings.snapshot
-            };
-            let ok = fwui_hooks::with_settings_vm(mem, snap.vm_ptr, || {
-                if rt.settings_option_cache.generation() != Some(fwui_hooks::settings_list_generation())
-                    || snap.active_tab != self.hooks.settings_tab_index()
-                {
-                    return None;
-                }
-                Some(apply_settings_mutation(mem, mutation))
-            }).unwrap_or(false);
-            self.host.log(
-                LogLevel::Info,
-                &format!("viui: settings_mutate ok={ok} {mutation:?}"),
-            );
-            rt.last_settings_poll = Instant::now() - Duration::from_secs(10);
-        }
-
-        // Flush UI-mode toggles queued from `overlay()` on the script tick thread so we never
-        // mutate `fwui` nodes or call `SetVisible` from the Vulkan render thread.
         if rt.pending_settings_sidebar_sync {
             rt.pending_settings_sidebar_sync = false;
             self.hooks
@@ -2500,6 +2772,8 @@ impl NativeMod for ViuiMod {
             || rt.settings_option_cache.generation().is_some()
         {
             rt.validate_settings(None);
+            rt.custom_settings.end_session();
+            rt.custom_pengvin.end_session();
             fwui_hooks::clear_ui_converter_cache();
             self.hooks.set_settings_is_pengvin(false);
         }
@@ -2520,12 +2794,12 @@ impl NativeMod for ViuiMod {
                 if rt.validate_settings(Some(generation)) {
                     self.hooks.set_settings_is_pengvin(snap.is_pengvin);
                     if snap.is_pengvin {
-                        rt.custom_pengvin.snapshot = snap;
+                        rt.custom_pengvin.refresh(snap, fwui_hooks::settings_page_generation());
                         if rt.custom_settings.snapshot.vm_ptr != 0 {
                             rt.custom_settings.clear_snapshot();
                         }
                     } else {
-                        rt.custom_settings.snapshot = snap;
+                        rt.custom_settings.refresh(snap, fwui_hooks::settings_page_generation());
                         if rt.custom_pengvin.snapshot.vm_ptr != 0 {
                             rt.custom_pengvin.clear_snapshot();
                         }
@@ -2667,6 +2941,7 @@ impl NativeMod for ViuiMod {
         if !any_passive_ui {
             rt.input.set_passive_capture_zone(None);
         }
+        self.sync_text(&mut rt);
         let mode = self.current_input_mode(&rt);
         rt.input
             .sync_arbitration(self.host.input(), mode, any_passive_ui);
@@ -2685,6 +2960,7 @@ impl NativeMod for ViuiMod {
         let Ok(mut rt) = self.rt.lock() else {
             return;
         };
+        self.sync_text(&mut rt);
         // Drain before any idle/alert/photo early return. A page switch cannot replay a key.
         let mut keys = std::mem::take(&mut rt.pending_keys);
         if rt.editor.open { keys = PendingKeys::default(); }
@@ -2934,7 +3210,7 @@ impl NativeMod for ViuiMod {
         };
         rt.input.set_passive_capture_zone(passive_zone);
 
-        // Settings must never take exclusive keyboard focus, even on the first frame.
+        // Only a scoped text editor can take exclusive Settings keyboard focus.
         if !alert_active && !settings_open
             && !pause_yielding_focus(&rt.pending_pause)
             && pause_vis && rt.pause_dashboard.replace_stock
@@ -3021,6 +3297,7 @@ impl NativeMod for ViuiMod {
         self.sync_submenu_hooks(luau, custom_help.enabled, custom_saveload.enabled, custom_photo.enabled);
         let mut toggle_photo = false;
         let mut toggle_saveload = false;
+        let mut text_request = None;
         if let Some(err) = luau.take_new_error() {
             self.host
                 .log(LogLevel::Warn, &format!("viui: Luau error in '{pack_id}': {err}"));
@@ -3508,93 +3785,46 @@ impl NativeMod for ViuiMod {
             || replace_saveload
             || replace_help
             || replace_game;
-        if custom_settings_vis && !editor.open {
+        if (custom_settings_vis || custom_pengvin_vis) && !editor.open {
             custom_menu_rendered = true;
-            luau.set_keys(keys.for_menu(KeyOwner::Settings));
-            let luau_drew_settings = if luau.has_settings_hook() {
-                let (handled, acts) = luau.render_settings(
-                    surface,
-                    fonts,
-                    svg_atlas,
-                    timing,
-                    pointer,
-                    &theme,
-                    &custom_settings.snapshot,
-                );
+            let host_page = custom_pengvin_vis;
+            let menu = if host_page { &mut *custom_pengvin } else { &mut *custom_settings };
+            let owner = if host_page { KeyOwner::Pengvin } else { KeyOwner::Settings };
+            let input = self.host.input();
+            let focused = input.window_focused();
+            luau.set_keys(if focused && !menu.text_active() { keys.for_menu(owner) } else { MenuKeys::default() });
+            let claimed = if menu.text_active() {
+                false
+            } else if host_page && luau.has_pengvin_hook() {
+                let (handled, acts) = luau.render_pengvin(surface, fonts, svg_atlas, timing,
+                    pointer, &theme, &menu.snapshot);
                 luau_actions_queue.extend(acts);
                 handled
-            } else {
-                false
-            };
-            if !luau_drew_settings {
-                let cout = custom_settings.render_and_interact(
-                    luau.keys(),
-                    surface,
-                    fonts,
-                    pointer,
-                    packs,
-                    &theme,
-                    true,
-                );
-                if let Some(tab) = cout.select_tab {
-                    *pending_settings_tab = Some(tab);
-                }
-                if cout.toggle_custom_mode {
-                    custom_settings.enabled = false;
-                    *pending_custom_settings_sync = true;
-                }
-                if let Some(m) = cout.mutation {
-                    *pending_settings_mutation = Some(m);
-                }
-                if cout.pack_changed {
-                    *pending_pack_sync = true;
-                    *pending_theme_broadcast = true;
-                }
-            }
-        } else if custom_pengvin_vis && !editor.open {
-            custom_menu_rendered = true;
-            luau.set_keys(keys.for_menu(KeyOwner::Pengvin));
-            let luau_drew_pengvin = if luau.has_pengvin_hook() {
-                let (handled, acts) = luau.render_pengvin(
-                    surface,
-                    fonts,
-                    svg_atlas,
-                    timing,
-                    pointer,
-                    &theme,
-                    &custom_pengvin.snapshot,
-                );
+            } else if !host_page && luau.has_settings_hook() {
+                let (handled, acts) = luau.render_settings(surface, fonts, svg_atlas, timing,
+                    pointer, &theme, &menu.snapshot);
                 luau_actions_queue.extend(acts);
                 handled
-            } else {
-                false
-            };
-            if !luau_drew_pengvin {
-                let pout = custom_pengvin.render_and_interact(
-                    luau.keys(),
-                    surface,
-                    fonts,
-                    pointer,
-                    packs,
-                    &theme,
-                    true,
-                );
-                if let Some(tab) = pout.select_tab {
-                    *pending_settings_tab = Some(tab);
+            } else { false };
+            if !claimed {
+                menu.modifiers(input.is_key_down(VK_LEFT), input.is_key_down(VK_RIGHT),
+                    [VK_SHIFT, VK_LSHIFT, VK_RSHIFT].into_iter().any(|key| input.is_key_down(key)));
+                let out = menu.render_and_interact(luau.keys(), surface, fonts, pointer, packs, &theme, focused);
+                text_request = out.text;
+                if let Some(tab) = out.select_tab { *pending_settings_tab = Some(tab); }
+                if out.toggle_custom_mode {
+                    menu.enabled = false;
+                    if host_page { *pending_custom_pengvin_sync = true; }
+                    else { *pending_custom_settings_sync = true; }
                 }
-                if pout.back_to_pause {
-                    legend_back = Some(BackTarget::Pengvin);
-                    self.host
-                        .log(LogLevel::Info, "viui: custom_pengvin click back");
+                if let Some(m) = out.mutation {
+                    if matches!(m, SettingsMutation::TriggerPengvinAction { .. } | SettingsMutation::TriggerAction { .. }) {
+                        text_request = Some(TextRequest::Close);
+                    }
+                    menu.stop_revert();
+                    pending_settings_mutation.push(&menu.snapshot, m);
                 }
-                if pout.toggle_custom_mode {
-                    custom_pengvin.enabled = false;
-                    *pending_custom_pengvin_sync = true;
-                }
-                if let Some(m) = pout.mutation {
-                    *pending_settings_mutation = Some(m);
-                }
-                if pout.pack_changed {
+                if out.pack_changed {
                     *pending_pack_sync = true;
                     *pending_theme_broadcast = true;
                 }
@@ -4002,19 +4232,16 @@ impl NativeMod for ViuiMod {
                         *pending_custom_settings_sync = true;
                     }
                 }
-                LuauAction::SettingsRestoreDefaults => {
-                    let vm = custom_settings.snapshot.vm_ptr;
-                    if vm >= 0x10000 {
-                        *pending_settings_mutation = Some(SettingsMutation::RestoreTab { vm_ptr: vm });
+                LuauAction::SettingsRestoreFocused(intended) => {
+                    let snap = if settings_is_pengvin { &custom_pengvin.snapshot } else { &custom_settings.snapshot };
+                    if let Some(m) = snap.restore_focused(intended) {
+                        pending_settings_mutation.push(snap, m);
                     }
                 }
                 LuauAction::SettingsMutation(m) => {
-                    if settings_is_pengvin {
-                        custom_pengvin.snapshot.optimistic_apply(m);
-                    } else {
-                        custom_settings.snapshot.optimistic_apply(m);
-                    }
-                    *pending_settings_mutation = Some(m);
+                    let snap = if settings_is_pengvin { &mut custom_pengvin.snapshot } else { &mut custom_settings.snapshot };
+                    pending_settings_mutation.push(snap, m);
+                    snap.optimistic_apply(m);
                 }
             }
         }
@@ -4083,6 +4310,13 @@ impl NativeMod for ViuiMod {
             *pending_saveload = queued_saveload_action(output.action);
         }
         luau.set_keys(MenuKeys::default());
+        if let Some(request) = text_request {
+            self.request_text(&mut rt, request);
+        }
+        if settings_open && ((custom_settings_vis || custom_pengvin_vis)
+            && !rt.settings_menu(settings_is_pengvin).enabled || rt.pending_pack_sync) {
+            rt.interrupt_settings(self.host);
+        }
         if drawer_back && self.hooks.is_game_interactive() {
             self.request_drawer_cancel(&mut rt);
         }
@@ -4116,14 +4350,18 @@ impl NativeMod for ViuiMod {
         0 // Observe the press without masking native Back.
     }
 
-    fn on_key(&self, vk: u8, down: bool, repeats: u16, _modifiers: u8) -> bool {
+    fn on_key(&self, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool {
         if !self.enabled.load(Ordering::Relaxed) {
+            if !down && let Ok(mut rt) = self.rt.lock() {
+                return rt.settings_input.consume(vk, false);
+            }
             return false;
         }
         let Ok(mut rt) = self.rt.lock() else {
             return false;
         };
 
+        if self.settings_key(&mut rt, vk, down, repeats, modifiers) { return true; }
         let edge = down && repeats == 0;
         if vk == 0x58 && rt.game_state.vehicle.in_vehicle && !rt.editor.open && !rt.alert.active {
             if edge {
@@ -4318,7 +4556,7 @@ impl NativeMod for ViuiMod {
             if self.hooks.is_settings_open() {
                 let pengvin = self.hooks.settings_is_pengvin();
                 let custom = if pengvin { rt.custom_pengvin.enabled } else { rt.custom_settings.enabled };
-                if self.hooks.is_settings_modal_open() || !custom {
+                if self.hooks.is_settings_modal_open() || !custom || !self.host.input().window_focused() {
                     return false;
                 }
                 rt.pending_keys.record(if pengvin { KeyOwner::Pengvin } else { KeyOwner::Settings }, vk, down, repeats);
@@ -4470,6 +4708,7 @@ impl NativeMod for ViuiMod {
             }
         }
         if let Ok(mut rt) = self.rt.lock() {
+            rt.interrupt_settings(self.host);
             self.release_input(&mut rt);
             rt.editor.close();
             rt.vehicle_panel.close();
@@ -4505,6 +4744,9 @@ unsafe extern "C" fn on_enabled_change(user: usize, _id: ConfigId, value: bool) 
             if !value
                 && let Ok(mut rt) = m.rt.lock()
             {
+                rt.interrupt_settings(m.host);
+                rt.custom_settings.end_session();
+                rt.custom_pengvin.end_session();
                 m.release_input(&mut rt);
                 rt.pending_pause = None;
                 rt.drawer = PauseDrawer::default();
@@ -4578,6 +4820,7 @@ unsafe extern "C" fn on_custom_settings_change(user: usize, _id: ConfigId, value
             m.hooks.set_custom_settings_mode(value, m.host.memory());
             if let Ok(mut rt) = m.rt.lock() {
                 rt.custom_settings.enabled = value;
+                if !value { rt.interrupt_settings(m.host); }
             }
         });
     }
@@ -5584,6 +5827,7 @@ fn register_console_commands(host: Host) {
                             "toggle" => !rt.custom_pengvin.enabled,
                             _ => mode == "custom",
                         };
+                        if !rt.custom_pengvin.enabled { rt.interrupt_settings(m.host); }
                         rt.pending_custom_pengvin_sync = true;
                         Ok(format!("custom_pengvin_enabled={}", rt.custom_pengvin.enabled))
                     }
@@ -5724,6 +5968,7 @@ fn register_console_commands(host: Host) {
                     }
                     "stock" => {
                         rt.custom_settings.enabled = false;
+                        rt.interrupt_settings(m.host);
                         m.hooks.set_custom_settings_mode(false, m.host.memory());
                         return Ok("custom_settings=false".into());
                     }
@@ -6575,6 +6820,7 @@ fn register_console_commands(host: Host) {
                     "vm_ptr": format!("{:#x}", snap.vm_ptr),
                     "active_tab": snap.active_tab,
                     "is_pengvin": snap.is_pengvin,
+                    "interaction": if snap.is_pengvin { rt.custom_pengvin.diagnostics() } else { rt.custom_settings.diagnostics() },
                     "tabs": tabs,
                     "sections": sections,
                 })
@@ -6973,6 +7219,81 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct TextRecorder {
+        busy: std::cell::Cell<bool>,
+        focused: std::cell::Cell<bool>,
+        collecting: std::cell::Cell<bool>,
+        blocks: std::cell::Cell<usize>,
+    }
+
+    impl TextHost for TextRecorder {
+        fn focus(&self, active: bool) -> bool {
+            if active && self.busy.get() { return false; }
+            self.focused.set(active);
+            true
+        }
+        fn collect(&self, active: bool) { self.collecting.set(active); }
+        fn block(&self) { self.blocks.set(self.blocks.get() + 1); }
+    }
+
+    fn text_access() -> SettingsAccess {
+        SettingsAccess { enabled: true, custom: true, focused: true, attached: true, covered: false, alert: false }
+    }
+
+    #[test]
+    fn text_focus_renews_until_blur_detach_disable_alert_subpage_or_stock() {
+        let owner = TextOwner { generation: 1, pack: 2, pengvin: true };
+        for lost in [
+            SettingsAccess { focused: false, ..text_access() },
+            SettingsAccess { attached: false, ..text_access() },
+            SettingsAccess { enabled: false, ..text_access() },
+            SettingsAccess { alert: true, ..text_access() },
+            SettingsAccess { covered: true, ..text_access() },
+            SettingsAccess { custom: false, ..text_access() },
+        ] {
+            let host = TextRecorder::default();
+            let mut input = SettingsInput::default();
+            host.busy.set(true);
+            assert!(!input.acquire(&host, owner, text_access()));
+            assert!(!host.collecting.get() && !host.focused.get() && input.owner.is_none());
+            host.busy.set(false);
+            for _ in 0..4 {
+                assert!(input.acquire(&host, owner, text_access()));
+                assert!(host.collecting.get() && host.focused.get());
+            }
+            assert!(!input.acquire(&host, owner, lost));
+            assert_eq!(input.release(&host), Some(owner));
+            assert!(!host.collecting.get() && !host.focused.get());
+            assert_eq!(host.blocks.get(), 4);
+            assert_eq!(input.release(&host), None);
+        }
+    }
+
+    #[test]
+    fn settings_text_consumes_vehicle_tab_navigation_and_complete_escape_gestures() {
+        let mut input = SettingsInput::default();
+        let host = TextRecorder::default();
+        let owner = TextOwner { generation: 1, pack: 2, pengvin: false };
+        assert!(input.acquire(&host, owner, text_access()));
+        let mut pending = PendingKeys::default();
+        for &key in b"QEZXCF" {
+            let consumed = input.consume(key, true);
+            if !consumed { pending.record(KeyOwner::Settings, key, true, 0); }
+            assert!(consumed);
+            assert!(input.consume(key, false));
+        }
+        assert!(pending.owner.is_none());
+        assert!(!input.acquire(&host, TextOwner { generation: 2, ..owner }, text_access()));
+        assert!(!input.acquire(&host, TextOwner { pack: 3, ..owner }, text_access()));
+        assert!(input.consume(VK_ESCAPE, true));
+        assert_eq!(input.release(&host), Some(owner));
+        assert!(input.consume(VK_ESCAPE, true));
+        assert!(input.consume(VK_ESCAPE, false));
+        assert!(!input.consume(VK_ESCAPE, true));
+        assert!(!input.consume(VK_ESCAPE, false));
+    }
+
     #[test]
     fn settings_generation_change_discards_both_snapshots_and_queued_write() {
         let mut settings = CustomSettingsMenu::default();
@@ -6981,12 +7302,17 @@ mod tests {
         settings.snapshot.vm_ptr = 0x12000;
         pengvin.snapshot.vm_ptr = 0x13000;
         cache.enrich(&mut settings.snapshot, 7, &Default::default(), |_, _| None);
-        let mut pending = Some(SettingsMutation::SetBool { ptr: 0x14000, value: true });
+        let mut row = custom_pengvin::test_action(0);
+        row.kind = custom_settings::SettingValueKind::Bool(false);
+        row.ptr = 0x14000;
+        settings.snapshot.sections.push(custom_settings::SettingsSectionInfo { title: String::new(), items: vec![row] });
+        let mut pending = MutationQueue::default();
+        pending.push(&settings.snapshot, SettingsMutation::SetBool { ptr: 0x14000, value: true });
         assert!(validate_settings_generation(Some(7), &mut cache, &mut settings, &mut pengvin, &mut pending));
-        assert!(pending.is_some());
+        assert!(!pending.empty());
         assert!(!validate_settings_generation(Some(8), &mut cache, &mut settings, &mut pengvin, &mut pending));
         assert_eq!((settings.snapshot.vm_ptr, pengvin.snapshot.vm_ptr), (0, 0));
-        assert!(pending.is_none() && cache.generation().is_none());
+        assert!(pending.empty() && cache.generation().is_none());
     }
 
     #[test]

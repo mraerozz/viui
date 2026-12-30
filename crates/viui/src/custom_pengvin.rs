@@ -1,491 +1,93 @@
-//! PengVIn page bound to the shared Settings snapshot. Host routing is separate.
-#![allow(dead_code)]
-use crate::custom_settings::{
-    SettingItemInfo, SettingValueKind, SettingsMutation, SettingsSnapshot,
-};
-use crate::input::PointerFrame;
-use crate::render::{CustomFontCache, Rect, draw_button, draw_panel_shell, draw_slider};
-use crate::theme::{PackManager, ResolvedTheme};
-use pengvin_mod::overlay::Overlay;
+//! Host-owned actions on the same SettingsVM renderer, rail and edit session.
+use crate::custom_settings::{SettingItemInfo, SettingValueKind, SettingsMutation, SettingsSnapshot};
 
-#[derive(Default, Debug)]
-pub struct CustomPengvinOutput {
-    pub select_tab: Option<usize>,
-    pub back_to_pause: bool,
-    pub toggle_custom_mode: bool,
-    pub pack_changed: bool,
-    pub mutation: Option<SettingsMutation>,
-    pub hovered: bool,
-}
-pub struct CustomPengvinMenu {
-    pub enabled: bool,
-    pub snapshot: SettingsSnapshot,
-    tab_scroll: f32,
-    scroll: f32,
-    selected: Option<usize>,
-    drag: Option<usize>,
-    tab: Option<usize>,
-}
-impl Default for CustomPengvinMenu {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            snapshot: SettingsSnapshot::default(),
-            tab_scroll: 0.,
-            scroll: 0.,
-            selected: None,
-            drag: None,
-            tab: None,
-        }
+pub(crate) type CustomPengvinMenu = crate::custom_settings::CustomSettingsMenu;
+
+// ABI verified 0x14230bb90: pengvin_menu/page/mods.rs binds this action in detail and conflict views.
+pub(crate) const MODS_BACK: u32 = 0x505F_0001;
+// ABI verified pengvin_menu/page/item.rs:606: graphics_item uses the first graphics title for the preset.
+pub(crate) const GRAPHICS_PRESET: u32 = 0x5059_0000;
+
+pub(crate) fn mods_back(snap: &SettingsSnapshot) -> Option<SettingsMutation> {
+    if !snap.is_pengvin {
+        return None;
     }
+    snap.sections
+        .iter()
+        .flat_map(|sec| &sec.items)
+        .find(|row| row.action_hash == MODS_BACK)
+        .and_then(action_mutation_for_item)
 }
+
 pub(crate) fn action_mutation_for_item(item: &SettingItemInfo) -> Option<SettingsMutation> {
     if item.disabled || item.state != 0 || !matches!(item.kind, SettingValueKind::Action) {
         return None;
     }
     Some(if item.action_hash != 0 {
-        SettingsMutation::TriggerPengvinAction {
-            action_hash: item.action_hash,
-        }
+        SettingsMutation::TriggerPengvinAction { action_hash: item.action_hash }
     } else {
         SettingsMutation::TriggerAction { ptr: item.ptr }
     })
 }
-pub(crate) fn int_mutation(item: &SettingItemInfo, value: i32) -> SettingsMutation {
-    let ptr = item.ptr;
-    if item.is_u8 {
-        SettingsMutation::SetU8 {
-            ptr,
-            value: value.clamp(0, 255) as u8,
-        }
-    } else if item.is_64bit {
-        SettingsMutation::SetInt64 {
-            ptr,
-            value: value.into(),
-        }
-    } else {
-        SettingsMutation::SetInt { ptr, value }
-    }
-}
-
-fn pengvin_layout_rects(sw: f32, sh: f32) -> [Rect; 4] {
-    let w = sw - 64.;
-    let h = sh - 120.;
-    let left = w * 0.18;
-    let right = w * 0.24;
-    [
-        Rect::new(32., 28., w, 56.),
-        Rect::new(32., 96., left, h),
-        Rect::new(44. + left, 96., w - left - right - 24., h),
-        Rect::new(sw - 32. - right, 96., right, h),
-    ]
-}
-
 pub(crate) fn value_label(item: &SettingItemInfo) -> &str {
     if !item.live_value.trim().is_empty() {
         return &item.live_value;
     }
-    item.options
-        .get(item.selected_option)
-        .filter(|s| !s.trim().is_empty())
-        .map(String::as_str)
-        .unwrap_or_else(|| match &item.kind {
+    item.options.get(item.selected_option).filter(|s| !s.trim().is_empty()).map(String::as_str).unwrap_or_else(|| {
+        match &item.kind {
             SettingValueKind::HashEnum { label, .. } if item.display_value.trim().is_empty() => label,
             _ => &item.display_value,
-        })
+        }
+    })
 }
 
-impl CustomPengvinMenu {
-    pub fn clear_snapshot(&mut self) {
-        *self = Self {
-            enabled: self.enabled,
-            ..Default::default()
-        };
+/// Action verb for clickable rows so PengVIn commands never advertise "Edit".
+pub(crate) fn action_verb(item: &SettingItemInfo, is_pengvin: bool) -> &'static str {
+    if is_pengvin && item.action_hash == MODS_BACK {
+        return "Back";
     }
-    pub fn stock_pill_rect(sw: f32) -> Rect {
-        Rect::new(sw - 178., 10., 164., 30.)
+    let lower = item.title.trim().to_ascii_lowercase();
+    if is_pengvin {
+        if lower.starts_with("mark") {
+            "Mark"
+        } else if lower.starts_with("record") {
+            "Record"
+        } else if lower.starts_with("run") {
+            "Run"
+        } else if lower.contains("open") || lower.contains("browse") || lower.contains("show") {
+            "Open"
+        } else {
+            "Run"
+        }
+    } else if lower.starts_with("reset") || lower.starts_with("restore") {
+        "Reset"
+    } else {
+        "Open"
     }
-    pub fn render_stock_pill(
-        &mut self,
-        surface: &Overlay,
-        p: PointerFrame,
-        t: &ResolvedTheme,
-        interactive: bool,
-    ) -> CustomPengvinOutput {
-        let r = Self::stock_pill_rect(surface.width);
-        let hovered = interactive && r.contains(p.x, p.y);
-        draw_button(surface, r, "VIUI PengVIn", true, hovered, true, t);
-        CustomPengvinOutput {
-            hovered,
-            toggle_custom_mode: hovered && p.left_pressed,
-            ..Default::default()
-        }
-    }
-    pub fn render_and_interact(
-        &mut self,
-        keys: crate::luau_runtime::MenuKeys,
-        s: &Overlay,
-        fonts: &mut CustomFontCache,
-        p: PointerFrame,
-        packs: &mut PackManager,
-        t: &ResolvedTheme,
-        interactive: bool,
-    ) -> CustomPengvinOutput {
-        let [bar, rail, list, details] = pengvin_layout_rects(s.width, s.height);
-        let over = |r: Rect| interactive && r.contains(p.x, p.y);
-        let mut out = CustomPengvinOutput {
-            hovered: [bar, rail, list, details].into_iter().any(over),
-            ..Default::default()
-        };
-        let tab_changed = self.tab != Some(self.snapshot.active_tab);
-        if tab_changed {
-            self.tab = Some(self.snapshot.active_tab);
-            self.scroll = 0.;
-            self.drag = None;
-            self.selected = None;
-        }
-        if !interactive || p.left_released || (!p.left_down && !p.left_pressed) {
-            self.drag = None;
-        }
-        s.rect(
-            0.,
-            0.,
-            s.width,
-            s.height,
-            t.surface_bg.with_alpha(0.96).to_array(),
-            0.,
-        );
-        s.rect(bar.x, bar.y, bar.w, bar.h, t.surface_alt.to_array(), 10.);
-        fonts.draw_heading(s, bar.x + 18., bar.y + 18., "PENGVIN", 19., t.accent);
-        let back = Rect::new(bar.x + bar.w - 132., bar.y + 12., 120., 32.);
-        let stock = Rect::new(back.x - 166., back.y, 156., 32.);
-        let pack = Rect::new(
-            bar.x + 146.,
-            back.y,
-            (stock.x - bar.x - 160.).min(280.),
-            32.,
-        );
-        draw_button(s, back, "Back [Esc]", false, over(back), true, t);
-        draw_button(s, stock, "Stock PengVIn", false, over(stock), true, t);
-        let name = crate::custom_help::fit_label(
-            s,
-            &packs.active_pack().manifest.name,
-            pack.w - 30.,
-            0.84,
-        );
-        draw_button(s, pack, &name, true, over(pack), true, t);
-        out.back_to_pause = over(back) && p.left_pressed;
-        out.toggle_custom_mode = over(stock) && p.left_pressed;
-        out.pack_changed = over(pack) && p.left_pressed && packs.select_next_pack();
+}
 
-        draw_panel_shell(s, fonts, rail, "TABS", "[Q] [E]", t);
-        draw_panel_shell(s, fonts, list, "OPTIONS", "", t);
-        draw_panel_shell(s, fonts, details, "DETAILS", "", t);
-        let inset = |r: Rect| Rect::new(r.x + 12., r.y + 46., r.w - 24., r.h - 58.);
-        let tabs = inset(rail);
-        let rows = inset(list);
-        let scroll = |offset: &mut f32, r: Rect, height: f32| {
-            if over(r) {
-                *offset -= p.wheel as f32 * 44.;
-            }
-            *offset = offset.clamp(0., (height - r.h).max(0.));
-        };
-        if tab_changed {
-            let y = self.snapshot.active_tab as f32 * 42.;
-            self.tab_scroll = self.tab_scroll.min(y).max(y + 42. - tabs.h);
+/// Verified fallback labels for common host settings whose native converter omits strings.
+pub(crate) fn pengvin_value_fallback(item: &SettingItemInfo) -> Option<&'static str> {
+    let idx = match item.kind {
+        SettingValueKind::Int { val, .. } => usize::try_from(val).ok()?,
+        SettingValueKind::Bool(on) => usize::from(on),
+        _ => return None,
+    };
+    let lower = item.title.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "mute" | "all add-ons" | "skip press play" | "dualsense speaker" | "splash screen" => {
+            ["Off", "On"].get(idx).copied()
         }
-        scroll(
-            &mut self.tab_scroll,
-            tabs,
-            self.snapshot.tabs.len() as f32 * 42.,
-        );
-        s.push_clip(tabs.x, tabs.y, tabs.w, tabs.h);
-        for (i, tab) in self.snapshot.tabs.iter().enumerate() {
-            let r = Rect::new(
-                tabs.x,
-                tabs.y + i as f32 * 42. - self.tab_scroll,
-                tabs.w,
-                36.,
-            );
-            let active = tab.selected;
-            let hovered = over(tabs) && over(r);
-            draw_button(
-                s,
-                r,
-                &crate::custom_help::fit_label(s, &tab.label, r.w - 30., 0.84),
-                active,
-                hovered,
-                true,
-                t,
-            );
-            if hovered && p.left_pressed && !active {
-                out.select_tab = Some(tab.index);
-            }
-        }
-        s.pop_clip();
-        let height = self
-            .snapshot
-            .sections
-            .iter()
-            .map(|sec| sec.items.len() as f32 * 52. + if sec.title.is_empty() { 0. } else { 28. })
-            .sum();
-        if interactive {
-            let mut selected = self.selected.unwrap_or_default();
-            out.mutation = crate::custom_settings::keyboard_row(&self.snapshot, keys,
-                &mut selected, &mut self.scroll, rows.h, true);
-            self.selected = (selected != 0).then_some(selected);
-        }
-        scroll(&mut self.scroll, rows, height);
-        let mut y = rows.y - self.scroll;
-        s.push_clip(rows.x, rows.y, rows.w, rows.h);
-        for sec in &self.snapshot.sections {
-            if !sec.title.is_empty() {
-                s.text(
-                    rows.x + 4.,
-                    y + 5.,
-                    &sec.title,
-                    0.76,
-                    t.accent.to_array(),
-                    0,
-                );
-                y += 28.;
-            }
-            for item in &sec.items {
-                let row = Rect::new(rows.x, y, rows.w, 46.);
-                y += 52.;
-                if (row.y + row.h < rows.y || row.y > rows.y + rows.h)
-                    && self.drag != Some(item.ptr)
-                {
-                    continue;
-                }
-                let hovered = over(rows) && over(row);
-                if hovered && self.drag.is_none() && (p.left_pressed || p.dx != 0. || p.dy != 0.) {
-                    self.selected = Some(item.ptr);
-                }
-                let disabled = item.disabled || item.state != 0;
-                let hot = hovered && !disabled;
-                let selected = self.selected == Some(item.ptr);
-                let bg = if selected {
-                    t.accent_soft
-                } else {
-                    t.surface_alt
-                };
-                s.rect(
-                    row.x,
-                    row.y,
-                    row.w,
-                    row.h,
-                    bg.with_alpha(if disabled { 0.32 } else { 0.8 }).to_array(),
-                    7.,
-                );
-                let text = if disabled {
-                    t.text_muted
-                } else {
-                    t.text_primary
-                };
-                let w = (row.w * 0.44).min(248.);
-                let ctl = Rect::new(row.x + row.w - w - 12., row.y + 8., w, 30.);
-                let title = crate::custom_help::fit_label(s, &item.title, ctl.x - row.x - 24., 0.8);
-                s.text(row.x + 12., row.y + 15., &title, 0.8, text.to_array(), 0);
-                let clicked = hot && p.left_pressed;
-                let ptr = item.ptr;
-                let label = value_label(item);
-                match &item.kind {
-                    SettingValueKind::Bool(on) => {
-                        let x = ctl.x + ctl.w - 50.;
-                        s.rect(
-                            x,
-                            ctl.y + 3.,
-                            50.,
-                            24.,
-                            if *on && !disabled {
-                                t.accent
-                            } else {
-                                t.surface_border
-                            }
-                            .to_array(),
-                            12.,
-                        );
-                        s.circle(
-                            x + if *on { 38. } else { 12. },
-                            ctl.y + 15.,
-                            9.,
-                            text.to_array(),
-                            0.,
-                        );
-                        s.text(
-                            x - 10.,
-                            ctl.y + 7.,
-                            &crate::custom_help::fit_label(s, label, w - 64., 0.78),
-                            0.78,
-                            text.to_array(),
-                            2,
-                        );
-                        if clicked {
-                            out.mutation = Some(SettingsMutation::SetBool { ptr, value: !*on });
-                        }
-                    }
-                    SettingValueKind::Float { .. } | SettingValueKind::IntSlider { .. } => {
-                        let (v, min, max) = match item.kind {
-                            SettingValueKind::Float { val, min, max, .. } => (val, min, max),
-                            SettingValueKind::IntSlider { val, min, max, .. } => {
-                                (val as f32, min as f32, max as f32)
-                            }
-                            _ => unreachable!(),
-                        };
-                        let span = (max - min).max(f32::EPSILON);
-                        draw_slider(
-                            s,
-                            ctl,
-                            "",
-                            &crate::custom_help::fit_label(s, label, w, 0.8),
-                            (v - min) / span,
-                            hot,
-                            if disabled { t.text_muted } else { t.accent },
-                            t,
-                        );
-                        if clicked && over(ctl) {
-                            self.drag = Some(ptr);
-                        }
-                        if self.drag == Some(ptr)
-                            && interactive
-                            && !disabled
-                            && (p.left_down || clicked)
-                        {
-                            let next = min + ((p.x - ctl.x) / w).clamp(0., 1.) * span;
-                            out.mutation = Some(match item.kind {
-                                SettingValueKind::IntSlider { step, .. } => {
-                                    let step = step.max(1) as f32;
-                                    int_mutation(
-                                        item,
-                                        (min + ((next - min) / step).round() * step)
-                                            .clamp(min, max.max(min))
-                                            as i32,
-                                    )
-                                }
-                                _ => SettingsMutation::SetFloat { ptr, value: next },
-                            });
-                        }
-                    }
-                    SettingValueKind::Int { .. } | SettingValueKind::HashEnum { .. } => {
-                        let prev = Rect::new(ctl.x, ctl.y, 30., 30.);
-                        let next = Rect::new(ctl.x + w - 30., ctl.y, 30., 30.);
-                        draw_button(s, prev, "<", false, hot && over(prev), !disabled, t);
-                        draw_button(s, next, ">", false, hot && over(next), !disabled, t);
-                        s.text(
-                            ctl.x + w / 2.,
-                            ctl.y + 7.,
-                            &crate::custom_help::fit_label(s, label, w - 70., 0.76),
-                            0.76,
-                            text.to_array(),
-                            1,
-                        );
-                        if clicked && (over(prev) || over(next)) {
-                            let forward = over(next);
-                            out.mutation = match item.kind {
-                                SettingValueKind::Int {
-                                    val,
-                                    min,
-                                    max,
-                                    step,
-                                } => {
-                                    let step = step.max(1);
-                                    Some(int_mutation(
-                                        item,
-                                        if forward {
-                                            val.saturating_add(step).min(max)
-                                        } else {
-                                            val.saturating_sub(step).max(min)
-                                        },
-                                    ))
-                                }
-                                SettingValueKind::HashEnum { idx, max, .. } if max > 0 => {
-                                    let idx = if forward {
-                                        if idx >= max { 0 } else { idx + 1 }
-                                    } else if idx <= 0 {
-                                        max
-                                    } else {
-                                        idx - 1
-                                    };
-                                    Some(SettingsMutation::SetHashEnumIndex { ptr, idx })
-                                }
-                                _ => None,
-                            };
-                        }
-                    }
-                    SettingValueKind::Action => {
-                        draw_button(s, ctl, "Run", false, hot, !disabled, t);
-                        if clicked {
-                            out.mutation = action_mutation_for_item(item);
-                        }
-                    }
-                    _ => s.text(
-                        ctl.x + w,
-                        ctl.y + 7.,
-                        &crate::custom_help::fit_label(s, label, w, 0.78),
-                        0.78,
-                        text.to_array(),
-                        2,
-                    ),
-                }
-            }
-        }
-        s.pop_clip();
-        if height > rows.h {
-            let h = rows.h * rows.h / height;
-            s.rect(
-                rows.x + rows.w + 4.,
-                rows.y + self.scroll / height * rows.h,
-                4.,
-                h,
-                t.accent.to_array(),
-                2.,
-            );
-        }
-        let mut items = self.snapshot.sections.iter().flat_map(|sec| &sec.items);
-        if let Some(item) = items
-            .clone()
-            .find(|i| Some(i.ptr) == self.selected)
-            .or_else(|| items.next())
-        {
-            let area = inset(details);
-            s.push_clip(area.x, area.y, area.w, area.h);
-            let mut y = area.y;
-            let reason = if item.disabled || item.state != 0 {
-                if item.disabled_reason.is_empty() {
-                    "Disabled"
-                } else {
-                    &item.disabled_reason
-                }
-            } else {
-                ""
-            };
-            for (text, scale, color) in [
-                (item.title.as_str(), 0.94, t.text_primary),
-                (value_label(item), 0.86, t.accent),
-                (reason, 0.78, t.accent),
-                (item.desc.as_str(), 0.78, t.text_muted),
-            ] {
-                if text.is_empty() {
-                    continue;
-                }
-                for line in crate::custom_settings::wrap_text(text, (area.w / 8.) as usize) {
-                    for part in crate::custom_help::split_to_width(s, &line, area.w, scale) {
-                        s.text(area.x, y, part, scale, color.to_array(), 0);
-                        y += 21.;
-                    }
-                }
-                y += 10.;
-            }
-            s.pop_clip();
-        }
-        out
+        "speakers" => ["Auto", "Stereo", "5.1", "7.1"].get(idx).copied(),
+        "skip videos" => ["Off", "Intro", "Not Looping", "All"].get(idx).copied(),
+        _ => None,
     }
 }
 
 #[cfg(test)]
 pub(crate) fn test_action(action_hash: u32) -> SettingItemInfo {
     SettingItemInfo {
+        native: Default::default(),
         ptr: 0x12345678,
         action_hash,
         template_hash: crate::custom_settings::TPL_ACTION,
@@ -533,34 +135,103 @@ mod tests {
 
     #[test]
     fn panels_and_pill_fit() {
-        let [top, left, center, right] = pengvin_layout_rects(1280., 720.);
-        assert!(
-            top.y + top.h <= left.y
-                && left.x + left.w <= center.x
-                && center.x + center.w <= right.x
-        );
-        for r in [
-            top,
-            left,
-            center,
-            right,
-            CustomPengvinMenu::stock_pill_rect(1280.),
-        ] {
+        let layout = super::super::custom_settings::SettingsLayout::new(1280., 720.);
+        let (top, left, center, right) = (layout.stock, layout.rail.bounds, layout.list, layout.inspector);
+        for (w, h) in [(1280., 720.), (1920., 1080.), (3440., 1440.)] {
+            let rail = crate::custom_settings::settings_test_rail(w, h);
+            assert_eq!(rail, crate::ui_kit::LeftRail::new(crate::ui_kit::EditorialGrid::new(w, h), h));
+        }
+        assert!(top.y + top.h <= left.y && left.x + left.w <= center.x && center.x + center.w <= right.x);
+        for r in [top, left, center, right, CustomPengvinMenu::stock_pill_rect(1280.)] {
             assert!(r.x >= 0. && r.y >= 0. && r.x + r.w <= 1280. && r.y + r.h <= 720.);
         }
     }
     #[test]
+    fn action_verbs_and_host_value_fallbacks_are_semantic() {
+        let mut mark = test_action(0x1001);
+        mark.title = "Mark This Moment".into();
+        assert_eq!(action_verb(&mark, true), "Mark");
+        mark.title = "Record Controls".into();
+        assert_eq!(action_verb(&mark, true), "Record");
+        mark.title = "Run benchmark".into();
+        assert_eq!(action_verb(&mark, true), "Run");
+        mark.title = "Calibration".into();
+        assert_eq!(action_verb(&mark, false), "Open");
+
+        let mut sp = test_action(0);
+        sp.kind = SettingValueKind::Int { val: 0, min: 0, max: 3, step: 1 };
+        sp.title = "Speakers".into();
+        assert_eq!(pengvin_value_fallback(&sp), Some("Auto"));
+        sp.kind = SettingValueKind::Int { val: 2, min: 0, max: 3, step: 1 };
+        assert_eq!(pengvin_value_fallback(&sp), Some("5.1"));
+        sp.title = "Skip videos".into();
+        sp.kind = SettingValueKind::Int { val: 1, min: 0, max: 3, step: 1 };
+        assert_eq!(pengvin_value_fallback(&sp), Some("Intro"));
+        sp.title = "Mute".into();
+        sp.kind = SettingValueKind::Int { val: 1, min: 0, max: 1, step: 1 };
+        assert_eq!(pengvin_value_fallback(&sp), Some("On"));
+    }
+
+    #[test]
+    fn mods_back_requires_a_live_enabled_action_and_released_enter() {
+        use crate::custom_settings::{MutationQueue, SettingsSectionInfo};
+        let mut snap = SettingsSnapshot {
+            is_pengvin: true,
+            sections: vec![SettingsSectionInfo { title: "Mods".into(), items: vec![test_action(0x505F_0001)] }],
+            ..Default::default()
+        };
+        let expected = SettingsMutation::TriggerPengvinAction { action_hash: 0x505F_0001 };
+        assert_eq!(mods_back(&snap), Some(expected));
+        let mut queue = MutationQueue::default();
+        queue.push(&snap, expected);
+        assert!(queue.pop(true).is_none());
+        assert_eq!(queue.pop(false).unwrap().mutation, expected);
+        assert!(queue.empty());
+        snap.is_pengvin = false;
+        assert_eq!(mods_back(&snap), None);
+        snap.is_pengvin = true;
+        snap.sections[0].items[0].disabled = true;
+        assert_eq!(mods_back(&snap), None);
+        snap.sections[0].items.clear();
+        assert_eq!(mods_back(&snap), None);
+    }
+
+    #[test]
+    fn shared_footer_only_dispatches_the_mods_subpage_back_action() {
+        use crate::custom_settings::SettingsSectionInfo;
+        let mut menu = CustomPengvinMenu::default();
+        menu.snapshot.is_pengvin = true;
+        menu.snapshot.sections.push(SettingsSectionInfo { title: "Mods".into(), items: vec![test_action(MODS_BACK)] });
+        let mut packs = crate::theme::PackManager::new(std::env::temp_dir().join("viui_mods_footer"));
+        let theme = packs.active_pack().theme.resolve();
+        let ov = crate::svg_atlas::tests::test_overlay();
+        let grid = crate::ui_kit::EditorialGrid::new(ov.width, ov.height);
+        let hint = grid.dismissal(ov.height);
+        let pointer =
+            crate::input::PointerFrame { x: hint.x + 5., y: hint.y + 5., left_pressed: true, ..Default::default() };
+        let mut draw = |menu: &mut CustomPengvinMenu| {
+            menu.render_and_interact(
+                Default::default(),
+                &ov,
+                &mut Default::default(),
+                pointer,
+                &mut packs,
+                &theme,
+                true,
+            )
+            .mutation
+        };
+        assert_eq!(draw(&mut menu), Some(SettingsMutation::TriggerPengvinAction { action_hash: MODS_BACK }));
+        menu.snapshot.sections[0].items[0].action_hash = 42;
+        assert!(draw(&mut menu).is_none());
+    }
+
+    #[test]
     fn actions_route_by_hash() {
         let mut item = test_action(77);
-        assert_eq!(
-            action_mutation_for_item(&item),
-            Some(SettingsMutation::TriggerPengvinAction { action_hash: 77 })
-        );
+        assert_eq!(action_mutation_for_item(&item), Some(SettingsMutation::TriggerPengvinAction { action_hash: 77 }));
         item.action_hash = 0;
-        assert_eq!(
-            action_mutation_for_item(&item),
-            Some(SettingsMutation::TriggerAction { ptr: item.ptr })
-        );
+        assert_eq!(action_mutation_for_item(&item), Some(SettingsMutation::TriggerAction { ptr: item.ptr }));
         item.disabled = true;
         assert_eq!(action_mutation_for_item(&item), None);
     }
