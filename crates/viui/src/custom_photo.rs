@@ -3,6 +3,7 @@ use crate::fwui_hooks::PhotoTelemetrySnapshot;
 use crate::input::PointerFrame;
 use crate::render::{CustomFontCache, Rect, draw_button};
 use crate::theme::{ColorRgba, ResolvedTheme};
+use crate::ui_kit::{BONE, display, draw_hairline, draw_setting_row, draw_wayfinding_bar, wash};
 use pengvin_mod::overlay::Overlay;
 
 #[derive(Default, Debug, PartialEq)]
@@ -69,7 +70,7 @@ fn sanitize_stock_text(text: &str) -> std::borrow::Cow<'_, str> {
 
 fn label(
     s: &Overlay,
-    f: &mut CustomFontCache,
+    _f: &mut CustomFontCache,
     r: Rect,
     text: &str,
     px: f32,
@@ -77,17 +78,13 @@ fn label(
     center: bool,
 ) {
     let text = sanitize_stock_text(text);
-    let size = px
-        .min(px * r.w / f.measure_named(s, "sans", &text, px).0.max(1.))
-        .max(10.);
+    let target = px.max(13.5);
     s.push_clip(r.x, r.y, r.w, r.h);
-    f.draw_text_aligned(
+    crate::ui_kit::body(
         s,
-        "sans",
-        r.x + if center { r.w / 2. } else { 0. },
-        r.y + (r.h - size) / 2.,
+        r,
         &text,
-        size,
+        target,
         color,
         i32::from(center),
     );
@@ -173,32 +170,32 @@ impl CustomPhotoMenu {
             capture_zone: Some(panel),
             ..Default::default()
         };
-        let (left, right, inner, bottom) = (x + 10., x + w - 10., w - 20., y + h);
+        let (left, right, inner, bottom) = (x + 12., x + w - 12., w - 24., y + h);
         let accent = t.accent.to_array();
-        let bg = t.surface_bg.to_array();
-        s.rect(x, y, w, h, bg, t.corner_radius);
+        let bg = t.surface_bg.with_alpha(0.90).to_array();
+        s.rect(x, y, w, h, bg, 0.);
+        s.outline(x, y, w, h, t.surface_border.to_array(), 0., 1.);
         let button = |f: &mut CustomFontCache, r: Rect, text: &str, active: bool, enabled: bool| {
             let hot = enabled && r.contains(p.x, p.y);
-            s.rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                if active || hot {
-                    t.accent_soft
+            if active {
+                if r.w >= 110. {
+                    draw_wayfinding_bar(s, r, BONE);
                 } else {
-                    t.surface_alt
+                    s.rect(r.x, r.y, r.w, r.h, BONE.to_array(), 0.);
                 }
-                .to_array(),
-                5.,
-            );
+            } else if hot {
+                s.rect(r.x, r.y, r.w, r.h, wash(t).to_array(), 0.);
+            }
+            let text_pad = if active && r.w >= 110. { 12. } else { 4. };
             label(
                 s,
                 f,
-                Rect::new(r.x + 2., r.y, r.w - 4., r.h),
+                Rect::new(r.x + 2., r.y, (r.w - text_pad).max(0.), r.h),
                 text,
                 14.,
-                if enabled {
+                if active {
+                    t.surface_bg
+                } else if enabled {
                     t.text_primary
                 } else {
                     t.text_muted
@@ -207,14 +204,14 @@ impl CustomPhotoMenu {
             );
             hot && p.left_pressed
         };
-        label(
+        display(
             s,
             f,
-            Rect::new(left, y + 9., inner - 179., 30.),
+            Rect::new(left, y + 6., inner - 179., 34.),
             "PHOTO STUDIO",
-            21.,
+            26.,
             t.text_primary,
-            false,
+            0,
         );
         for (offset, width, text, action) in [
             (174., 94., "Stock Photo", ToggleCustom),
@@ -246,6 +243,7 @@ impl CustomPhotoMenu {
             }
         }
 
+        draw_hairline(s, left, y + 79., inner, t);
         let top = y + 89.;
         let visible = (((bottom - 121. - top) / 54.) as usize).max(1);
         let list = Rect::new(left, top, inner, visible as f32 * 54.);
@@ -275,27 +273,15 @@ impl CustomPhotoMenu {
             let ry = top + i as f32 * 54.;
             let idx = row.index;
             let hot = !row.disabled && Rect::new(left, ry, inner, 50.).contains(p.x, p.y);
+            let focused = row.selected
+                || photo.selected_row == idx as i32
+                || (photo.selected_row < 0 && !photo.description.is_empty() && i == 0 && *first == 0);
             let ink = if row.disabled {
                 t.text_muted
             } else {
                 t.text_primary
             };
-            s.rect(
-                left,
-                ry,
-                inner,
-                50.,
-                if hot || row.selected {
-                    t.accent_soft
-                } else {
-                    t.surface_alt
-                }
-                .to_array(),
-                4.,
-            );
-            if row.selected {
-                s.rect(left, ry, 3., 50., accent, 1.);
-            }
+            draw_setting_row(s, Rect::new(left, ry, inner, 50.), focused, hot);
             let slider = row.kind == "slider";
             let cy = if slider { ry + 4. } else { ry + 11. };
             let mut end = right - 6.;
@@ -365,13 +351,15 @@ impl CustomPhotoMenu {
                             }
                         }
                         let start = row.meter_start_frac.clamp(0., 1.);
+                        // Opaque inactive track (#85817A) ensures >= 3:1 contrast against matte panel.
+                        let track_inactive = [133. / 255., 129. / 255., 122. / 255., 1.0];
                         s.rect(
                             track.x,
                             ry + 39.,
                             track.w,
                             4.,
-                            t.surface_border.to_array(),
-                            2.,
+                            track_inactive,
+                            0.,
                         );
                         s.rect(
                             track.x + track.w * start.min(frac),
@@ -379,7 +367,7 @@ impl CustomPhotoMenu {
                             track.w * (frac - start).abs(),
                             4.,
                             accent,
-                            2.,
+                            0.,
                         );
                         s.circle(track.x + track.w * frac, ry + 41., 5., accent, 0.);
                     }
@@ -467,9 +455,9 @@ impl CustomPhotoMenu {
                 f,
                 Rect::new(
                     left + (i % 2) as f32 * (bw + 6.),
-                    bottom - 66. + (i / 2) as f32 * 30.,
+                    bottom - 72. + (i / 2) as f32 * 34.,
                     bw,
-                    26.,
+                    30.,
                 ),
                 text,
                 i == 0,
@@ -480,62 +468,56 @@ impl CustomPhotoMenu {
         }
         let available = sw - right - 58.;
         if available > 80. {
-            let hints = photo
+            let entries: Vec<(&str, &str, &str)> = photo
                 .prompts
                 .iter()
-                .map(|v| {
-                    if v.key.is_empty() {
-                        v.label.clone()
-                    } else {
-                        format!("{} [{}]", v.label, v.key)
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join("   ·   ");
-            let hints = lines(s, f, &hints, available);
-            if !hints.is_empty() {
-                let width = hints
+                .map(|v| (v.key.as_str(), "", v.label.as_str()))
+                .collect();
+            if !entries.is_empty() {
+                let mut total_w = 16.0_f32;
+                let widths: Vec<f32> = entries
                     .iter()
-                    .map(|line| f.measure_named(s, "sans", line, 14.).0)
-                    .fold(0., f32::max)
-                    .min(available);
-                let height = hints.len() as f32 * 19. + 12.;
-                s.rect(
-                    sw - width - 38.,
-                    sh - height - 18.,
-                    width + 20.,
-                    height,
-                    bg,
-                    9.,
-                );
-                for (i, line) in hints.iter().enumerate() {
-                    label(
-                        s,
-                        f,
-                        Rect::new(
-                            sw - width - 28.,
-                            sh - height - 12. + 19. * i as f32,
-                            width,
-                            19.,
-                        ),
-                        line,
-                        14.,
-                        t.text_primary,
-                        true,
-                    );
+                    .map(|(k, _, lbl)| {
+                        let kw = if k.is_empty() {
+                            0.
+                        } else {
+                            (s.measure(k, crate::ui_kit::body_scale(s, 13.5)).0 + 12.).max(24.) + 6.
+                        };
+                        let lw = s.measure(lbl, crate::ui_kit::body_scale(s, 13.5)).0 + 12.;
+                        kw + lw
+                    })
+                    .collect();
+                total_w += widths.iter().sum::<f32>();
+                let bar_w = total_w.min(available);
+                let bar_h = 34.;
+                let bx = sw - bar_w - 18.;
+                let by = sh - bar_h - 18.;
+                s.rect(bx, by, bar_w, bar_h, bg, 0.);
+                s.outline(bx, by, bar_w, bar_h, t.surface_border.to_array(), 0., 1.);
+                let mut cx = bx + 10.;
+                s.push_clip(bx, by, bar_w, bar_h);
+                for (entry, cw) in entries.into_iter().zip(widths) {
+                    if cx + cw > bx + bar_w + 2. {
+                        break;
+                    }
+                    crate::ui_kit::draw_shortcut(s, Rect::new(cx, by + 2., cw, bar_h - 4.), 1.0, t, entry);
+                    cx += cw;
                 }
+                s.pop_clip();
             }
             if photo.toast_visible && !photo.toast_text.is_empty() {
                 let width =
-                    (f.measure_named(s, "sans", &photo.toast_text, 16.).0 + 36.).min(available);
+                    (s.measure(&photo.toast_text, crate::ui_kit::body_scale(s, 14.5)).0 + 28.)
+                        .min(available);
                 let tx = right + 30. + (available - width) / 2.;
-                s.rect(tx, y, width, 38., bg, 8.);
+                s.rect(tx, y, width, 36., bg, 0.);
+                s.outline(tx, y, width, 36., t.surface_border.to_array(), 0., 1.);
                 label(
                     s,
                     f,
-                    Rect::new(tx + 8., y, width - 16., 38.),
+                    Rect::new(tx + 8., y, width - 16., 36.),
                     &photo.toast_text,
-                    16.,
+                    14.5,
                     t.text_primary,
                     true,
                 );

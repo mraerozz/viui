@@ -5,6 +5,11 @@ use crate::help_markup::{HelpIconAtlas, HelpRun, parse_help_markup};
 use crate::input::PointerFrame;
 use crate::render::{CustomFontCache, Rect, draw_button};
 use crate::theme::ResolvedTheme;
+use crate::ui_kit::{
+    BONE, EditorialGrid, LeftRail, RailState, Scrim, body as ui_body, display,
+    draw_directional_scrim, draw_footer_legend, draw_hairline, draw_setting_row, draw_shortcut,
+    draw_wayfinding_bar, wash,
+};
 use pengvin_mod::overlay::Overlay;
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,20 +133,26 @@ enum Inline<'a> {
     Key(&'a str),
     Icon(&'static str, &'a str),
 }
-const LINE: f32 = 32.;
-const SCALE: f32 = 0.88;
+const LINE: f32 = 28.;
+const SCALE: f32 = 1.0;
 fn typeset<'a>(
     s: &Overlay,
     paragraphs: &'a [Vec<HelpRun>],
     width: f32,
+    sc: f32,
 ) -> (Vec<(Rect, Inline<'a>)>, f32) {
     let mut pieces = Vec::new();
     let mut y = 0.;
     let space = s.measure(" ", SCALE).0.max(4.);
+    let key_px = 13.5 * sc;
+    let ks = crate::ui_kit::body_scale(s, key_px);
     for runs in paragraphs {
+        if runs.is_empty() {
+            continue;
+        }
         let mut x = 0.;
         let mut gap = 0.;
-        let mut place = |piece: Inline<'a>, w: f32, whitespace: bool| {
+        let mut place = |piece: Inline<'a>, w: f32, h: f32, whitespace: bool| {
             if whitespace {
                 gap = space;
                 return;
@@ -153,7 +164,7 @@ fn typeset<'a>(
             if x > 0. {
                 x += gap
             }
-            pieces.push((Rect::new(x, y, w, 26.), piece));
+            pieces.push((Rect::new(x, y, w, h), piece));
             x += w;
             gap = 0.;
         };
@@ -163,24 +174,27 @@ fn typeset<'a>(
                     for token in t.split_inclusive(' ') {
                         let word = token.trim_end();
                         for part in split_to_width(s, word, width, SCALE) {
-                            place(Inline::Word(part), s.measure(part, SCALE).0, false);
+                            place(Inline::Word(part), s.measure(part, SCALE).0, 26., false);
                         }
                         if token.ends_with(' ') {
-                            place(Inline::Word(""), 0., true);
+                            place(Inline::Word(""), 0., 26., true);
                         }
                     }
                 }
-                HelpRun::Keycap(k) => place(
-                    Inline::Key(k),
-                    (s.measure(k, 0.78).0 + 20.).min(width),
-                    false,
-                ),
+                HelpRun::Keycap(k) => {
+                    place(
+                        Inline::Key(k),
+                        (s.measure(k, ks).0 + 20. * sc).min(width),
+                        26. * sc,
+                        false,
+                    );
+                }
                 HelpRun::Icon { icon_id, label, .. } => {
-                    place(Inline::Icon(icon_id, label), 30., false)
+                    place(Inline::Icon(icon_id, label), 30., 26., false)
                 }
             }
         }
-        y += LINE + 6.;
+        y += LINE + 14. * sc;
     }
     (pieces, y)
 }
@@ -236,10 +250,24 @@ impl CustomHelpMenu {
         snap: &HelpSnapshot,
         raw_description: Option<&str>,
     ) -> CustomHelpOutput {
-        let [bar, rail, pane] = help_layout_rects(s.width, s.height);
+        let grid = EditorialGrid::new(s.width, s.height);
+        let left_rail = LeftRail::new(grid, s.height);
+        let sc = left_rail.scale;
+        let header_y = ((s.height - 720. * sc) * 0.5 + 40. * sc).round();
+        let footer = grid.footer(s.height);
+        let hint = grid.dismissal(s.height);
+        let content_top = left_rail.bounds.y;
+        let content_h = (footer.y - content_top - 26. * sc).max(120. * sc);
+
+        let articles_x = left_rail.bounds.x + left_rail.bounds.w + 24. * sc;
+        let articles_w = (268. * sc).min(grid.content_w * 0.25);
+        let rail = Rect::new(articles_x, content_top, articles_w, content_h);
+        let pane_x = rail.x + rail.w + 36. * sc;
+        let pane_w = (grid.content_x + grid.content_w - pane_x).max(260. * sc);
+        let pane = Rect::new(pane_x, content_top, pane_w, content_h);
         let over = |r: Rect| r.contains(p.x, p.y);
         let mut out = CustomHelpOutput {
-            hovered: [bar, rail, pane].into_iter().any(over),
+            hovered: over(left_rail.bounds) || over(rail) || over(pane),
             ..Default::default()
         };
         let key = (snap.title_hash, snap.secondary_index, snap.primary_index);
@@ -251,67 +279,62 @@ impl CustomHelpMenu {
             self.body = Scroll::default();
             self.article = Some(key);
         }
-        s.rect(
-            0.,
-            0.,
-            s.width,
-            s.height,
-            t.surface_bg.with_alpha(0.96).to_array(),
-            0.,
+
+        draw_directional_scrim(s, t, Scrim::Settings);
+        display(
+            s,
+            fonts,
+            Rect::new(grid.content_x, header_y, 240. * sc, 42. * sc),
+            "HELP",
+            34. * sc,
+            t.text_primary,
+            0,
         );
-        for r in [bar, rail, pane] {
-            s.rect(
-                r.x,
-                r.y,
-                r.w,
-                r.h,
-                t.surface_alt.with_alpha(0.62).to_array(),
-                10.,
-            );
-            s.outline(r.x, r.y, r.w, r.h, t.surface_border.to_array(), 10., 1.);
-        }
-        fonts.draw_heading(s, bar.x + 16., bar.y + 9., "HELP", 18., t.accent);
-        s.text(bar.x + 16., bar.y + 34., "[Q] [E]", 0.74, t.text_muted.to_array(), 0);
-        let back = Rect::new(bar.x + bar.w - 122., bar.y + 13., 110., 34.);
-        let stock = Rect::new(back.x - 122., back.y, 112., 34.);
-        for (r, label, action) in [
-            (back, "Back [Esc]", HelpUiAction::Back),
-            (stock, "Stock Help", HelpUiAction::ToggleCustom),
-        ] {
-            draw_button(s, r, label, false, over(r), true, t);
-            if over(r) && p.left_pressed {
-                out.action = action;
+        let stock = Rect::new(grid.content_x + grid.content_w - 110. * sc, header_y + 4. * sc, 110. * sc, 34. * sc);
+        if over(stock) {
+            draw_wayfinding_bar(s, stock, wash(t));
+            if p.left_pressed {
+                out.action = HelpUiAction::ToggleCustom;
             }
         }
-        let x = bar.x + 86.;
-        let step = (stock.x - x - 8.) / snap.categories.len().max(1) as f32;
+        ui_body(s, stock, "Stock UI", 14. * sc, if over(stock) { t.text_primary } else { t.text_muted }, 1);
+
+        // Unified Left Navigation Rail for Help categories (matches Pause / Settings / PengVIn)
         for (i, c) in snap.categories.iter().enumerate() {
-            let r = Rect::new(x + i as f32 * step, back.y, (step - 6.).max(0.), 34.);
-            let label = fit_label(s, &c.label, r.w - 14., 0.78);
+            let r = left_rail.row(i);
+            if r.y + r.h > footer.y - 12. * sc {
+                break;
+            }
             let active = c.source_index as i32 == snap.primary_index;
-            draw_button(s, r, "", active, over(r), true, t);
-            let center = r.x + r.w * 0.5 + if active { 7. } else { 0. };
-            s.text(center, r.y + 10., &label, 0.78, t.text_primary.to_array(), 1);
-            if over(r) && p.left_pressed {
+            let state = if active {
+                RailState::Focused
+            } else if over(r) {
+                RailState::Parent
+            } else {
+                RailState::Idle
+            };
+            left_rail.draw(s, fonts, t, r, &c.label, state, false);
+            if !active && over(r) && p.left_pressed {
                 out.action = category(c.source_index);
             }
         }
 
-        let inner = Rect::new(rail.x + 12., rail.y + 10., rail.w - 24., rail.h - 20.);
-        let height = snap
+        // Article list column
+        let inner = Rect::new(rail.x, rail.y, rail.w, rail.h);
+        let height: f32 = snap
             .sections
             .iter()
-            .map(|sec| 32. + sec.articles.len() as f32 * 42.)
+            .map(|sec| 32. * sc + sec.articles.len() as f32 * 40. * sc)
             .sum();
         if changed {
             let mut top = 0.;
             for sec in &snap.sections {
-                top += 32.;
-                for article in &sec.articles {
-                    if article.ordinal as i32 == snap.secondary_index {
-                        self.rail.target = self.rail.target.min(top).max(top + 42. - inner.h);
+                top += 32. * sc;
+                for a in &sec.articles {
+                    if a.ordinal as i32 == snap.secondary_index {
+                        self.rail.target = self.rail.target.min(top).max(top + 40. * sc - inner.h);
                     }
-                    top += 42.;
+                    top += 40. * sc;
                 }
             }
         }
@@ -319,85 +342,74 @@ impl CustomHelpMenu {
         let mut y = inner.y - self.rail.update(delta, height, inner.h);
         s.push_clip(inner.x, inner.y, inner.w, inner.h);
         for sec in &snap.sections {
-            s.text(
-                inner.x + 6.,
-                y + 8.,
-                &fit_label(s, &sec.label, inner.w - 12., 0.76),
-                0.76,
-                t.accent.to_array(),
-                0,
-            );
-            y += 32.;
+            if y >= inner.y - 1. && y + 26. * sc <= inner.y + inner.h + 1. {
+                ui_body(s, Rect::new(inner.x + 8. * sc, y, inner.w - 16. * sc, 26. * sc), &sec.label, 12. * sc, t.accent, 0);
+            }
+            y += 32. * sc;
             for a in &sec.articles {
-                let r = Rect::new(inner.x, y, inner.w, 36.);
-                y += 42.;
-                if y < inner.y || r.y > inner.y + inner.h {
+                let r = Rect::new(inner.x, y, inner.w, 36. * sc);
+                y += 40. * sc;
+                if r.y < inner.y - 1. || r.y + r.h > inner.y + inner.h + 1. {
                     continue;
                 }
+                let active = a.ordinal as i32 == snap.secondary_index;
                 let hovered = over(inner) && over(r);
-                draw_button(
-                    s,
-                    r,
-                    &fit_label(s, &a.label, r.w - 32., 0.84),
-                    a.ordinal as i32 == snap.secondary_index,
-                    hovered,
-                    true,
-                    t,
-                );
+                draw_setting_row(s, r, active, hovered);
+                ui_body(s, Rect::new(r.x + 12. * sc, r.y, r.w - 20. * sc, r.h), &a.label, 14. * sc, if active { BONE } else { t.text_primary }, 0);
                 if hovered && p.left_pressed {
                     out.action = article(snap.primary_index, a.ordinal);
                 }
             }
         }
         s.pop_clip();
-        let body = Rect::new(pane.x + 24., pane.y + 76., pane.w - 48., pane.h - 96.);
-        s.text(
-            body.x,
-            pane.y + 21.,
-            &fit_label(s, &snap.title, body.w, 1.16),
-            1.16,
-            t.text_primary.to_array(),
+
+        // Publication reader pane (55-70ch measure)
+        s.rect(pane.x - 18. * sc, pane.y, 1., pane.h, t.surface_border.to_array(), 0.);
+        let measure_w = pane.w.min(480. * sc);
+        display(
+            s,
+            fonts,
+            Rect::new(pane.x, pane.y, measure_w, 40. * sc),
+            &snap.title,
+            30. * sc,
+            t.text_primary,
             0,
         );
-        s.rect(
-            body.x,
-            pane.y + 56.,
-            body.w,
-            1.,
-            t.surface_border.to_array(),
-            0.,
-        );
+        draw_hairline(s, pane.x, pane.y + 44. * sc, measure_w, t);
+        let body_rect = Rect::new(pane.x, pane.y + 60. * sc, measure_w, (pane.h - 60. * sc).max(40. * sc));
         let paragraphs = parse_help_markup(
             raw_description
                 .filter(|v| !v.is_empty())
                 .unwrap_or(&snap.description),
         );
-        let (pieces, total) = typeset(s, &paragraphs, body.w);
+        let (pieces, total) = typeset(s, &paragraphs, body_rect.w, sc);
         let delta = if over(pane) { p.wheel as f32 * 72. } else { 0. };
-        let offset = self.body.update(delta + 72. * (i32::from(keys.left) - i32::from(keys.right)) as f32, total, body.h);
-        s.push_clip(body.x, body.y, body.w, body.h);
+        let offset = self.body.update(delta + 72. * (i32::from(keys.left) - i32::from(keys.right)) as f32, total, body_rect.h);
+        s.push_clip(body_rect.x, body_rect.y, body_rect.w, body_rect.h);
         for (r, piece) in pieces {
-            let x = body.x + r.x;
-            let y = body.y + r.y - offset;
-            if y + r.h < body.y || y > body.y + body.h {
+            let x = body_rect.x + r.x;
+            let y = body_rect.y + r.y - offset;
+            if y + r.h < body_rect.y || y > body_rect.y + body_rect.h {
                 continue;
             }
             match piece {
-                Inline::Word(word) => s.text(x, y + 5., word, SCALE, t.text_primary.to_array(), 0),
+                Inline::Word(word) => s.text(x, y + 4., word, SCALE, t.text_primary.to_array(), 0),
                 Inline::Key(k) => {
-                    s.rect(x, y, r.w, r.h, t.surface_alt.to_array(), 6.);
-                    s.outline(x, y, r.w, r.h, t.surface_border.to_array(), 6., 1.);
-                    s.text(
-                        x + r.w / 2.,
-                        y + 6.,
-                        &fit_label(s, k, r.w - 10., 0.78),
-                        0.78,
-                        t.text_primary.to_array(),
+                    let key_px = 13.5 * sc;
+                    let ks = crate::ui_kit::body_scale(s, key_px);
+                    s.rect(x, y, r.w, r.h, t.surface_alt.to_array(), 1.);
+                    s.outline(x, y, r.w, r.h, t.text_muted.with_alpha(0.65).to_array(), 1., 1.);
+                    ui_body(
+                        s,
+                        Rect::new(x + 4. * sc, y, (r.w - 8. * sc).max(0.), r.h),
+                        &fit_label(s, k, (r.w - 8. * sc).max(0.), ks),
+                        key_px,
+                        t.text_primary,
                         1,
                     );
                 }
                 Inline::Icon(id, label) => {
-                    s.rect(x, y, r.w, r.h, t.accent.with_alpha(0.16).to_array(), 7.);
+                    s.rect(x, y, r.w, r.h, t.accent.with_alpha(0.16).to_array(), 4.);
                     if !self.atlas.draw_icon(s, id, x + 5., y + 3., 20., t.accent) {
                         let initial = label.chars().next().unwrap_or('?').to_string();
                         s.text(x + 15., y + 5., &initial, SCALE, t.accent.to_array(), 1);
@@ -406,18 +418,34 @@ impl CustomHelpMenu {
             }
         }
         s.pop_clip();
-        for (r, h, offset) in [(inner, height, self.rail.position), (body, total, offset)] {
+        for (r, h, offset) in [(inner, height, self.rail.position), (body_rect, total, offset)] {
             if h > r.h {
                 s.rect(
-                    r.x + r.w + 5.,
+                    r.x + r.w + 8. * sc,
                     r.y + offset * r.h / h,
-                    3.,
-                    r.h * r.h / h,
-                    t.accent.to_array(),
-                    1.5,
+                    2.,
+                    (r.h * r.h / h).max(24. * sc),
+                    t.text_muted.to_array(),
+                    1.,
                 );
             }
         }
+
+        draw_footer_legend(
+            s,
+            Rect { w: hint.x - footer.x, ..footer },
+            sc,
+            t,
+            [("Q", "E", "Category"), ("↑", "↓", "Article"), ("", "", "")],
+        );
+        draw_hairline(s, hint.x, hint.y - 7. * sc, hint.w, t);
+        if over(hint) {
+            draw_wayfinding_bar(s, hint, wash(t));
+            if p.left_pressed {
+                out.action = HelpUiAction::Back;
+            }
+        }
+        draw_shortcut(s, hint, sc, t, ("Esc", "", "Back"));
         out
     }
 }

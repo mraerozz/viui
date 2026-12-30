@@ -1,8 +1,9 @@
 //! Built-in presentation for the live alert manager and Photo exit prompts.
 use crate::fwui_hooks::AlertModalSnapshot;
 use crate::input::PointerFrame;
-use crate::render::{CustomFontCache, Rect, draw_button};
+use crate::render::{CustomFontCache, Rect};
 use crate::theme::ResolvedTheme;
+use crate::ui_kit::{BONE, EditorialGrid, display, draw_shortcut, draw_wayfinding_bar, wash};
 use pengvin_mod::overlay::Overlay;
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -88,7 +89,7 @@ fn wrap(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
 }
 
 const TITLE_STEP: f32 = 32.0;
-const BODY_STEP: f32 = 22.0;
+const BODY_STEP: f32 = 25.0;
 const CHROME: f32 = 156.0;
 
 fn modal_rect(sw: f32, sh: f32, titles: usize, bodies: usize) -> Rect {
@@ -111,7 +112,7 @@ fn button_rects(card: Rect, dual: bool) -> (Rect, Option<Rect>) {
 
 impl CustomAlertModal {
     pub fn stock_pill_rect(sw: f32) -> Rect {
-        Rect::new((sw - 196.0).max(16.0), 14.0, 182.0, 32.0)
+        Rect::new((sw - 126.0).max(16.0), 14.0, 112.0, 32.0)
     }
 
     fn pill(
@@ -121,8 +122,23 @@ impl CustomAlertModal {
         label: &str,
     ) -> CustomAlertOutput {
         let rect = Self::stock_pill_rect(surface.width);
+        let sc = EditorialGrid::new(surface.width, surface.height).scale.min(1.0);
         let hovered = rect.contains(pointer.x, pointer.y);
-        draw_button(surface, rect, label, true, hovered, true, theme);
+        if hovered {
+            draw_wayfinding_bar(surface, rect, wash(theme));
+        }
+        crate::ui_kit::body(
+            surface,
+            rect,
+            label,
+            14.0 * sc,
+            if hovered {
+                theme.text_primary
+            } else {
+                theme.text_muted
+            },
+            1,
+        );
         CustomAlertOutput {
             hovered,
             action: if hovered && pointer.left_pressed {
@@ -157,7 +173,9 @@ impl CustomAlertModal {
         let mut title = wrap(&alert.title, width, |s| {
             fonts.measure_named(surface, "", s, 25.0).0
         });
-        let mut body = wrap(&alert.body, width, |s| surface.measure(s, 0.94).0);
+        let mut body = wrap(&alert.body, width, |s| {
+            surface.measure(s, crate::ui_kit::body_scale(surface, 14.5)).0
+        });
         let card = modal_rect(sw, sh, title.len(), body.len());
         let available = (card.h - CHROME).max(0.0);
         // Reserve room for the description even when the heading is unusually long.
@@ -175,37 +193,31 @@ impl CustomAlertModal {
         if body.len() > body_limit {
             body.truncate(body_limit);
             if let Some(last) = body.last_mut() {
-                *last = fit(&format!("{last}..."), width, |s| surface.measure(s, 0.94).0);
+                *last = fit(&format!("{last}..."), width, |s| {
+                    surface.measure(s, crate::ui_kit::body_scale(surface, 14.5)).0
+                });
             }
         }
 
         let mut colors = *theme;
-        if is_destructive_alert(alert) {
+        let destructive = is_destructive_alert(alert);
+        if destructive {
             colors.accent = theme.danger;
         }
         let Rect { x, y, w, h } = card;
-        let radius = theme.corner_radius;
-        surface.rect(
-            0.0,
-            0.0,
-            sw,
-            sh,
-            theme.surface_bg.with_alpha(0.76).to_array(),
-            0.0,
-        );
-        surface.rect(x + 3.0, y + 6.0, w, h, [0.0, 0.0, 0.0, 0.36], radius);
-        surface.rect(x, y, w, h, theme.surface_bg.to_array(), radius);
-        surface.outline(x, y, w, h, theme.surface_border.to_array(), radius, 1.25);
-        surface.rect(x + 32.0, y, w - 64.0, 4.0, colors.accent.to_array(), 2.0);
+        let sc = EditorialGrid::new(sw, sh).scale;
+        surface.rect(0.0, 0.0, sw, sh, [0.0, 0.0, 0.0, 0.68], 0.0);
+        surface.rect(x, y, w, h, theme.surface_bg.with_alpha(0.97).to_array(), 0.0);
+        surface.outline(x, y, w, h, theme.surface_border.to_array(), 0.0, 1.0);
+        surface.rect(x, y, w, 2.0 * sc, colors.accent.to_array(), 0.0);
         let mut top = y + 26.0;
         for line in title {
-            fonts.draw_text_aligned(
+            display(
                 surface,
-                "",
-                x + 32.0,
-                top,
+                fonts,
+                Rect::new(x + 32.0, top, w - 64.0, TITLE_STEP),
                 &line,
-                25.0,
+                28.0,
                 theme.text_primary,
                 0,
             );
@@ -213,21 +225,73 @@ impl CustomAlertModal {
         }
         top += 10.0;
         for line in body {
-            surface.text(x + 32.0, top, &line, 0.94, theme.text_primary.to_array(), 0);
+            crate::ui_kit::body(
+                surface,
+                Rect::new(x + 32.0, top, w - 64.0, BODY_STEP),
+                &line,
+                14.5 * sc,
+                theme.text_muted,
+                0,
+            );
             top += BODY_STEP;
         }
 
-        let mut output = Self::pill(surface, pointer, theme, "Stock Modal");
+        let mut output = Self::pill(surface, pointer, theme, "Stock UI");
         let (confirm, cancel) = button_rects(card, alert.has_cancel);
         let mut button = |rect: Rect, label: &str, fallback: &str, primary: bool| {
             let text = if label.trim().is_empty() {
                 fallback
+            } else if destructive
+                && alert.title.to_lowercase().contains("new game")
+                && primary
+                && label.trim().eq_ignore_ascii_case("yes")
+            {
+                "Start New Game"
+            } else if destructive
+                && alert.title.to_lowercase().contains("new game")
+                && !primary
+                && label.trim().eq_ignore_ascii_case("no")
+            {
+                "Cancel"
             } else {
                 label
             };
-            let label = fit(text, rect.w - 38.0, |s| surface.measure(s, 0.84).0);
+            let label = fit(text, rect.w - 28.0, |s| {
+                surface.measure(s, crate::ui_kit::body_scale(surface, 15.0 * sc)).0
+            });
             let hover = rect.contains(pointer.x, pointer.y);
-            draw_button(surface, rect, &label, primary, hover, true, &colors);
+            if primary {
+                draw_wayfinding_bar(
+                    surface,
+                    rect,
+                    if destructive {
+                        theme.danger.with_alpha(if hover { 1.0 } else { 0.88 })
+                    } else if hover {
+                        wash(theme)
+                    } else {
+                        BONE
+                    },
+                );
+                crate::ui_kit::body(
+                    surface,
+                    rect,
+                    &label,
+                    15.0 * sc,
+                    if destructive || !hover {
+                        theme.surface_bg
+                    } else {
+                        theme.text_primary
+                    },
+                    1,
+                );
+            } else {
+                let border = [119. / 255., 115. / 255., 108. / 255., 1.0];
+                surface.outline(rect.x, rect.y, rect.w, rect.h, border, 0.0, 1.0);
+                if hover {
+                    surface.rect(rect.x, rect.y, rect.w, rect.h, wash(theme).to_array(), 0.0);
+                }
+                crate::ui_kit::body(surface, rect, &label, 14.5 * sc, theme.text_primary, 1);
+            }
             output.hovered |= hover;
             if hover && pointer.left_pressed {
                 output.action = AlertUiAction::Respond(primary);
@@ -237,21 +301,21 @@ impl CustomAlertModal {
         if let Some(rect) = cancel {
             button(rect, &alert.cancel_label, "Cancel", false);
         }
-        let hint = if alert.is_photo_exit() {
-            "Enter / Esc    Native controls"
+        if alert.is_photo_exit() {
+            surface.text(
+                sw * 0.5,
+                y + h - 30.0,
+                "Enter / Esc   Native controls",
+                0.78,
+                theme.text_muted.to_array(),
+                1,
+            );
         } else if alert.has_cancel {
-            "Enter   Confirm       Esc   Cancel"
+            draw_shortcut(surface, Rect::new(x + 32.0, y + h - 36.0, 150.0, 26.0), sc.min(1.0), theme, ("Enter", "", "Confirm"));
+            draw_shortcut(surface, Rect::new(x + w - 140.0, y + h - 36.0, 110.0, 26.0), sc.min(1.0), theme, ("Esc", "", "Cancel"));
         } else {
-            "Enter   Confirm"
-        };
-        surface.text(
-            sw * 0.5,
-            y + h - 32.0,
-            hint,
-            0.78,
-            theme.text_muted.to_array(),
-            1,
-        );
+            draw_shortcut(surface, Rect::new(sw * 0.5 - 56.0, y + h - 36.0, 120.0, 26.0), sc.min(1.0), theme, ("Enter", "", "Confirm"));
+        }
         output
     }
 }
