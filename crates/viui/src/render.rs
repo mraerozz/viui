@@ -38,6 +38,13 @@ impl Rect {
     }
 }
 
+pub(crate) const DISPLAY: &str = "__viui_display__";
+const DISPLAY_BYTES: &[u8] = include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf");
+
+fn font_px(px: f32) -> u32 {
+    px.round().clamp(10.0, 120.0) as u32
+}
+
 const FONT_ATLAS_W: u32 = 2048;
 const FONT_ATLAS_H: u32 = 1024;
 
@@ -45,13 +52,16 @@ const FONT_ATLAS_H: u32 = 1024;
 struct AtlasGlyphRect {
     x: u32,
     y: u32,
+    // Logical extents stay invariant when atlas resolution changes.
     w: u32,
     h: u32,
+    samples: u32,
 }
 
 /// Single shelf-packed RGBA8 atlas text renderer for custom theme pack `.ttf`/`.otf` fonts.
 /// Keeps total GPU canvas usage to 1 canvas so image/brush packs never hit `MAX_CANVASES = 64`.
 pub struct CustomFontCache {
+    display: FontVec,
     font: Option<FontVec>,
     prewarmed: Vec<FontVec>,
     named_fonts: HashMap<String, FontVec>,
@@ -59,12 +69,16 @@ pub struct CustomFontCache {
     shelf_x: u32,
     shelf_y: u32,
     shelf_h: u32,
+    repack: bool,
+    compact: bool,
+    repacked_last_frame: bool,
     labels: HashMap<(String, String, u32), AtlasGlyphRect>,
 }
 
 impl Default for CustomFontCache {
     fn default() -> Self {
         Self {
+            display: FontVec::try_from_vec(DISPLAY_BYTES.to_vec()).expect("bundled display face"),
             font: None,
             prewarmed: Vec::new(),
             named_fonts: HashMap::new(),
@@ -72,12 +86,20 @@ impl Default for CustomFontCache {
             shelf_x: 0,
             shelf_y: 0,
             shelf_h: 0,
+            repack: false,
+            compact: false,
+            repacked_last_frame: false,
             labels: HashMap::new(),
         }
     }
 }
 
 impl CustomFontCache {
+    #[cfg(test)]
+    pub(crate) fn has_display_label(&self, label: &str, size: f32) -> bool {
+        self.labels.contains_key(&(DISPLAY.into(), label.into(), font_px(size)))
+    }
+
     /// Updates the loaded TTF font whenever the active pack changes, releasing the atlas canvas.
     pub fn reset_pack(&mut self, surface: &Overlay, bytes: Option<&[u8]>) {
         self.prewarmed.clear();
@@ -85,6 +107,9 @@ impl CustomFontCache {
             surface.canvas_destroy(id);
         }
         self.labels.clear();
+        self.repack = false;
+        self.compact = false;
+        self.repacked_last_frame = false;
         self.named_fonts.clear();
         self.shelf_x = 0;
         self.shelf_y = 0;
@@ -107,6 +132,9 @@ impl CustomFontCache {
 
     /// Loads or replaces a named TTF/OTF font alias (used by Luau `viui.fonts.load`).
     pub fn load_named_font(&mut self, alias: &str, bytes: &[u8]) -> bool {
+        if alias == DISPLAY {
+            return false;
+        }
         if self.named_fonts.contains_key(alias) {
             return true;
         }
@@ -126,6 +154,66 @@ impl CustomFontCache {
         self.named_fonts.contains_key(alias)
     }
 
+    fn face(&self, alias: &str) -> Option<&FontVec> {
+        if alias == DISPLAY {
+            Some(&self.display)
+        } else {
+            self.named_fonts.get(alias).or(self.font.as_ref())
+        }
+    }
+
+    /// Distance from a Display quad's left edge to its first visible stroke.
+    /// Include the same logical padding as layout_line at both atlas densities.
+    pub fn display_bearing(&self, label: &str, size: f32) -> f32 {
+        let scale = self.display.as_scaled(font_px(size) as f32);
+        label
+            .chars()
+            .next()
+            .map_or(0., |c| 2. + scale.h_side_bearing(scale.glyph_id(c)))
+    }
+
+    // Never recycle pixels referenced by meshes already submitted this frame.
+    // If even 1x cannot fit, use the host fallback until the next frame and
+    // repack at logical resolution on the same canvas.
+    pub fn begin_frame(&mut self) {
+        let full = std::mem::take(&mut self.repack);
+        // If a single frame exceeds even the compact atlas, keep the
+        // resident labels and use the host fallback until demand subsides.
+        if full && !self.repacked_last_frame {
+            self.labels.clear();
+            self.shelf_x = 0;
+            self.shelf_y = 0;
+            self.shelf_h = 0;
+            self.compact = true;
+        }
+        self.repacked_last_frame = full;
+    }
+
+    fn place(&self, alias: &str, w: u32, h: u32) -> Option<AtlasGlyphRect> {
+        let supersample = alias == DISPLAY && !self.compact;
+        for samples in (1..=if supersample { 2 } else { 1 }).rev() {
+            let (width, height) = (w * samples + 2, h * samples + 2);
+            if width > FONT_ATLAS_W {
+                continue;
+            }
+            let (x, y) = if self.shelf_x + width > FONT_ATLAS_W {
+                (0, self.shelf_y + self.shelf_h + 2)
+            } else {
+                (self.shelf_x, self.shelf_y)
+            };
+            // Leave a quarter of the atlas for late, dynamic labels at 1x.
+            let limit = if samples == 2 {
+                FONT_ATLAS_H * 3 / 4
+            } else {
+                FONT_ATLAS_H
+            };
+            if y + height <= limit {
+                return Some(AtlasGlyphRect { x, y, w, h, samples });
+            }
+        }
+        None
+    }
+
     /// Measures text width and height using the named TTF font (or fallback overlay font).
     pub fn measure_named(
         &self,
@@ -134,24 +222,12 @@ impl CustomFontCache {
         text: &str,
         px_height: f32,
     ) -> (f32, f32) {
-        let Some(font) = self.named_fonts.get(alias).or(self.font.as_ref()) else {
+        let Some(font) = self.face(alias) else {
             let scale = (px_height / 18.0).clamp(0.45, 4.0);
             return surface.measure(text, scale);
         };
-        let px = px_height.clamp(8.0, 96.0);
-        let scaled = font.as_scaled(PxScale::from(px));
-        let mut caret = 0.0_f32;
-        let mut prev = None;
-        for ch in text.chars() {
-            let gid = scaled.glyph_id(ch);
-            if let Some(p) = prev {
-                caret += scaled.kern(p, gid);
-            }
-            caret += scaled.h_advance(gid);
-            prev = Some(gid);
-        }
-        let h = (scaled.ascent() - scaled.descent()).max(px);
-        (caret + 2.0, h)
+        let (w, h) = layout_line(font, text, font_px(px_height) as f32, |_| {});
+        (w as f32, h as f32)
     }
 
     /// Draws `text` aligned (`0` = left, `1` = center, `2` = right) with a named TTF font.
@@ -170,54 +246,35 @@ impl CustomFontCache {
         if text.is_empty() {
             return;
         }
-        let font_ref = if self.named_fonts.contains_key(alias) {
-            self.named_fonts.get(alias)
-        } else {
-            self.font.as_ref()
-        };
-        let Some(font) = font_ref else {
+        let Some(font) = self.face(alias) else {
             let scale = (px_height / 18.0).clamp(0.45, 4.0);
             surface.text(x, y, text, scale, color.to_array(), align);
             return;
         };
 
-        let key_px = px_height.round().clamp(10.0, 84.0) as u32;
+        let key_px = font_px(px_height);
         let key = (alias.to_owned(), text.to_owned(), key_px);
         if !self.labels.contains_key(&key) {
-            if let Some((rgba, w, h)) = rasterize_ttf_line(font, text, key_px as f32)
-                && w > 0
-                && h > 0
-                && w <= FONT_ATLAS_W.saturating_sub(4)
-                && h <= FONT_ATLAS_H.saturating_sub(4)
-            {
+            let (w, h) = layout_line(font, text, key_px as f32, |_| {});
+            if let Some(rect) = self.place(alias, w, h) {
+                let rgba = rasterize_ttf_line(font, text, key_px as f32, rect.samples);
+                let (width, height) = (w * rect.samples, h * rect.samples);
                 if self.atlas_id.is_none() {
                     self.atlas_id = surface.canvas_create(FONT_ATLAS_W, FONT_ATLAS_H);
                 }
-                if self.shelf_x + w + 2 > FONT_ATLAS_W {
-                    self.shelf_y += self.shelf_h + 2;
-                    self.shelf_x = 0;
-                    self.shelf_h = 0;
-                }
-                if self.shelf_y + h + 2 > FONT_ATLAS_H {
-                    self.labels.clear();
-                    self.shelf_x = 0;
-                    self.shelf_y = 0;
-                    self.shelf_h = 0;
-                    if let Some(old_id) = self.atlas_id.take() {
-                        surface.canvas_destroy(old_id);
+                if let Some(id) = self.atlas_id
+                    && surface.canvas_update_rect(id, rect.x, rect.y, width, height, &rgba, width * 4)
+                {
+                    if rect.y != self.shelf_y {
+                        self.shelf_h = 0;
                     }
-                    self.atlas_id = surface.canvas_create(FONT_ATLAS_W, FONT_ATLAS_H);
+                    self.shelf_y = rect.y;
+                    self.shelf_x = rect.x + width + 2;
+                    self.shelf_h = self.shelf_h.max(height);
+                    self.labels.insert(key.clone(), rect);
                 }
-                if let Some(atlas_id) = self.atlas_id {
-                    let px = self.shelf_x;
-                    let py = self.shelf_y;
-                    if surface.canvas_update_rect(atlas_id, px, py, w, h, &rgba, w * 4) {
-                        self.shelf_x += w + 2;
-                        self.shelf_h = self.shelf_h.max(h);
-                        self.labels
-                            .insert(key.clone(), AtlasGlyphRect { x: px, y: py, w, h });
-                    }
-                }
+            } else {
+                self.repack = true;
             }
         }
 
@@ -229,8 +286,8 @@ impl CustomFontCache {
             };
             let u0 = rect.x as f32 / FONT_ATLAS_W as f32;
             let v0 = rect.y as f32 / FONT_ATLAS_H as f32;
-            let u1 = (rect.x + rect.w) as f32 / FONT_ATLAS_W as f32;
-            let v1 = (rect.y + rect.h) as f32 / FONT_ATLAS_H as f32;
+            let u1 = (rect.x + rect.w * rect.samples) as f32 / FONT_ATLAS_W as f32;
+            let v1 = (rect.y + rect.h * rect.samples) as f32 / FONT_ATLAS_H as f32;
             let c = color.to_array();
             let verts = [
                 MeshVertex { x: draw_x, y, u: u0, v: v0, r: c[0], g: c[1], b: c[2], a: c[3] },
@@ -260,7 +317,8 @@ impl CustomFontCache {
     }
 }
 
-fn rasterize_ttf_line(font: &FontVec, text: &str, px: f32) -> Option<(Vec<u8>, u32, u32)> {
+// Include the same padding, kerning and rounded bounds for measuring and uploading.
+fn layout_line(font: &FontVec, text: &str, px: f32, mut emit: impl FnMut(ab_glyph::Glyph)) -> (u32, u32) {
     let scale = PxScale::from(px);
     let scaled = font.as_scaled(scale);
     let ascent = scaled.ascent();
@@ -268,7 +326,7 @@ fn rasterize_ttf_line(font: &FontVec, text: &str, px: f32) -> Option<(Vec<u8>, u
 
     let mut caret = 2.0_f32;
     let mut prev = None;
-    let mut glyphs = Vec::with_capacity(text.len());
+
     for ch in text.chars() {
         let gid = scaled.glyph_id(ch);
         if let Some(p) = prev {
@@ -277,11 +335,25 @@ fn rasterize_ttf_line(font: &FontVec, text: &str, px: f32) -> Option<(Vec<u8>, u
         let g = gid.with_scale_and_position(scale, ab_glyph::point(caret, ascent + 2.0));
         caret += scaled.h_advance(gid);
         prev = Some(gid);
-        glyphs.push(g);
+        emit(g);
     }
 
     let w = (caret.ceil() as u32 + 4).clamp(4, 1024);
     let h = line_h.clamp(4, 128);
+    (w, h)
+}
+
+fn rasterize_ttf_line(font: &FontVec, text: &str, px: f32, samples: u32) -> Vec<u8> {
+    let mut glyphs = Vec::with_capacity(text.len());
+    let (w, h) = layout_line(font, text, px, |mut g| {
+        let factor = samples as f32;
+        g.scale.x *= factor;
+        g.scale.y *= factor;
+        g.position.x *= factor;
+        g.position.y *= factor;
+        glyphs.push(g);
+    });
+    let (w, h) = (w * samples, h * samples);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
 
     for g in glyphs {
@@ -304,7 +376,7 @@ fn rasterize_ttf_line(font: &FontVec, text: &str, px: f32) -> Option<(Vec<u8>, u
         }
     }
 
-    Some((rgba, w, h))
+    rgba
 }
 
 /// Draws a sleek panel card with drop shadow, rounded fill, top accent gradient strip, and header.
@@ -566,4 +638,118 @@ pub fn draw_swatch(
 pub fn draw_editor_cursor(surface: &Overlay, x: f32, y: f32, theme: &ResolvedTheme) {
     surface.circle(x, y, 5.0, theme.accent.with_alpha(0.30).to_array(), 0.0);
     surface.circle(x, y, 5.0, theme.accent.to_array(), 1.5);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{PackPrewarmer, svg_atlas::{SvgAtlasCache, tests::test_overlay}, theme::PackManager};
+
+    #[test]
+    fn display_is_independent_of_pack_fonts_and_has_tabular_digits() {
+        let surface = test_overlay();
+        let mut cache = CustomFontCache::default();
+        assert!(!cache.load_named_font(DISPLAY, DISPLAY_BYTES));
+        assert!(cache.load_named_font(&format!("luau:{DISPLAY}"), DISPLAY_BYTES));
+        cache.reset_pack(&surface, None);
+        assert!(cache.named_fonts.is_empty());
+        for digit in '0'..='9' {
+            assert_eq!(cache.measure_named(&surface, DISPLAY, &digit.to_string(), 40.0),
+                       cache.measure_named(&surface, DISPLAY, "0", 40.0));
+        }
+    }
+
+    #[test]
+    fn measured_dimensions_match_atlas_at_clamps_and_fractional_sizes() {
+        let surface = test_overlay();
+        let mut cache = CustomFontCache::default();
+        for size in [1.0, 17.7, 85.0, 200.0] {
+            let measured = cache.measure_named(&surface, DISPLAY, "Resume", size);
+            cache.draw_text_aligned(&surface, DISPLAY, 0., 0., "Resume", size,
+                ColorRgba::new(1., 1., 1., 1.), 0);
+            let r = cache.labels[&(DISPLAY.into(), "Resume".into(), font_px(size))];
+            assert_eq!(measured, (r.w as f32, r.h as f32));
+        }
+    }
+
+    #[test]
+    fn display_supersampling_respects_shelves_and_preserves_live_quads() {
+        let surface = test_overlay();
+        let mut cache = CustomFontCache::default();
+        for label in ["Resume", "Save Game", "SETTINGS", "WEAPONS"] {
+            cache.draw_text_aligned(
+                &surface,
+                DISPLAY,
+                0.,
+                0.,
+                label,
+                56.,
+                ColorRgba::new(1., 1., 1., 1.),
+                0,
+            );
+            let r = cache.labels[&(DISPLAY.into(), label.into(), 56)];
+            assert_eq!(r.samples, 2);
+            assert!(r.x + 2 * r.w <= FONT_ATLAS_W && r.y + 2 * r.h <= FONT_ATLAS_H);
+            let rgba = rasterize_ttf_line(&cache.display, label, 56., 2);
+            assert_eq!(rgba.len(), (r.w * r.h * 16) as usize);
+            assert!(rgba.chunks_exact(4).any(|p| p[3] == 255));
+        }
+        assert_eq!(cache.place(DISPLAY, 1024, 128).unwrap().samples, 1);
+        assert_eq!(cache.place("pack", 90, 30).unwrap().samples, 1);
+        cache.shelf_y = FONT_ATLAS_H - 80;
+        assert_eq!(cache.place(DISPLAY, 90, 40).unwrap().samples, 1);
+        cache.shelf_y = FONT_ATLAS_H;
+        cache.draw_text_aligned(
+            &surface,
+            DISPLAY,
+            0.,
+            0.,
+            "Extra",
+            34.,
+            ColorRgba::new(1., 1., 1., 1.),
+            0,
+        );
+        assert!(cache.repack && cache.has_display_label("Resume", 56.));
+        let id = cache.atlas_id;
+        cache.begin_frame();
+        assert_eq!(cache.atlas_id, id);
+        assert!(cache.labels.is_empty());
+        assert_eq!(cache.place(DISPLAY, 90, 40).unwrap().samples, 1);
+        cache.draw_text_aligned(
+            &surface,
+            DISPLAY,
+            0.,
+            0.,
+            "Resident",
+            34.,
+            ColorRgba::new(1., 1., 1., 1.),
+            0,
+        );
+        cache.repack = true;
+        cache.begin_frame();
+        assert!(cache.has_display_label("Resident", 34.));
+    }
+
+    #[test]
+    fn palette_and_layout_edits_keep_font_and_svg_resources() {
+        let root = std::env::temp_dir().join(format!("viui_cache_{}", std::process::id()));
+        let mut packs = PackManager::new(root);
+        let mut prewarm = PackPrewarmer::default();
+        let mut atlas = SvgAtlasCache::default();
+        let surface = test_overlay();
+        let mut sync = |packs: &PackManager| {
+            let p = packs.active_pack();
+            atlas.sync_pack(&surface, &p.dir, packs.generation(), None, None);
+            prewarm.sync(&surface, &p.manifest.id, packs.generation(), &p.dir, &atlas)
+        };
+        assert!(sync(&packs));
+        let generation = packs.generation();
+        packs.active_pack_mut().theme.accent = "#ABCDEFFF".into();
+        packs.active_pack_mut().layout.snap_step = 4.;
+        packs.save_active_pack().unwrap();
+        assert_eq!(packs.generation(), generation);
+        assert!(!sync(&packs));
+        assert!(packs.select_next_pack());
+        assert!(sync(&packs));
+    }
 }

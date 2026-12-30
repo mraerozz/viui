@@ -2063,7 +2063,7 @@ fn install_viui_api(lua: &Lua, state: Arc<ScopedDrawState>) -> mlua::Result<()> 
                     st.with_overlay(|ov| {
                         let drew = st
                             .with_fonts(|fc| {
-                                fc.draw_text_aligned(ov, &alias, x, y, &text, px_size, color, al);
+                                fc.draw_text_aligned(ov, &format!("luau:{alias}"), x, y, &text, px_size, color, al);
                             })
                             .is_some();
                         if !drew {
@@ -2082,7 +2082,7 @@ fn install_viui_api(lua: &Lua, state: Arc<ScopedDrawState>) -> mlua::Result<()> 
             lua.create_function(move |_, (alias, text, px_size): (String, String, f32)| {
                 let (w, h) = st
                     .with_overlay(|ov| {
-                        st.with_fonts(|fc| fc.measure_named(ov, &alias, &text, px_size))
+                        st.with_fonts(|fc| fc.measure_named(ov, &format!("luau:{alias}"), &text, px_size))
                             .unwrap_or_else(|| ov.measure(&text, (px_size / 18.0).clamp(0.45, 4.0)))
                     })
                     .unwrap_or((0.0, 0.0));
@@ -2163,7 +2163,7 @@ fn install_viui_api(lua: &Lua, state: Arc<ScopedDrawState>) -> mlua::Result<()> 
                 if alias.is_empty() || alias.len() > 64 {
                     return Ok(false);
                 }
-                let already = st.with_fonts(|fc| fc.has_named_font(&alias)).unwrap_or(false);
+                let already = st.with_fonts(|fc| fc.has_named_font(&format!("luau:{alias}"))).unwrap_or(false);
                 if already {
                     return Ok(true);
                 }
@@ -2174,7 +2174,7 @@ fn install_viui_api(lua: &Lua, state: Arc<ScopedDrawState>) -> mlua::Result<()> 
                     return Ok(false);
                 };
                 Ok(st
-                    .with_fonts(|fc| fc.load_named_font(&alias, &bytes))
+                    .with_fonts(|fc| fc.load_named_font(&format!("luau:{alias}"), &bytes))
                     .unwrap_or(false))
             })?,
         )?;
@@ -2825,6 +2825,7 @@ fn build_ctx_table(
     theme_t.set("text_primary", color_to_lua(lua, theme.text_primary)?)?;
     theme_t.set("text_muted", color_to_lua(lua, theme.text_muted)?)?;
     theme_t.set("danger", color_to_lua(lua, theme.danger)?)?;
+    theme_t.set("success", color_to_lua(lua, theme.success)?)?;
     theme_t.set("corner_radius", theme.corner_radius)?;
     let cfg = theme.minimap_frame;
     let frame = lua.create_table()?;
@@ -4603,6 +4604,12 @@ mod tests {
                 r#"
             return function(ctx, style)
                 local f = ctx.theme.minimap_frame
+                assert(#ctx.theme.success == 4)
+                if style == "clean" then
+                    for i, v in ipairs({165, 182, 161, 255}) do
+                        assert(math.abs(ctx.theme.success[i] * 255 - v) < 0.001)
+                    end
+                end
                 assert(f.style == style and f.enabled == (style ~= "none"))
                 if style == "vignette_mask" then
                     assert(f.thickness == 2 and f.padding == 2 and f.corner_radius == 3)
@@ -4623,6 +4630,7 @@ mod tests {
             .eval()
             .unwrap();
         for (pack, style) in [
+            (ThemePack::editorial(), "clean"),
             (ThemePack::ink_blade(), "vignette_mask"),
             (ThemePack::survival_cross(), "brackets"),
             (ThemePack::stock(), "none"),

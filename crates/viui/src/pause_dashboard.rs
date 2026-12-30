@@ -1,31 +1,36 @@
-//! Full Custom PC ESC Menu with a **Top-Aligned Horizontal Navigation Bar** (distinctly PC-native
-//! instead of the stock left-aligned console sidebar), plus a centered 4-column PC Command Hub
-//! showing live session telemetry, VIUI modules, theme packs, and UI layout overrides.
+//! World-led Pause navigation, local Game and interface drawers, and the Stock UI side dock.
 
+use crate::ui_kit::{
+    EditorialGrid, LeftRail, RailState, Scrim, body, disabled, display, draw_directional_scrim,
+    draw_shortcut, draw_hairline, draw_left_accent_rail, draw_wayfinding_bar, wash,
+};
 use pengvin_mod::input::{
-    Input, PAD_A, PAD_DPAD_DOWN, PAD_DPAD_LEFT, PAD_DPAD_RIGHT, PAD_DPAD_UP,
-    VK_LSHIFT, VK_RSHIFT, VK_SHIFT, VK_TAB,
+    Input, PAD_A, PAD_DPAD_DOWN, PAD_DPAD_LEFT, PAD_DPAD_RIGHT, PAD_DPAD_UP, VK_LSHIFT, VK_RSHIFT, VK_SHIFT,
+    VK_TAB,
 };
 use pengvin_mod::overlay::Overlay;
 
-use crate::fwui_hooks::{PauseActivitySnapshot, PauseNavTarget, PauseProviderSnapshot, PauseRowInfo, PauseRowKind};
+use crate::fwui_hooks::{
+    PauseActivitySnapshot, PauseNavTarget, PauseProviderSnapshot, PauseRowInfo, PauseRowKind,
+};
 use crate::input::PointerFrame;
 use crate::luau_runtime::MenuKeys;
+use crate::render::{CustomFontCache, Rect, draw_button, draw_panel_shell};
+use crate::theme::{PackManager, ResolvedTheme};
 
-const CARDS: [(&str, PauseNavTarget); 3] = [
+const GAME_ACTIONS: [(&str, PauseNavTarget); 3] = [
     ("Save Game", PauseNavTarget::SaveGame),
     ("Load Game", PauseNavTarget::LoadGame),
     ("New Game", PauseNavTarget::NewGame),
 ];
-use crate::render::{CustomFontCache, Rect, draw_button, draw_panel_shell};
-use crate::state::{RadioSnapshot, VehicleSnapshot, WeaponSnapshot};
-use crate::theme::{PackManager, ResolvedTheme};
 
 #[derive(Clone, Debug, Default)]
 pub struct PauseDashboardOutput {
     pub resume_game: bool,
     pub drawer_back: bool,
     open_game: bool,
+    open_customize: bool,
+    pub open_hotbar: bool,
     pub activate_native: Option<PauseNavTarget>,
     pub activate_row: Option<PauseRowInfo>,
     pub open_editor: bool,
@@ -41,13 +46,37 @@ pub struct PauseDashboardOutput {
     pub pack_changed: bool,
 }
 
+impl PauseDashboardOutput {
+    /// Later panels share this frame, including the pointer passed to script hooks.
+    pub fn consume_tool_click(&self, pointer: &mut PointerFrame) -> bool {
+        if !pointer.left_pressed || !(self.open_editor || self.toggle_vehicle || self.toggle_radio
+            || self.open_hotbar || self.toggle_weapons)
+        {
+            return false;
+        }
+        pointer.left_pressed = false;
+        pointer.left_down = false;
+        pointer.left_released = false;
+        true
+    }
+}
+
 enum TopBtn<'a> {
     Resume,
+    Customize,
     Native(PauseNavTarget),
     Live(&'a PauseRowInfo),
 }
 
 impl TopBtn<'_> {
+    fn target(&self) -> Option<PauseNavTarget> {
+        match self {
+            Self::Native(t) => Some(*t),
+            Self::Live(r) => crate::fwui_hooks::core_pause_target(r.id),
+            _ => None,
+        }
+    }
+
     fn enabled(&self) -> bool {
         !matches!(self, Self::Live(row) if !row.actionable())
     }
@@ -57,9 +86,12 @@ impl TopBtn<'_> {
             return;
         }
         match self {
+            Self::Customize => out.open_customize = true,
             Self::Resume => out.resume_game = true,
             Self::Native(PauseNavTarget::Game) => out.open_game = true,
-            Self::Live(row) if crate::fwui_hooks::core_pause_target(row.id) == Some(PauseNavTarget::Game) => out.open_game = true,
+            Self::Live(row) if crate::fwui_hooks::core_pause_target(row.id) == Some(PauseNavTarget::Game) => {
+                out.open_game = true
+            }
             Self::Native(target) => out.activate_native = Some(*target),
             Self::Live(row) => out.activate_row = Some((*row).clone()),
         }
@@ -82,16 +114,50 @@ fn top_items(rows: &[PauseRowInfo], preview: bool) -> Vec<TopItem<'_>> {
         for (label, target, danger) in [
             ("Map", PauseNavTarget::Map, false),
             ("Game", PauseNavTarget::Game, false),
+            ("Help", PauseNavTarget::Help, false),
             ("Photo", PauseNavTarget::PhotoStudio, false),
             ("Settings", PauseNavTarget::Settings, false),
             ("PengVIn", PauseNavTarget::Pengvin, false),
-            ("Help", PauseNavTarget::Help, false),
             ("Exit", PauseNavTarget::ExitGame, true),
         ] {
             items.push((label, TopBtn::Native(target), danger));
         }
     }
     items
+}
+
+fn navigation_items(rows: &[PauseRowInfo], preview: bool) -> Vec<TopItem<'_>> {
+    let mut items = top_items(rows, preview);
+    // Only change presentation order. Each target retains the live row and its gates.
+    items[1..].sort_by_key(|(_, button, _)| match button.target() {
+        Some(PauseNavTarget::Map) => 0,
+        Some(PauseNavTarget::Game) => 1,
+        Some(PauseNavTarget::Help) => 2,
+        Some(PauseNavTarget::PhotoStudio) => 3,
+        Some(PauseNavTarget::Settings) => 4,
+        Some(PauseNavTarget::Pengvin) => 5,
+        Some(PauseNavTarget::ExitGame) => 7,
+        _ => 6,
+    });
+    items
+}
+
+// Only display data survives a native page change. Action pointers and
+// eligibility always come from the current frame's validated rows.
+#[derive(Debug, PartialEq)]
+struct ParentLabel {
+    label: String,
+    target: Option<PauseNavTarget>,
+}
+
+impl ParentLabel {
+    fn state(&self) -> RailState {
+        if self.target == Some(PauseNavTarget::Game) {
+            RailState::Parent
+        } else {
+            RailState::Subdued
+        }
+    }
 }
 
 #[derive(Default)]
@@ -105,11 +171,13 @@ impl TopFocus {
         let step = if backwards { items.len() - 1 } else { 1 };
         for _ in 0..items.len() {
             self.index = (self.index + step) % items.len();
-            if items[self.index].1.enabled() { break; }
+            if items[self.index].1.enabled() {
+                break;
+            }
         }
     }
 
-    fn update(&mut self, items: &[TopItem<'_>], held: u32, out: &mut PauseDashboardOutput) {
+    fn update(&mut self, items: &[TopItem<'_>], held: u32, keys: MenuKeys, out: &mut PauseDashboardOutput) {
         let pressed = held & !self.held;
         self.held = held;
         // Resume is always present. Drop stale focus without confirming a different action.
@@ -117,10 +185,15 @@ impl TopFocus {
             self.index = 0;
             return;
         }
-        let backwards = pressed & (PAD_DPAD_UP | PAD_DPAD_LEFT) != 0;
-        if backwards || pressed & (PAD_DPAD_DOWN | PAD_DPAD_RIGHT) != 0 {
+        let backwards = keys.up || keys.left || keys.tab_prev || pressed & (PAD_DPAD_UP | PAD_DPAD_LEFT) != 0;
+        if backwards
+            || keys.down
+            || keys.right
+            || keys.tab_next
+            || pressed & (PAD_DPAD_DOWN | PAD_DPAD_RIGHT) != 0
+        {
             self.cycle(items, backwards);
-        } else if pressed & PAD_A != 0 {
+        } else if keys.enter || pressed & PAD_A != 0 {
             items[self.index].1.activate(out);
         }
     }
@@ -129,14 +202,12 @@ impl TopFocus {
 fn navigation_buttons(input: Input) -> u32 {
     let mut buttons = input.pad_state(0).map_or(0, |pad| pad.buttons);
     if input.is_key_down(VK_TAB) {
-        buttons |= if input.is_key_down(VK_SHIFT)
-            || input.is_key_down(VK_LSHIFT)
-            || input.is_key_down(VK_RSHIFT)
-        {
-            PAD_DPAD_LEFT
-        } else {
-            PAD_DPAD_RIGHT
-        };
+        buttons |=
+            if input.is_key_down(VK_SHIFT) || input.is_key_down(VK_LSHIFT) || input.is_key_down(VK_RSHIFT) {
+                PAD_DPAD_LEFT
+            } else {
+                PAD_DPAD_RIGHT
+            };
     }
     buttons
 }
@@ -145,7 +216,10 @@ pub struct PauseDashboard {
     pub activity: PauseActivitySnapshot,
     pub provider: Option<PauseProviderSnapshot>,
     focus: TopFocus,
+    parent_labels: Vec<ParentLabel>,
     local_game: bool,
+    customize: bool,
+    pack_page: usize,
     row: Option<usize>,
     pub enabled: bool,
     pub replace_stock: bool,
@@ -180,10 +254,6 @@ impl PauseDashboard {
         true
     }
 
-    fn activity_badge(&self) -> &'static str {
-        if self.activity.is_active() { "LIVE" } else { "IDLE" }
-    }
-
     pub fn new(enabled: bool, replace_stock: bool) -> Self {
         Self {
             enabled,
@@ -192,50 +262,92 @@ impl PauseDashboard {
             activity: PauseActivitySnapshot::default(),
             provider: None,
             focus: TopFocus::default(),
+            parent_labels: Vec::new(),
             local_game: false,
+            customize: false,
+            pack_page: 0,
             row: None,
             activity_scroll: 0.0,
         }
     }
 
     pub fn reset_focus(&mut self) {
+        self.parent_labels.clear();
         self.focus = TopFocus::default();
+        self.customize = false;
+        self.activity_scroll = 0.;
         self.local_game = false;
         self.row = None;
     }
 
     pub fn leave_game(&mut self) -> bool {
-        if !self.local_game { return false; }
+        if !self.local_game && !self.customize {
+            return false;
+        }
+        self.customize = false;
         self.local_game = false;
         self.row = None;
         true
     }
 
+    pub(crate) fn remember_parent(&mut self, rows: &[PauseRowInfo]) {
+        let items = navigation_items(rows, self.force_preview);
+        if items
+            .iter()
+            .any(|(_, b, _)| b.target() == Some(PauseNavTarget::Game))
+        {
+            self.parent_labels = items
+                .iter()
+                .map(|(label, b, _)| ParentLabel {
+                    label: (*label).to_owned(),
+                    target: b.target(),
+                })
+                .collect();
+        }
+    }
+
     fn open_local_game(&mut self, rows: &[PauseRowInfo]) {
+        self.remember_parent(rows);
         self.local_game = true;
         self.row = None;
         self.game_keys(MenuKeys::default(), rows, &mut PauseDashboardOutput::default());
     }
 
     fn game_keys(&mut self, keys: MenuKeys, rows: &[PauseRowInfo], out: &mut PauseDashboardOutput) {
-        let n = CARDS.len() + self.activity.actions.len();
-        let enabled = |i: usize| if i < CARDS.len() {
-            self.game_enabled(CARDS[i].1, rows)
-        } else {
-            self.activity.actions.get(i - CARDS.len()).is_some_and(PauseRowInfo::actionable)
+        let n = GAME_ACTIONS.len() + self.activity.actions.len();
+        let enabled = |i: usize| {
+            if i < GAME_ACTIONS.len() {
+                self.game_enabled(GAME_ACTIONS[i].1, rows)
+            } else {
+                self.activity
+                    .actions
+                    .get(i - GAME_ACTIONS.len())
+                    .is_some_and(PauseRowInfo::actionable)
+            }
         };
         let old = self.row.filter(|&i| enabled(i));
         let next = if keys.up || keys.down {
             let start = old.unwrap_or(if keys.up { 0 } else { n - 1 });
-            (1..=n).map(|d| if keys.up { (start + n - d) % n } else { (start + d) % n }).find(|&i| enabled(i))
+            (1..=n)
+                .map(|d| {
+                    if keys.up {
+                        (start + n - d) % n
+                    } else {
+                        (start + d) % n
+                    }
+                })
+                .find(|&i| enabled(i))
         } else {
             old.or_else(|| (0..n).find(|&i| enabled(i)))
         };
-        if keys.enter && let Some(i) = next && (self.row.is_none() || old == next) {
-            if let Some((_, target)) = CARDS.get(i) {
+        if keys.enter
+            && let Some(i) = next
+            && (self.row.is_none() || old == next)
+        {
+            if let Some((_, target)) = GAME_ACTIONS.get(i) {
                 out.activate_native = Some(*target);
             } else {
-                out.activate_row = Some(self.activity.actions[i - CARDS.len()].clone());
+                out.activate_row = Some(self.activity.actions[i - GAME_ACTIONS.len()].clone());
             }
         }
         self.row = next;
@@ -273,10 +385,6 @@ impl PauseDashboard {
         custom_photo_on: bool,
         replace_wheel_on: bool,
         hud_mode_label: &str,
-        hud_mode_on: bool,
-        vehicle: &VehicleSnapshot,
-        radio: &RadioSnapshot,
-        weapons: &WeaponSnapshot,
         live_rows: &[PauseRowInfo],
         input: Input,
         interactive: bool,
@@ -287,7 +395,7 @@ impl PauseDashboard {
         }
 
         if self.replace_stock {
-            self.render_top_bar_esc(
+            self.render_navigation(
                 if interactive { keys } else { MenuKeys::default() },
                 native_game,
                 surface,
@@ -300,12 +408,8 @@ impl PauseDashboard {
                 custom_photo_on,
                 replace_wheel_on,
                 hud_mode_label,
-                hud_mode_on,
-                vehicle,
-                radio,
-                weapons,
                 live_rows,
-                input,
+                navigation_buttons(input),
                 interactive,
                 &mut out,
             );
@@ -325,7 +429,7 @@ impl PauseDashboard {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_top_bar_esc(
+    fn render_navigation(
         &mut self,
         keys: MenuKeys,
         native_game: bool,
@@ -339,517 +443,460 @@ impl PauseDashboard {
         custom_photo_on: bool,
         replace_wheel_on: bool,
         hud_mode_label: &str,
-        hud_mode_on: bool,
-        vehicle: &VehicleSnapshot,
-        radio: &RadioSnapshot,
-        weapons: &WeaponSnapshot,
         live_rows: &[PauseRowInfo],
-        input: Input,
+        buttons: u32,
         interactive: bool,
         out: &mut PauseDashboardOutput,
     ) {
-        let sw = surface.width.max(640.0);
-        let sh = surface.height.max(360.0);
-
-        // Full-screen frosted translucent backdrop (completely replaces stock Pause UI).
-        surface.rect(
-            0.0,
-            0.0,
-            sw,
-            sh,
-            theme.surface_bg.with_alpha(0.86).to_array(),
-            0.0,
-        );
-        let wash = [
-            theme.accent.with_alpha(0.18).to_array(),
-            theme.accent.with_alpha(0.06).to_array(),
-            [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0],
-        ];
-        surface.rect_gradient(0.0, 0.0, sw, sh, &wash);
-
-        // 1. TOP-ALIGNED HORIZONTAL NAVIGATION BAR (PC-style top ribbon, clear of perf HUD).
-        let bar_y = 44.0_f32;
-        let bar_h = 62.0_f32;
-        let bar_margin = (sw * 0.035).clamp(20.0, 56.0);
-        let bar_w = sw - bar_margin * 2.0;
-        let bar_rect = Rect::new(bar_margin, bar_y, bar_w, bar_h);
-
-        surface.rect(
-            bar_rect.x + 2.0,
-            bar_rect.y + 4.0,
-            bar_rect.w,
-            bar_rect.h,
-            [0.0, 0.0, 0.0, 0.42],
-            12.0,
-        );
-        surface.rect(
-            bar_rect.x,
-            bar_rect.y,
-            bar_rect.w,
-            bar_rect.h,
-            theme.surface_bg.with_alpha(0.95).to_array(),
-            12.0,
-        );
-        surface.rect(
-            bar_rect.x + 14.0,
-            bar_rect.y + 1.0,
-            (bar_rect.w - 28.0).max(0.0),
-            2.5,
-            theme.accent.to_array(),
-            1.2,
-        );
-        surface.outline(
-            bar_rect.x,
-            bar_rect.y,
-            bar_rect.w,
-            bar_rect.h,
-            theme.surface_border.to_array(),
-            12.0,
-            1.3,
-        );
-
-        let game_panels = || {
-            let w = (bar_w - 16.) * 0.5;
-            let game = Rect::new(bar_margin, bar_y + bar_h + 18., w, sh - 150.);
-            (game, Rect::new(game.x + w + 16., game.y, w, game.h))
+        let g = PauseLayout::new(surface.width, surface.height);
+        let s = g.s;
+        let game = native_game || self.local_game;
+        let root = !game && !self.customize;
+        let edge = if self.customize {
+            g.tools
+        } else if game {
+            g.game
+        } else {
+            g.rail.bounds
         };
-        if native_game || self.local_game {
-            fonts.draw_heading(surface, bar_rect.x + 20., bar_y + 20., "GAME", 21., theme.accent);
-            let back = Rect::new(bar_rect.x + bar_w - 216., bar_y + 13., 200., 36.);
-            let hover = interactive && back.contains(pointer.x, pointer.y);
-            draw_button(surface, back, "Command Hub [Esc]", false, hover, true, theme);
-            if hover && pointer.left_pressed {
-                if native_game { out.drawer_back = true; } else { self.leave_game(); }
-            }
-            if !out.drawer_back && (native_game || self.local_game) {
-                self.game_keys(keys, live_rows, out);
-            }
-            let (game, activity) = game_panels();
-            self.draw_game(surface, fonts, pointer, theme, live_rows, game, activity, interactive,
-                MenuKeys { enter: false, ..keys }, self.row, out);
-            return;
-        }
-
-        // Brand tag on left of top bar.
-        let brand_w = 104.0_f32;
-        fonts.draw_heading(
+        draw_directional_scrim(
             surface,
-            bar_rect.x + 16.0,
-            bar_rect.y + 10.0,
-            "VIUI",
-            18.0,
-            theme.accent,
+            theme,
+            Scrim::Pause {
+                reading_edge: edge.x + edge.w,
+            },
         );
-        surface.text(bar_rect.x + 16., bar_rect.y + 36., "[Q] [E]", 0.75, theme.text_muted.to_array(), 0);
-        surface.line(
-            bar_rect.x + brand_w,
-            bar_rect.y + 14.0,
-            bar_rect.x + brand_w,
-            bar_rect.y + bar_rect.h - 14.0,
-            theme.surface_border.with_alpha(0.8).to_array(),
-            1.0,
+        let mut items = navigation_items(live_rows, self.force_preview);
+        let core = items.len();
+        items.extend(
+            self.activity
+                .actions
+                .iter()
+                .map(|r| (r.label.as_str(), TopBtn::Live(r), r.is_danger)),
         );
-
-        // Horizontal Top Navigation Buttons (live core rows when Pause is attached, static
-        // fallback for preview mode).
-        let top_items = top_items(live_rows, self.force_preview);
-        if interactive {
-            self.focus.update(&top_items, navigation_buttons(input), out);
-            let count = 4 + packs.packs().len().min(4) + 9 + CARDS.len() + self.activity.actions.len();
-            if keys.up || keys.down {
-                self.row = match self.row {
-                    None => Some(if keys.up { count - 1 } else { 0 }),
-                    Some(0) if keys.up => None,
-                    Some(i) if keys.up => Some(i - 1),
-                    Some(i) => (i + 1 < count).then_some(i + 1),
-                };
-            }
-            if keys.tab_prev || keys.tab_next || (self.row.is_none() && (keys.left || keys.right)) {
-                self.row = None;
-                self.focus.cycle(&top_items, keys.tab_prev || keys.left);
-            } else if keys.enter && self.row.is_none() {
-                top_items[self.focus.index].1.activate(out);
-            }
-        }
-
-        let nav_x = bar_rect.x + brand_w + 12.0;
-        let nav_w = (bar_rect.w - brand_w - 24.0).max(320.0);
-        let gap = 7.0;
-        let btn_w =
-            (nav_w - gap * (top_items.len() as f32 - 1.0)) / top_items.len().max(1) as f32;
-        let btn_y = bar_rect.y + 13.0;
-        let btn_h = 36.0;
-
-        for (i, (label, action, is_danger)) in top_items.into_iter().enumerate() {
-            let r = Rect::new(nav_x + i as f32 * (btn_w + gap), btn_y, btn_w, btn_h);
-            let enabled = action.enabled();
-            let hov = interactive && enabled && r.contains(pointer.x, pointer.y);
-            if hov && (pointer.dx != 0.0 || pointer.dy != 0.0 || pointer.left_pressed) {
+        items.push(("Customize Interface", TopBtn::Customize, false));
+        let hovered = (0..core).find(|&i| {
+            interactive && root && items[i].1.enabled() && g.rail.row(i).contains(pointer.x, pointer.y)
+        });
+        if interactive && root {
+            // A parked pointer cannot override keyboard focus or Enter.
+            if (pointer.dx != 0. || pointer.dy != 0. || pointer.left_pressed)
+                && let Some(i) = hovered
+            {
                 self.focus.index = i;
-                self.row = None;
             }
-            let active = enabled && self.row.is_none() && self.focus.index == i;
-            if enabled && is_danger {
-                let hov = hov || active;
-                let bg = if hov {
-                    theme.danger.with_alpha(0.38)
+            self.focus.update(&items, buttons, keys, out);
+        }
+        let customize_index = items.len() - 1;
+        if game {
+            if self.parent_labels.is_empty() {
+                self.remember_parent(live_rows);
+            }
+            for (i, parent) in self.parent_labels.iter().enumerate() {
+                let r = g.rail.row(i);
+                g.rail
+                    .draw(surface, fonts, theme, r, &parent.label, parent.state(), i == 0);
+            }
+        } else {
+            for (i, (label, btn, danger)) in items[..core].iter().enumerate() {
+                let r = g.rail.row(i);
+                if btn.target() == Some(PauseNavTarget::ExitGame) {
+                    draw_hairline(surface, r.x, r.y - 4. * s, r.w, theme);
+                }
+                let state = if !root {
+                    RailState::Subdued
+                } else if !btn.enabled() {
+                    RailState::Disabled
+                } else if self.focus.index == i {
+                    RailState::Focused
                 } else {
-                    theme.danger.with_alpha(0.16)
+                    RailState::Idle
                 };
-                surface.rect(r.x, r.y, r.w, r.h, bg.to_array(), 8.0);
-                surface.outline(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    theme.danger.to_array(),
-                    8.0,
-                    if hov { 1.6 } else { 1.0 },
-                );
-                surface.text(
-                    r.x + r.w * 0.5,
-                    r.y + r.h * 0.5 - 7.5,
-                    label,
-                    0.82,
-                    theme.text_primary.to_array(),
-                    1,
-                );
+                g.rail.draw(surface, fonts, theme, r, label, state, i == 0);
+                if *danger && state == RailState::Focused {
+                    surface.rect(r.x, r.y, 3. * s, r.h, theme.danger.to_array(), 0.);
+                }
+                if hovered == Some(i) && pointer.left_pressed {
+                    self.focus.index = i;
+                    btn.activate(out);
+                }
+            }
+        }
+        if game {
+            self.game_keys(keys, live_rows, out);
+            for (i, (label, target)) in GAME_ACTIONS.iter().enumerate() {
+                let r = g.game_row(i);
+                let enabled = self.game_enabled(*target, live_rows);
+                let hover = interactive && r.contains(pointer.x, pointer.y);
+                let state = if !enabled {
+                    RailState::Disabled
+                } else if self.row == Some(i) {
+                    RailState::Focused
+                } else {
+                    RailState::Idle
+                };
+                if hover && state == RailState::Idle {
+                    draw_wayfinding_bar(surface, r, wash(theme));
+                }
+                g.rail.draw(surface, fonts, theme, r, label, state, false);
+                if let Some(mark) = g.destructive_marker(i) {
+                    surface.rect(mark.x, mark.y, mark.w, mark.h, theme.danger.to_array(), 0.);
+                }
+                if hover && pointer.left_pressed && enabled {
+                    self.row = Some(i);
+                    out.activate_native = Some(*target);
+                }
+            }
+        }
+        if self.activity.is_active() {
+            let a = g.activity;
+            draw_hairline(surface, a.x, a.y, a.w, theme);
+            let chapter = if self.activity.chapter.is_empty() {
+                "Active activity"
             } else {
-                draw_button(surface, r, label, active, hov, enabled, theme);
-            }
-            if hov && pointer.left_pressed {
-                action.activate(out);
-            }
-        }
-
-        if out.open_game {
-            self.open_local_game(live_rows);
-            let (game, activity) = game_panels();
-            self.draw_game(surface, fonts, pointer, theme, live_rows, game, activity, false,
-                MenuKeys::default(), self.row, out);
-            return;
-        }
-        let [left_rect, mid_rect, game_rect, activity] = hub_panels(bar_rect, sh);
-        draw_panel_shell(
-            surface,
-            fonts,
-            left_rect,
-            "COMMAND CENTER",
-            &packs.active_pack().manifest.name,
-            theme,
-        );
-
-        let lx = left_rect.x + 16.0;
-        let lw = left_rect.w - 32.0;
-        let mut ly = left_rect.y + 52.0;
-
-        // Live compact telemetry tiles (Vehicle / Radio / Arsenal).
-        surface.text(lx, ly, "LIVE SESSION TELEMETRY", 0.72, theme.text_muted.to_array(), 0);
-        ly += 18.0;
-        let veh_txt = if vehicle.in_vehicle {
-            format!(
-                "Vehicle: Engine {} | Lights {} | Hazards {}",
-                if vehicle.engine_running { "ON" } else { "OFF" },
-                match vehicle.headlight_state {
-                    1 => "Low",
-                    2 => "High",
-                    _ => "Off",
-                },
-                if vehicle.hazards_on { "ON" } else { "OFF" }
-            )
-        } else {
-            "Vehicle: On Foot".to_owned()
-        };
-        let radio_txt = if radio.radio_on {
-            format!("Radio: ON ({} stations, {:.0}% vol)", radio.stations.len(), radio.volume * 100.0)
-        } else {
-            format!("Radio: OFF ({} unlocked stations)", radio.stations.len())
-        };
-        let eq_name = weapons
-            .weapons
-            .iter()
-            .find(|w| w.hash == weapons.current_hash)
-            .map(|w| w.name.as_str())
-            .unwrap_or("Unarmed");
-        let wep_txt = format!("Arsenal: {} ({} carried)", eq_name, weapons.weapons.len());
-
-        let tele_r = Rect::new(lx, ly, lw, 78.0);
-        surface.rect(tele_r.x, tele_r.y, tele_r.w, tele_r.h, theme.surface_alt.with_alpha(0.72).to_array(), 8.0);
-        surface.outline(tele_r.x, tele_r.y, tele_r.w, tele_r.h, theme.surface_border.with_alpha(0.7).to_array(), 8.0, 1.0);
-        surface.push_clip(lx + 8.0, ly, lw - 16.0, tele_r.h);
-        surface.text(tele_r.x + 12.0, tele_r.y + 10.0, &veh_txt, 0.78, theme.text_primary.to_array(), 0);
-        surface.text(tele_r.x + 12.0, tele_r.y + 32.0, &radio_txt, 0.78, theme.text_muted.to_array(), 0);
-        surface.text(tele_r.x + 12.0, tele_r.y + 54.0, &wep_txt, 0.78, theme.accent.to_array(), 0);
-        surface.pop_clip();
-        ly += 94.0;
-
-        surface.text(lx, ly, "VIUI MODULES & STUDIO", 0.72, theme.text_muted.to_array(), 0);
-        ly += 20.0;
-        let half_l = (lw - 10.0) * 0.5;
-        let mod_btns = [
-            ("Editor [Shift+F8]", 0),
-            ("Vehicle [Shift+F9]", 1),
-            ("Radio [F10]", 2),
-            ("Wheel [Tab]", 3),
-        ];
-        for (i, (label, kind)) in mod_btns.into_iter().enumerate() {
-            let col = i % 2;
-            let row = i / 2;
-            let r = Rect::new(
-                lx + col as f32 * (half_l + 10.0),
-                ly + row as f32 * 46.0,
-                half_l,
-                38.0,
-            );
-            let hov = interactive && r.contains(pointer.x, pointer.y);
-            let focused = self.row == Some(i);
-            draw_button(surface, r, label, false, hov || focused, true, theme);
-            if (pointer.left_pressed && hov) || (focused && keys.enter) {
-                match kind {
-                    0 => out.open_editor = true,
-                    1 => out.toggle_vehicle = true,
-                    2 => out.toggle_radio = true,
-                    _ => out.toggle_weapons = true,
-                }
-            }
-        }
-
-        draw_panel_shell(
-            surface,
-            fonts,
-            mid_rect,
-            "UI & THEMES",
-            "LIVE",
-            theme,
-        );
-
-        let rx = mid_rect.x + 16.0;
-        let rw = mid_rect.w - 32.0;
-        let mut ry = mid_rect.y + 52.0;
-
-        surface.text(rx, ry, "THEME PACKS", 0.72, theme.text_muted.to_array(), 0);
-        ry += 20.0;
-        let active_idx = packs.active_index();
-        let pack_names: Vec<String> = packs
-            .packs()
-            .iter()
-            .take(4)
-            .map(|p| p.manifest.name.clone())
-            .collect();
-        let half_r = (rw - 10.0) * 0.5;
-        for (i, name) in pack_names.iter().enumerate() {
-            let col = i % 2;
-            let row = i / 2;
-            let r = Rect::new(
-                rx + col as f32 * (half_r + 10.0),
-                ry + row as f32 * 40.0,
-                half_r,
-                33.0,
-            );
-            let hov = interactive && r.contains(pointer.x, pointer.y);
-            let focused = self.row == Some(4 + i);
-            draw_button(surface, r, name, i == active_idx, hov || focused, true, theme);
-            if focused && (keys.left || keys.right) {
-                let n = packs.packs().len();
-                let next = (active_idx + if keys.left { n - 1 } else { 1 }) % n;
-                out.pack_changed = packs.select_pack(next);
-            } else if ((pointer.left_pressed && hov) || (focused && keys.enter)) && packs.select_pack(i) {
-                out.pack_changed = true;
-            }
-        }
-        ry += 92.0;
-
-        surface.text(
-            rx,
-            ry,
-            "CUSTOM PC UI REPLACEMENTS",
-            0.72,
-            theme.text_muted.to_array(),
-            0,
-        );
-        ry += 20.0;
-        let hud_label = format!("HUD: {hud_mode_label}");
-        let rep_toggles = [
-            ("Top-Bar ESC: ON", true, 0),
-            (
-                if custom_settings_on {
-                    "Settings UI: ON"
-                } else {
-                    "Settings UI: OFF"
-                },
-                custom_settings_on,
-                1,
-            ),
-            (
-                if replace_wheel_on {
-                    "Custom Wheel: ON"
-                } else {
-                    "Custom Wheel: OFF"
-                },
-                replace_wheel_on,
-                2,
-            ),
-            (hud_label.as_str(), hud_mode_on, 3),
-            (
-                if custom_saveload_on { "Save/Load UI: ON" } else { "Save/Load UI: OFF" },
-                custom_saveload_on,
-                4,
-            ),
-            (if custom_photo_on { "Photo UI: ON" } else { "Photo UI: OFF" }, custom_photo_on, 5),
-        ];
-        for (i, (label, on, kind)) in rep_toggles.into_iter().enumerate() {
-            let (col, row, width) = (i % 2, (i / 2) as f32 * 40.0, (rw - 8.0) / 2.0);
-            let r = Rect::new(rx + col as f32 * (width + 8.0), ry + row, width, 34.0);
-            let hov = interactive && r.contains(pointer.x, pointer.y);
-            let focused = self.row == Some(4 + pack_names.len() + i);
-            draw_button(surface, r, label.as_ref(), on, hov || focused, true, theme);
-            if (pointer.left_pressed && hov) || (focused && (keys.enter || keys.left || keys.right)) {
-                match kind {
-                    0 => out.toggle_replace_esc = true,
-                    1 => out.toggle_custom_settings = true,
-                    2 => out.toggle_replace_wheel = true,
-                    3 => out.toggle_modular_hud = true,
-                    4 => out.toggle_custom_saveload = true,
-                    _ => out.toggle_custom_photo = true,
-                }
-            }
-        }
-        ry += 128.0;
-
-        let third_r = (rw - 16.0) / 3.0;
-
-        surface.text(rx, ry, "HUD & NATIVE OVERRIDES", 0.72, theme.text_muted.to_array(), 0);
-        ry += 20.0;
-        let minimap_vis = packs
-            .active_pack()
-            .layout
-            .find("minimap")
-            .map(|e| e.visible)
-            .unwrap_or(true);
-        let hud_vis = packs
-            .active_pack()
-            .layout
-            .find("hud")
-            .map(|e| e.visible)
-            .unwrap_or(true);
-        let tint_on = packs.active_pack().theme.fwui_tint_enabled;
-        let hud_toggles = [
-            (if minimap_vis { "Minimap: ON" } else { "Minimap: OFF" }, minimap_vis, 0),
-            (if hud_vis { "HUD: ON" } else { "HUD: OFF" }, hud_vis, 1),
-            (if tint_on { "Tint: ON" } else { "Tint: OFF" }, tint_on, 2),
-        ];
-        for (i, (label, on, kind)) in hud_toggles.into_iter().enumerate() {
-            let r = Rect::new(rx + i as f32 * (third_r + 8.0), ry, third_r, 34.0);
-            let hov = interactive && r.contains(pointer.x, pointer.y);
-            let focused = self.row == Some(10 + pack_names.len() + i);
-            draw_button(surface, r, label, on, hov || focused, true, theme);
-            if (pointer.left_pressed && hov) || (focused && (keys.enter || keys.left || keys.right)) {
-                let pack = packs.active_pack_mut();
-                match kind {
-                    0 => {
-                        if let Some(e) = pack.layout.elements.iter_mut().find(|e| e.id == "minimap") {
-                            e.visible = !e.visible;
-                        }
-                    }
-                    1 => {
-                        if let Some(e) = pack.layout.elements.iter_mut().find(|e| e.id == "hud") {
-                            e.visible = !e.visible;
-                        }
-                    }
-                    _ => {
-                        pack.theme.fwui_tint_enabled = !pack.theme.fwui_tint_enabled;
-                    }
-                }
-                out.pack_changed = true;
-            }
-        }
-
-        let game_row = self.row.and_then(|i| i.checked_sub(13 + pack_names.len()));
-        self.draw_game(surface, fonts, pointer, theme, live_rows, game_rect, activity, interactive, keys, game_row, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_game(&mut self, surface: &Overlay, fonts: &mut CustomFontCache, pointer: PointerFrame,
-        theme: &ResolvedTheme, live_rows: &[PauseRowInfo], game_rect: Rect, activity: Rect,
-        interactive: bool, keys: MenuKeys, focus: Option<usize>, out: &mut PauseDashboardOutput,
-    ) {
-        draw_panel_shell(surface, fonts, game_rect, "GAME & SAVES", "", theme);
-        let danger = ResolvedTheme { accent: theme.danger, ..*theme };
-        for (i, (label, target)) in CARDS.into_iter().enumerate() {
-            let r = Rect::new(game_rect.x + 14.0, game_rect.y + 56.0 + i as f32 * 52.0,
-                game_rect.w - 28.0, 42.0);
-            let enabled = self.game_enabled(target, live_rows);
-            let hover = interactive && enabled && r.contains(pointer.x, pointer.y);
-            let new_game = target == PauseNavTarget::NewGame;
-            draw_button(surface, r, label, new_game, hover || focus == Some(i), enabled, if new_game { &danger } else { theme });
-            if (hover && pointer.left_pressed) || (enabled && focus == Some(i) && keys.enter) {
-                out.activate_native = Some(target);
-            }
-        }
-
-        let mission_rows = &self.activity.actions;
-        draw_panel_shell(surface, fonts, activity, "ACTIVITY", self.activity_badge(), theme);
-        let area = Rect::new(activity.x + 12.0, activity.y + 56.0, activity.w - 24.0, activity.h - 70.0);
-        if !self.activity.is_active() {
-            self.activity_scroll = 0.0;
-            let lines = crate::custom_help::split_to_width(
+                &self.activity.chapter
+            };
+            body(
                 surface,
-                "Mission, race, and activity controls appear here automatically.",
-                area.w - 20.0,
-                0.74,
+                Rect::new(a.x, a.y + 5. * s, a.w, 20. * s),
+                chapter,
+                12. * s,
+                theme.text_muted,
+                0,
             );
-            let height = 50.0 + lines.len() as f32 * 18.0;
-            surface.rect(area.x, area.y, area.w, height, theme.surface_alt.with_alpha(0.65).to_array(), 8.0);
-            surface.text(area.x + 10.0, area.y + 12.0, "No active activity", 0.82, theme.text_primary.to_array(), 0);
-            for (i, line) in lines.iter().enumerate() {
-                surface.text(area.x + 10.0, area.y + 36.0 + i as f32 * 18.0, line,
-                    0.74, theme.text_muted.to_array(), 0);
+            let mut y = a.y + 26. * s;
+            if !self.activity.title.is_empty() {
+                body(
+                    surface,
+                    Rect::new(a.x, y, a.w, 23. * s),
+                    &self.activity.title,
+                    16. * s,
+                    theme.text_primary,
+                    0,
+                );
+                y += 25. * s;
             }
-        } else {
-            let mut area = area;
-            for (text, scale, color, height) in [
-                (&self.activity.chapter, 0.74, theme.text_muted, 22.0),
-                (&self.activity.title, 0.90, theme.text_primary, 32.0),
-            ] {
-                if !text.trim().is_empty() {
-                    let fitted = crate::custom_help::fit_label(surface, text.trim(), area.w - 8.0, scale);
-                    surface.text(area.x + 4.0, area.y, &fitted, scale, color.to_array(), 0);
-                    area.y += height;
-                    area.h -= height;
-                }
-            }
-            let over = interactive && area.contains(pointer.x, pointer.y);
-            let step = ((area.h + 8.0) / mission_rows.len() as f32).clamp(38.0, 50.0);
-            let overflow = (step * mission_rows.len() as f32 - 8.0 - area.h).max(0.0);
+            let area = Rect::new(a.x, y, a.w, a.y + a.h - y);
+            let over = interactive && !self.customize && area.contains(pointer.x, pointer.y);
+            let pitch = 32. * s;
+            let focus = if game {
+                self.row.and_then(|i| i.checked_sub(GAME_ACTIONS.len()))
+            } else if root {
+                self.focus
+                    .index
+                    .checked_sub(core)
+                    .filter(|i| *i < self.activity.actions.len())
+            } else {
+                None
+            };
             if over {
-                self.activity_scroll -= pointer.wheel as f32 * step;
+                self.activity_scroll -= pointer.wheel as f32 * pitch;
             }
-            if (keys.up || keys.down) && let Some(i) = focus.and_then(|i| i.checked_sub(CARDS.len())) {
-                let y = i as f32 * step;
-                self.activity_scroll = self.activity_scroll.min(y).max(y + step - area.h);
+            if let Some(i) = focus
+                && (keys.up || keys.down || keys.left || keys.right || keys.tab_next || keys.tab_prev)
+            {
+                let top = i as f32 * pitch;
+                self.activity_scroll = self.activity_scroll.min(top).max(top + pitch - area.h);
             }
-            self.activity_scroll = self.activity_scroll.clamp(0.0, overflow);
+            self.activity_scroll = self
+                .activity_scroll
+                .clamp(0., (self.activity.actions.len() as f32 * pitch - area.h).max(0.));
             surface.push_clip(area.x, area.y, area.w, area.h);
-            for (i, mr) in mission_rows.iter().enumerate() {
-                let y = area.y + i as f32 * step - self.activity_scroll;
-                let r = Rect::new(area.x, y, area.w, step - 8.0);
+            for (i, row) in self.activity.actions.iter().enumerate() {
+                let r = Rect::new(area.x, y + i as f32 * pitch - self.activity_scroll, area.w, pitch);
+                if r.y + r.h <= area.y || r.y >= area.y + area.h {
+                    continue;
+                }
                 let hover = over && r.contains(pointer.x, pointer.y);
-                let label = crate::custom_help::fit_label(surface, mr.label.trim(), r.w - 30.0, 0.84);
-                let focused = focus == Some(CARDS.len() + i);
-                draw_button(surface, r, &label, mr.is_danger, hover || focused, mr.actionable(),
-                    if mr.is_danger { &danger } else { theme });
-                if mr.actionable() && ((hover && pointer.left_pressed) || (focused && keys.enter)) {
-                    out.activate_row = Some(mr.clone());
+                nav_label(
+                    surface,
+                    fonts,
+                    r,
+                    &row.label,
+                    24. * s,
+                    theme,
+                    focus == Some(i),
+                    hover,
+                    row.actionable(),
+                    row.is_danger,
+                );
+                if hover && row.actionable() && pointer.left_pressed {
+                    out.activate_row = Some(row.clone());
                 }
             }
             surface.pop_clip();
+        } else {
+            self.activity_scroll = 0.;
+        }
+        let hint = g.dismissal;
+        surface.rect(
+            hint.x - 8. * s, hint.y, hint.w + 16. * s, hint.h,
+            theme.surface_bg.with_alpha(0.86).to_array(), 2. * s,
+        );
+        draw_shortcut(
+            surface, hint, s, theme, ("Esc", "", if root { "Resume" } else { "Back" }),
+        );
+        let footer = if root { g.footer } else { hint };
+        let hover = interactive && footer.contains(pointer.x, pointer.y);
+        if root {
+            let focus = self.focus.index == customize_index;
+            if hover || focus {
+                draw_wayfinding_bar(surface, footer, wash(theme));
+            }
+            if focus {
+                draw_left_accent_rail(surface, footer, theme);
+            }
+            body(
+                surface,
+                Rect::new(footer.x + g.rail.inset(), footer.y, footer.w - 36. * s, footer.h),
+                "Customize Interface",
+                13. * s,
+                if hover || focus {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                },
+                0,
+            );
+            let x = footer.x + footer.w - 16. * s;
+            let y = footer.y + footer.h * 0.5;
+            for dy in [-5., 5.] {
+                surface.line(x - 5. * s, y + dy * s, x, y, theme.text_muted.to_array(), 1.8 * s);
+            }
+            if hover && pointer.left_pressed {
+                out.open_customize = true;
+            }
+        } else {
+            if hover && pointer.left_pressed {
+                if native_game {
+                    out.drawer_back = true;
+                } else {
+                    self.leave_game();
+                }
+            } else if self.customize {
+                self.draw_tools(
+                    surface,
+                    fonts,
+                    pointer,
+                    packs,
+                    theme,
+                    keys,
+                    interactive,
+                    g,
+                    custom_settings_on,
+                    custom_saveload_on,
+                    custom_photo_on,
+                    replace_wheel_on,
+                    hud_mode_label,
+                    out,
+                );
+            }
+        }
+        if out.open_game {
+            self.open_local_game(live_rows);
+        }
+        if out.open_customize {
+            self.customize = true;
+            self.pack_page = packs.active_index() / PACKS_PER_PAGE;
+            self.row = Some(packs.active_index());
+            self.focus.index = customize_index;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_tools(
+        &mut self,
+        ov: &Overlay,
+        fonts: &mut CustomFontCache,
+        p: PointerFrame,
+        packs: &mut PackManager,
+        t: &ResolvedTheme,
+        keys: MenuKeys,
+        interactive: bool,
+        g: PauseLayout,
+        settings: bool,
+        saves: bool,
+        photo: bool,
+        wheel: bool,
+        hud: &str,
+        out: &mut PauseDashboardOutput,
+    ) {
+        let s = g.s;
+        let r = g.tools;
+        let count = packs.packs().len();
+        let pages = count.div_ceil(PACKS_PER_PAGE);
+        let modules = [
+            ("HUD Layout Editor", "Shift+F8"),
+            ("Vehicle Controls", "Shift+F9"),
+            ("Radio", "F10"),
+            ("Weapon Hotbar", "Shift+F10"),
+        ];
+        let mode = |on| if on { "Custom" } else { "Stock UI" };
+        let on_off = |on| if on { "On" } else { "Off" };
+        let visible = |id: &str| packs.active_pack().layout.find(id).is_none_or(|e| e.visible);
+        let toggles = [
+            ("Pause", "Stock UI >"),
+            ("Settings", mode(settings)),
+            ("Wheel", mode(wheel)),
+            ("HUD", hud),
+            ("Save / Load", mode(saves)),
+            ("Photo", mode(photo)),
+            ("Minimap", on_off(visible("minimap"))),
+            ("HUD layer", on_off(visible("hud"))),
+            ("Stock tint", on_off(packs.active_pack().theme.fwui_tint_enabled)),
+        ];
+        let n = count + modules.len() + toggles.len();
+        let mut focus = self.row.unwrap_or(0).min(n - 1);
+        if keys.up || keys.down || keys.left || keys.right {
+            focus = (focus + if keys.up || keys.left { n - 1 } else { 1 }) % n;
+            if focus < count {
+                self.pack_page = focus / PACKS_PER_PAGE;
+            }
+        }
+        self.pack_page = self.pack_page.min(pages - 1);
+        let section = |fonts: &mut CustomFontCache, label: &str, y: f32| {
+            display(
+                ov,
+                fonts,
+                Rect::new(r.x, r.y + y * s, r.w * 0.68, 34. * s),
+                label,
+                27. * s,
+                t.text_primary,
+                0,
+            );
+            draw_hairline(ov, r.x, r.y + (y + 34.) * s, r.w, t);
+        };
+        section(fonts, "Pack Switcher", 0.);
+        section(fonts, "Tools", 186.);
+        section(fonts, "UI Replacements", 378.);
+        let over = interactive && r.contains(p.x, p.y);
+        if pages > 1 {
+            let right = r.x + r.w;
+            body(
+                ov,
+                Rect::new(right - 108. * s, r.y, 68. * s, 34. * s),
+                &format!("{} / {pages}", self.pack_page + 1),
+                12. * s,
+                t.text_muted,
+                1,
+            );
+            for (i, label) in ["<", ">"].into_iter().enumerate() {
+                let b = Rect::new(
+                    right - (if i == 0 { 140. } else { 32. }) * s,
+                    r.y,
+                    32. * s,
+                    34. * s,
+                );
+                let hover = over && b.contains(p.x, p.y);
+                body(
+                    ov,
+                    b,
+                    label,
+                    15. * s,
+                    if hover { t.accent } else { t.text_primary },
+                    1,
+                );
+                let wheel = over && p.y < r.y + 184. * s && if i == 0 { p.wheel > 0 } else { p.wheel < 0 };
+                if hover && p.left_pressed || wheel || (if i == 0 { keys.tab_prev } else { keys.tab_next }) {
+                    self.pack_page = (self.pack_page + if i == 0 { pages - 1 } else { 1 }) % pages;
+                    focus = self.pack_page * PACKS_PER_PAGE;
+                }
+            }
+        }
+        let mut choice = None;
+        let start = self.pack_page * PACKS_PER_PAGE;
+        for i in (start..(start + PACKS_PER_PAGE).min(count)).chain(count..n) {
+            let b = g.tool_row(i, start, count);
+            let hover = over && b.contains(p.x, p.y);
+            let selected = focus == i;
+            if selected || hover {
+                draw_wayfinding_bar(ov, b, if selected { t.text_primary } else { wash(t) });
+            }
+            let ink = if selected {
+                t.surface_bg.with_alpha(1.)
+            } else {
+                t.text_primary
+            };
+            let offset = 10. * s;
+            let mut label = Rect::new(b.x + offset, b.y, b.w - 2.5 * offset, b.h);
+            if i < count {
+                if i == packs.active_index() {
+                    draw_left_accent_rail(ov, b, t);
+                }
+                body(ov, label, &packs.packs()[i].manifest.name, 13. * s, ink, 0);
+            } else {
+                let idx = i - count;
+                let (name, value) = if idx < modules.len() {
+                    modules[idx]
+                } else {
+                    toggles[idx - modules.len()]
+                };
+                let value_w = (86. * s).min(label.w * 0.45);
+                let value_rect = Rect::new(label.x + label.w - value_w, b.y, value_w, b.h);
+                label.w -= value_w + 4. * s;
+                body(ov, label, name, 13. * s, ink, 0);
+                body(
+                    ov,
+                    value_rect,
+                    value,
+                    12. * s,
+                    if selected { ink } else { t.text_muted },
+                    2,
+                );
+            }
+            if hover && p.left_pressed || selected && keys.enter {
+                choice = Some(i);
+            }
+        }
+        self.row = Some(choice.unwrap_or(focus));
+        let Some(i) = choice else {
+            return;
+        };
+        if i < count {
+            out.pack_changed = packs.select_pack(i);
+            if out.pack_changed {
+                self.leave_game();
+            }
+            return;
+        }
+        match i - count {
+            0 => out.open_editor = true,
+            1 => out.toggle_vehicle = true,
+            2 => out.toggle_radio = true,
+            3 => out.open_hotbar = true,
+            4 => out.toggle_replace_esc = true,
+            5 => out.toggle_custom_settings = true,
+            6 => out.toggle_replace_wheel = true,
+            7 => out.toggle_modular_hud = true,
+            8 => out.toggle_custom_saveload = true,
+            9 => out.toggle_custom_photo = true,
+            10 | 11 => {
+                let id = if i - count == 10 { "minimap" } else { "hud" };
+                if let Some(e) = packs
+                    .active_pack_mut()
+                    .layout
+                    .elements
+                    .iter_mut()
+                    .find(|e| e.id == id)
+                {
+                    e.visible = !e.visible;
+                    out.pack_changed = true;
+                }
+            }
+            _ => {
+                let theme = &mut packs.active_pack_mut().theme;
+                theme.fwui_tint_enabled = !theme.fwui_tint_enabled;
+                out.pack_changed = true;
+            }
+        }
+        if i - count <= 4 {
+            self.leave_game();
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     fn render_side_dock(
-        &self,
+        &mut self,
         surface: &Overlay,
         fonts: &mut CustomFontCache,
         pointer: PointerFrame,
@@ -863,8 +910,9 @@ impl PauseDashboard {
         let sh = surface.height.max(360.0);
         let rect = Self::side_dock_rect(sw, sh);
 
-        let pack_name = packs.active_pack().manifest.name.clone();
-        draw_panel_shell(surface, fonts, rect, "VIUI PC DASHBOARD", &pack_name, theme);
+        let name = packs.active_pack().manifest.name.replace('—', "–");
+        let pack_name = crate::ui_kit::ellipsize(&name, rect.w * 0.43, |s| surface.measure(s, 0.78).0);
+        draw_panel_shell(surface, fonts, rect, "VIUI", &pack_name, theme);
 
         let ix = rect.x + 14.0;
         let iw = rect.w - 28.0;
@@ -880,12 +928,7 @@ impl PauseDashboard {
         for (idx, (label, kind)) in module_btns.into_iter().enumerate() {
             let col = idx % 2;
             let row = idx / 2;
-            let r = Rect::new(
-                ix + col as f32 * (half + 8.0),
-                cy + row as f32 * 36.0,
-                half,
-                30.0,
-            );
+            let r = Rect::new(ix + col as f32 * (half + 8.0), cy + row as f32 * 36.0, half, 30.0);
             let hov = interactive && r.contains(pointer.x, pointer.y);
             draw_button(surface, r, label, false, hov, true, theme);
             if interactive && pointer.left_pressed && hov {
@@ -904,7 +947,7 @@ impl PauseDashboard {
         draw_button(
             surface,
             r_esc,
-            "Top-Bar ESC: OFF",
+            "Custom Pause: OFF",
             false,
             interactive && r_esc.contains(pointer.x, pointer.y),
             true,
@@ -932,62 +975,347 @@ impl PauseDashboard {
         }
         cy += 42.0;
 
-        let active_idx = packs.active_index();
-        let pack_names: Vec<String> = packs
-            .packs()
-            .iter()
-            .take(4)
-            .map(|p| p.manifest.name.clone())
-            .collect();
-        for (i, name) in pack_names.iter().enumerate() {
-            let col = i % 2;
-            let row = i / 2;
+        let page_size = 6;
+        let pages = packs.packs().len().div_ceil(page_size);
+        self.pack_page = self.pack_page.min(pages - 1);
+        let page_title = format!("Packs   {} / {pages}", self.pack_page + 1);
+        surface.text(ix, cy + 4., &page_title, 0.72, theme.text_muted.to_array(), 0);
+        for (i, key) in ["<", ">"].into_iter().enumerate() {
+            let r = Rect::new(ix + iw - 70. + i as f32 * 36., cy, 32., 24.);
+            let hover = interactive && r.contains(pointer.x, pointer.y);
+            draw_button(surface, r, key, false, hover, true, theme);
+            let scroll = interactive
+                && rect.contains(pointer.x, pointer.y)
+                && if i == 0 {
+                    pointer.wheel > 0
+                } else {
+                    pointer.wheel < 0
+                };
+            if scroll || hover && pointer.left_pressed {
+                self.pack_page = (self.pack_page + if i == 0 { pages - 1 } else { 1 }) % pages;
+            }
+        }
+        let start = self.pack_page * page_size;
+        for i in start..(start + page_size).min(packs.packs().len()) {
+            let j = i - start;
             let r = Rect::new(
-                ix + col as f32 * (half + 8.0),
-                cy + row as f32 * 34.0,
+                ix + (j % 2) as f32 * (half + 8.),
+                cy + 30. + (j / 2) as f32 * 32.,
                 half,
-                28.0,
+                28.,
             );
-            let hov = interactive && r.contains(pointer.x, pointer.y);
-            draw_button(surface, r, name, i == active_idx, hov, true, theme);
-            if interactive && pointer.left_pressed && hov && packs.select_pack(i) {
-                out.pack_changed = true;
+            let hover = interactive && r.contains(pointer.x, pointer.y);
+            let name = crate::ui_kit::ellipsize(&packs.packs()[i].manifest.name, half - 32., |s| {
+                surface.measure(s, 0.84).0
+            });
+            draw_button(surface, r, &name, i == packs.active_index(), hover, true, theme);
+            if hover && pointer.left_pressed {
+                out.pack_changed = packs.select_pack(i);
             }
         }
     }
 }
 
-fn hub_panels(bar: Rect, sh: f32) -> [Rect; 4] {
-    let hub_w = bar.w.min(1440.0);
-    let mut x = bar.x + (bar.w - hub_w) * 0.5;
-    let y = bar.y + bar.h + 26.0;
-    let h = (sh - y - 52.0).clamp(340.0, 420.0);
-    let gap = 12.0;
-    let usable = hub_w - gap * 3.0;
-    [0.31, 0.33, 0.17, 0.19].map(|fraction| {
-        let w = usable * fraction;
-        let panel = Rect::new(x, y, w, h);
-        x += w + gap;
-        panel
-    })
+const PACKS_PER_PAGE: usize = 8;
+#[derive(Clone, Copy)]
+struct PauseLayout {
+    s: f32,
+    rail: LeftRail,
+    dismissal: Rect,
+    game: Rect,
+    tools: Rect,
+    activity: Rect,
+    footer: Rect,
+}
+impl PauseLayout {
+    fn new(w: f32, h: f32) -> Self {
+        let g = EditorialGrid::new(w, h);
+        let rail = LeftRail::new(g, h);
+        let s = rail.scale;
+        let x = g.content_x;
+        let y = (h - 720. * s) * 0.5;
+        let adj = x + rail.bounds.w + 36. * s;
+        Self {
+            s,
+            rail,
+            dismissal: g.dismissal(h),
+            game: Rect::new(adj, rail.row(2).y, rail.bounds.w, 144. * s),
+            tools: Rect::new(adj, y + 50. * s, 460. * s, 600. * s),
+            activity: Rect::new(x, y + 500. * s, rail.bounds.w, 128. * s),
+            footer: Rect::new(x, y + 650. * s, rail.bounds.w, 36. * s),
+        }
+    }
+    fn game_row(self, i: usize) -> Rect {
+        Rect { x: self.game.x, ..self.rail.row(2 + i) }
+    }
+    fn destructive_marker(self, i: usize) -> Option<Rect> {
+        let r = self.game_row(i);
+        (GAME_ACTIONS[i].1 == PauseNavTarget::NewGame)
+            .then(|| Rect::new(r.x, r.y + 8. * self.s, 3. * self.s, r.h - 16. * self.s))
+    }
+    fn tool_row(self, i: usize, start: usize, count: usize) -> Rect {
+        let r = self.tools;
+        let s = self.s;
+        if i >= count && i < count + 4 {
+            return Rect::new(r.x, r.y + (226. + (i - count) as f32 * 36.) * s, r.w, 34. * s);
+        }
+        let (j, top) = if i < count {
+            (i - start, 40.)
+        } else {
+            (i - count - 4, 420.)
+        };
+        let pitch = (r.w + 12. * s) * 0.5;
+        Rect::new(
+            r.x + (j % 2) as f32 * pitch,
+            r.y + (top + (j / 2) as f32 * 35.) * s,
+            pitch - 12. * s,
+            32. * s,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nav_label(
+    ov: &Overlay,
+    fonts: &mut CustomFontCache,
+    r: Rect,
+    label: &str,
+    px: f32,
+    t: &ResolvedTheme,
+    focus: bool,
+    hover: bool,
+    enabled: bool,
+    danger: bool,
+) {
+    let c = if !enabled {
+        disabled(t)
+    } else if focus {
+        draw_wayfinding_bar(ov, r, t.text_primary);
+        if danger {
+            ov.rect(r.x, r.y, 4., r.h, t.danger.to_array(), 0.);
+        }
+        t.surface_bg.with_alpha(1.)
+    } else if hover {
+        draw_wayfinding_bar(ov, r, wash(t));
+        if danger { t.danger } else { t.text_primary }
+    } else {
+        t.text_primary
+    };
+    let inset = r.h * 0.32;
+    display(
+        ov,
+        fonts,
+        Rect::new(r.x + inset, r.y, r.w - 2.5 * inset, r.h),
+        label,
+        px.min(r.h * 0.85),
+        c,
+        0,
+    );
 }
 
 #[test]
-fn four_hub_cards_fit_at_720p_and_1080p() {
-    for (sw, sh) in [(1280.0_f32, 720.0), (1920.0, 1080.0)] {
-        let margin = (sw * 0.035).clamp(20.0, 56.0);
-        let bar = Rect::new(margin, 44.0, sw - 2.0 * margin, 62.0);
-        let panels = hub_panels(bar, sh);
-        assert_eq!(panels.len(), 4);
-        let mut edge = margin;
-        for panel in panels {
-            assert!(panel.x >= edge - 0.001 && panel.w >= 180.0);
-            assert!(panel.y >= bar.y + bar.h && panel.h >= 340.0);
-            assert!(panel.y + panel.h <= sh - 52.0);
-            assert!(panel.x + panel.w <= sw - margin + 0.001);
-            edge = panel.x + panel.w + 12.0;
+fn game_drawer_retains_only_parent_labels_and_marks_new_game_at_rest() {
+    let mut pause = PauseDashboard::default();
+    let mut rows = [
+        0x2455_B2A6_770F_1A11,
+        0x7EA7_5D29_770F_1A11,
+        0x8F20_3E8D_770F_1A11,
+        0xD59D_F070_770F_1A11,
+        0xB662_FC4E_770F_1A11,
+        0x7B7B_872C_770F_1A11,
+        0x8065_6909_770F_1A11,
+    ]
+    .map(crate::fwui_hooks::test_pause_core);
+    pause.open_local_game(&rows);
+    rows[0].label.clear();
+    pause.remember_parent(&[]);
+    let labels = pause
+        .parent_labels
+        .iter()
+        .map(|p| p.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        labels,
+        [
+            "Resume", "Map", "Game", "Help", "Photo", "Settings", "PengVIn", "Exit"
+        ]
+    );
+    for (i, label) in pause.parent_labels.iter().enumerate() {
+        assert_eq!(
+            label.state(),
+            if i == 2 {
+                RailState::Parent
+            } else {
+                RailState::Subdued
+            }
+        );
+    }
+    let g = PauseLayout::new(1280., 720.);
+    assert!(g.destructive_marker(0).is_none() && g.destructive_marker(1).is_none());
+    let marker = g.destructive_marker(2).unwrap();
+    assert!(g.game_row(2).contains(marker.x, marker.y) && marker.h > 0.);
+    pause.reset_focus();
+    assert!(pause.parent_labels.is_empty());
+}
+
+#[test]
+fn pause_columns_drawers_and_all_pack_pages_stay_in_bounds() {
+    for (w, h) in [(1280., 720.), (1920., 1080.), (2560., 1440.), (3440., 1440.)] {
+        let g = PauseLayout::new(w, h);
+        let rail = crate::custom_settings::settings_test_rail(w, h);
+        assert_eq!(g.rail, rail);
+        assert_eq!(g.rail.row(2), rail.row(2));
+        assert_eq!(g.game_row(0).y, rail.row(2).y);
+        assert_eq!(g.game_row(0).h, rail.row(2).h);
+        assert_eq!(g.dismissal.x + g.dismissal.w, w - g.rail.bounds.x);
+        assert_eq!(g.dismissal.y, g.footer.y);
+        assert_eq!(g.dismissal, EditorialGrid::new(w, h).dismissal(h));
+        assert_eq!(g.rail.row(0).h, g.game_row(0).h);
+        assert!(g.rail.bounds.x + g.rail.bounds.w < g.game.x && g.rail.bounds.x + g.rail.bounds.w < g.tools.x);
+        assert!(g.rail.bounds.y + g.rail.bounds.h < g.activity.y && g.activity.y + g.activity.h < g.footer.y);
+        for r in [g.rail.bounds, g.game, g.tools, g.activity, g.footer] {
+            assert!(r.x >= 0. && r.y >= 0. && r.x + r.w <= w && r.y + r.h <= h);
+        }
+        let inside =
+            |parent: Rect, r: Rect| parent.contains(r.x, r.y) && parent.contains(r.x + r.w, r.y + r.h);
+        for i in 0..8 {
+            assert_eq!(g.rail.row(i), rail.row(i));
+            assert!(inside(g.rail.bounds, g.rail.row(i)));
+        }
+        for i in 0..3 {
+            assert!(inside(g.game, g.game_row(i)));
+        }
+        for i in 0..32 {
+            assert!(inside(
+                g.tools,
+                g.tool_row(i, (i / PACKS_PER_PAGE) * PACKS_PER_PAGE, 19)
+            ));
         }
     }
+}
+
+#[test]
+fn pause_routes_game_and_paginated_pack_clicks_without_replaying_enter() {
+    let root = std::env::temp_dir().join(format!("viui_pause_tools_{}", std::process::id()));
+    let mut packs = PackManager::new(root);
+    packs.export_active_as("z-extra", "Extra").unwrap();
+    let index = packs
+        .packs()
+        .iter()
+        .position(|p| p.manifest.id == "editorial")
+        .unwrap();
+    assert!(packs.select_pack(index));
+    let g = PauseLayout::new(1280., 720.);
+    let mut pause = PauseDashboard::default();
+    pause.force_preview = true;
+    let ov = crate::svg_atlas::tests::test_overlay();
+    let mut fonts = CustomFontCache::default();
+    let click = |r: Rect| PointerFrame {
+        x: r.x + r.w * 0.5,
+        y: r.y + r.h * 0.5,
+        left_pressed: true,
+        ..Default::default()
+    };
+    let mut draw = |p: &mut PauseDashboard, keys, pointer| {
+        let mut out = PauseDashboardOutput::default();
+        let theme = packs.active_pack().theme.resolve();
+        p.render_navigation(
+            keys,
+            false,
+            &ov,
+            &mut fonts,
+            pointer,
+            &mut packs,
+            &theme,
+            true,
+            true,
+            true,
+            true,
+            "Stock",
+            &[],
+            0,
+            true,
+            &mut out,
+        );
+        out
+    };
+    let result = draw(&mut pause, MenuKeys::default(), click(g.rail.row(2)));
+    assert!(pause.local_game && result.activate_native.is_none());
+    let result = draw(&mut pause, MenuKeys::default(), click(g.game_row(1)));
+    assert_eq!(result.activate_native, Some(PauseNavTarget::LoadGame));
+    draw(&mut pause, MenuKeys::default(), click(g.footer));
+    assert!(pause.local_game);
+    draw(&mut pause, MenuKeys::default(), click(g.dismissal));
+    assert!(!pause.local_game);
+    draw(&mut pause, MenuKeys::default(), click(g.footer));
+    assert!(pause.customize);
+    let next = MenuKeys {
+        tab_next: true,
+        ..Default::default()
+    };
+    draw(&mut pause, next, PointerFrame::default());
+    assert_eq!(pause.pack_page, 1);
+    let result = draw(&mut pause, MenuKeys::default(), click(g.tool_row(8, 8, 9)));
+    assert!(result.pack_changed && !pause.customize);
+    assert_eq!(packs.active_pack().manifest.id, "z-extra");
+}
+
+#[test]
+fn opening_radio_consumes_the_tool_click_before_station_selection() {
+    use crate::radio_panel::RadioPanel;
+    use crate::state::{RadioCommand, RadioSnapshot, RadioStationEntry};
+    use crate::svg_atlas::SvgAtlasCache;
+
+    let root = std::env::temp_dir().join(format!("viui_pause_radio_{}", std::process::id()));
+    let mut panel = RadioPanel::new(&root);
+    let mut packs = PackManager::new(root);
+    let theme = packs.active_pack().theme.resolve();
+    let ov = crate::svg_atlas::tests::test_overlay();
+    let mut fonts = CustomFontCache::default();
+    let mut atlas = SvgAtlasCache::default();
+    let g = PauseLayout::new(ov.width, ov.height);
+    let count = packs.packs().len();
+    let tool = g.tool_row(count + 2, 0, count);
+    let click = PointerFrame {
+        x: tool.x + tool.w * 0.5,
+        y: tool.y + tool.h * 0.5,
+        left_pressed: true,
+        left_down: true,
+        ..Default::default()
+    };
+    let mut out = PauseDashboardOutput::default();
+    PauseDashboard::default().draw_tools(
+        &ov, &mut fonts, click, &mut packs, &theme, MenuKeys::default(), true, g,
+        true, true, true, true, "Stock", &mut out,
+    );
+    assert!(out.toggle_radio);
+    let mut pointer = click;
+    assert!(out.consume_tool_click(&mut pointer));
+    assert!(!pointer.left_pressed && !pointer.left_down);
+    assert!(panel.toggle());
+    let radio = RadioSnapshot {
+        radio_on: true,
+        stations: (0..12).map(|index| RadioStationEntry {
+            index, hash: index as u32 + 1, name: format!("Station {index}"),
+        }).collect(),
+        ..Default::default()
+    };
+    let mut render = |p| panel.render_and_interact(
+        MenuKeys::default(), &ov, &mut fonts, &mut atlas, p, &packs.active_pack().layout,
+        &theme, &radio, &radio.stock_spectrum(), true,
+    );
+    assert!(render(pointer).is_none());
+    // A subsequent deliberate click at that same position really does hit a station.
+    assert!(matches!(render(click), Some(RadioCommand::TuneStation { .. })));
+}
+
+#[test]
+fn customize_back_closes_only_the_local_drawer() {
+    let mut pause = PauseDashboard::default();
+    pause.customize = true;
+    pause.row = Some(7);
+    assert!(pause.leave_game());
+    assert!(!pause.customize && pause.row.is_none() && !pause.leave_game());
 }
 
 #[test]
@@ -1002,7 +1330,7 @@ fn disabled_core_stays_visible_and_rejects_click_and_confirm() {
     items[1].1.activate(&mut out);
     assert!(out.activate_row.is_none());
     let mut focus = TopFocus { index: 1, held: 0 };
-    focus.update(&items, PAD_A, &mut out);
+    focus.update(&items, PAD_A, MenuKeys::default(), &mut out);
     assert_eq!(focus.index, 0);
     assert!(out.activate_row.is_none() && !out.resume_game);
 }
@@ -1016,25 +1344,25 @@ fn pause_focus_skips_disabled_rows_in_both_directions() {
     let mut focus = TopFocus::default();
     let mut out = PauseDashboardOutput::default();
     for button in [PAD_DPAD_RIGHT, PAD_DPAD_LEFT, PAD_DPAD_DOWN, PAD_DPAD_UP] {
-        focus.update(&items, button, &mut out);
+        focus.update(&items, button, MenuKeys::default(), &mut out);
         let expected = if matches!(button, PAD_DPAD_RIGHT | PAD_DPAD_DOWN) {
             2
         } else {
             0
         };
         assert_eq!(focus.index, expected);
-        focus.update(&items, button, &mut out);
+        focus.update(&items, button, MenuKeys::default(), &mut out);
         assert_eq!(focus.index, expected);
     }
-    focus.update(&items, PAD_DPAD_RIGHT, &mut out);
-    focus.update(&items, PAD_A, &mut out);
+    focus.update(&items, PAD_DPAD_RIGHT, MenuKeys::default(), &mut out);
+    focus.update(&items, PAD_A, MenuKeys::default(), &mut out);
     assert_eq!(out.activate_row.unwrap().id, rows[1].id);
 }
 
 #[test]
-fn activity_card_switches_between_freeroam_and_live_actions() {
+fn activity_only_appears_with_live_actions() {
     let mut dashboard = PauseDashboard::default();
-    assert_eq!(dashboard.activity_badge(), "IDLE");
+    assert!(!dashboard.activity.is_active());
     assert!(dashboard.activity.chapter.is_empty() && dashboard.activity.title.is_empty());
     assert!(dashboard.activity.actions.is_empty());
     let mut row = crate::fwui_hooks::test_pause_core(1);
@@ -1042,9 +1370,9 @@ fn activity_card_switches_between_freeroam_and_live_actions() {
     row.label = "Retry".into();
     row.has_accept_behavior = true;
     dashboard.activity.actions.push(row);
-    assert_eq!(dashboard.activity_badge(), "LIVE");
+    assert!(dashboard.activity.is_active());
     dashboard.activity.actions.clear();
-    assert_eq!(dashboard.activity_badge(), "IDLE");
+    assert!(!dashboard.activity.is_active());
 }
 
 #[test]
@@ -1058,11 +1386,25 @@ fn game_top_button_stays_local_and_keyboard_activates_each_card() {
     assert!(out.open_game && out.activate_native.is_none() && out.activate_row.is_none());
     dashboard.open_local_game(&rows);
     assert!(dashboard.local_game);
-    for (_, target) in CARDS {
+    for (_, target) in GAME_ACTIONS {
         let mut out = PauseDashboardOutput::default();
-        dashboard.game_keys(MenuKeys { enter: true, ..Default::default() }, &rows, &mut out);
+        dashboard.game_keys(
+            MenuKeys {
+                enter: true,
+                ..Default::default()
+            },
+            &rows,
+            &mut out,
+        );
         assert_eq!(out.activate_native, Some(target));
-        dashboard.game_keys(MenuKeys { down: true, ..Default::default() }, &rows, &mut out);
+        dashboard.game_keys(
+            MenuKeys {
+                down: true,
+                ..Default::default()
+            },
+            &rows,
+            &mut out,
+        );
     }
     assert_eq!(dashboard.row, Some(0));
     assert!(dashboard.leave_game());
@@ -1085,8 +1427,22 @@ fn game_focus_skips_disabled_cards_and_can_activate_a_live_mission() {
     dashboard.open_local_game(&rows);
     assert_eq!(dashboard.row, Some(1));
     let mut out = PauseDashboardOutput::default();
-    dashboard.game_keys(MenuKeys { up: true, ..Default::default() }, &rows, &mut out);
-    dashboard.game_keys(MenuKeys { enter: true, ..Default::default() }, &rows, &mut out);
+    dashboard.game_keys(
+        MenuKeys {
+            up: true,
+            ..Default::default()
+        },
+        &rows,
+        &mut out,
+    );
+    dashboard.game_keys(
+        MenuKeys {
+            enter: true,
+            ..Default::default()
+        },
+        &rows,
+        &mut out,
+    );
     assert_eq!(out.activate_row.unwrap().id, 5);
     assert_eq!(out.activate_native, None);
 }
@@ -1098,7 +1454,11 @@ fn game_card_disables_only_unavailable_targets() {
     bytes[7] = 1;
     bytes[8] = 1;
     dashboard.provider = Some(PauseProviderSnapshot {
-        app_ptr: 0, controller_ptr: 0, app_vt_rva: 0, controller_vt_rva: 0, bytes,
+        app_ptr: 0,
+        controller_ptr: 0,
+        app_vt_rva: 0,
+        controller_vt_rva: 0,
+        bytes,
     });
     assert!(!dashboard.game_enabled(PauseNavTarget::SaveGame, &[]));
     assert!(dashboard.game_enabled(PauseNavTarget::LoadGame, &[]));

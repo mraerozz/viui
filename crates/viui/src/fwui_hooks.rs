@@ -882,6 +882,10 @@ pub struct QuickSelectSlot {
     pub icon_node_ptr: usize,
     pub occupied: bool,
     pub has_badge: bool,
+    pub equipped: bool,
+    pub icon_texture: u64,
+    pub can_accept: bool,
+    pub subtitle: String,
     pub sublabel: String,
     pub count_text: String,
     pub cycle_index: u32,
@@ -905,11 +909,63 @@ pub struct QuickSelectSnapshot {
     pub selected_slot: Option<usize>,
     pub scene: usize,
     pub slots: [QuickSelectSlot; 8],
+    /// Current carried weapon, independent of the focus-bound center caption.
+    pub in_hand: String,
     pub medicine: [QuickSelectMedicine; 2],
     pub center_title: String,
     pub center_subtitle: String,
     pub stats_lines: Vec<String>,
     pub prompts: Vec<String>,
+}
+
+// A slot number alone does not identify a cycled item or a recycled card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickSelectTarget {
+    pub index: usize,
+    scene: usize,
+    tab: QuickSelectTab,
+    node: usize,
+    image: usize,
+    texture: u64,
+    cycle: (u32, u32),
+}
+
+impl QuickSelectSnapshot {
+    pub fn target(&self, index: usize) -> Option<QuickSelectTarget> {
+        let slot = self.slots.get(index)?;
+        (self.open && slot.occupied && is_canonical_ptr(slot.node_ptr)).then_some(QuickSelectTarget {
+            index,
+            scene: self.scene,
+            tab: self.tab,
+            node: slot.node_ptr,
+            image: slot.icon_node_ptr,
+            texture: slot.icon_texture,
+            cycle: (slot.cycle_index, slot.cycle_total),
+        })
+    }
+
+    pub fn selection(&self) -> Option<QuickSelectTarget> {
+        self.target(self.selected_slot?)
+    }
+
+    fn bind_selection(&mut self, evidence: u8) {
+        // A shared ancestor or two competing highlights during a page switch
+        // cannot own the center. Only a single occupied live card can.
+        self.selected_slot = (evidence.count_ones() == 1)
+            .then(|| self.target(evidence.trailing_zeros() as usize))
+            .flatten()
+            .map(|target| target.index);
+        if let Some(index) = self.selected_slot {
+            let slot = &mut self.slots[index];
+            slot.item_name.clone_from(&self.center_title);
+            if !slot.item_name.is_empty() {
+                slot.subtitle.clone_from(&self.center_subtitle);
+            }
+        } else {
+            self.center_title.clear();
+            self.center_subtitle.clear();
+        }
+    }
 }
 
 /// One entry displayed in the bottom-right instructional prompts bar.
@@ -9955,11 +10011,11 @@ impl HookBridge {
         let event = match action {
             ToggleTab => ScriptUiEvent::TOGGLE,
             UseHealth => ScriptUiEvent::HEALTH,
-            UseBoost => return false,
-            ActivateItem => {
+            ActivateItem(target) => {
                 let wheel = self.read_quick_select(mem);
-                let Some(slot) = wheel.selected_slot.and_then(|i| wheel.slots.get(i)) else { return false };
-                return wheel.open && self.activate_quick_select_slot(mem, slot.node_ptr);
+                return wheel.selection() == Some(target)
+                    && wheel.slots[target.index].can_accept
+                    && self.activate_quick_select_slot(mem, target.node);
             }
         };
         enqueue_ui_event(mem, QUICK_SELECT_CHANNEL, event)
@@ -11248,7 +11304,7 @@ impl HookBridge {
 
                 // Read each discovered radial slot (stride = 63 widgets/slot) into its true sector.
                 let mut slot_ranges: Vec<(usize, usize)> = Vec::with_capacity(slot_cards.len());
-                let mut saw_items_marker = false;
+                let mut selection_evidence = 0u8;
                 for (i_card, &(start, sector)) in slot_cards.iter().enumerate() {
                     let next_bound = slot_cards
                         .get(i_card + 1)
@@ -11260,6 +11316,7 @@ impl HookBridge {
                     let mut value_texts: Vec<String> = Vec::new();
                     let mut cycle_texts: Vec<String> = Vec::new();
                     let mut icon_node_ptr: usize = 0;
+                    let mut icon_texture = 0;
                     let mut occupied = false;
                     let mut has_badge = false;
                     let mut is_selected = false;
@@ -11292,20 +11349,17 @@ impl HookBridge {
                             continue;
                         }
                         if vt == image_vt {
-                            let has_tex =
-                                unsafe { mem.read_val::<u64>(w + 0x178) }.unwrap_or(0) != 0;
-                            if name == 0xFDFA_48E7 && has_tex {
+                            let texture = unsafe { mem.read_val::<u64>(w + 0x178) }.unwrap_or(0);
+                            if name == 0xFDFA_48E7 && texture != 0 {
+                                icon_texture = texture;
                                 occupied = true;
                                 icon_node_ptr = w;
-                            } else if name == 0xB524_15FE && has_tex {
+                            } else if name == 0xB524_15FE && texture != 0 {
                                 has_badge = true;
                             }
                         } else if vt == text_vt {
                             let t = read_text(w);
                             if !t.is_empty() {
-                                if t.eq_ignore_ascii_case("OFF") || t.eq_ignore_ascii_case("ON") {
-                                    saw_items_marker = true;
-                                }
                                 value_texts.push(t);
                             }
                         }
@@ -11326,7 +11380,7 @@ impl HookBridge {
                         let raw = cyc_str.trim();
                         if let Some((a, b)) = raw.split_once('/')
                             && let (Ok(ai), Ok(bi)) = (a.trim().parse::<u32>(), b.trim().parse::<u32>())
-                            && bi > 0
+                            && (1..=bi).contains(&ai)
                         {
                             (ai, bi)
                         } else {
@@ -11358,24 +11412,35 @@ impl HookBridge {
                         .filter(|s| s.chars().all(|c| c.is_ascii_digit()))
                         .cloned()
                         .unwrap_or_default();
-                    if is_selected {
-                        snap.selected_slot = Some(sector);
+                    // ABI verified 0x14230afe0: focus behavior +41 is updated
+                    // before notification. A single-item card has no cycle text.
+                    let focused = |node| matches!(tab_focus(mem, base, node), Some([_, 1]));
+                    if is_selected
+                        || focused(node_ptr)
+                        || diagnostic_ptr(mem, node_ptr + 0x70).is_some_and(focused)
+                    {
+                        selection_evidence |= 1 << sector;
                     }
                     snap.slots[sector] = QuickSelectSlot {
                         node_ptr,
                         icon_node_ptr,
+                        icon_texture,
                         occupied,
                         has_badge,
                         sublabel,
                         count_text,
                         cycle_index,
                         cycle_total,
-                        item_name: String::new(),
-                        icon_kind: String::new(),
+                        ..Default::default()
                     };
                 }
-                if saw_items_marker {
-                    snap.tab = QuickSelectTab::Items;
+                snap.bind_selection(selection_evidence);
+                if let Some(index) = snap.selected_slot {
+                    let slot = &mut snap.slots[index];
+                    slot.can_accept = find_row_accept(mem, slot.node_ptr, 0, &mut 0, &|comp| {
+                        accept_gate(mem, comp).computed_stock_gate.then_some(())
+                    })
+                    .is_some();
                 }
 
                 // Bottom-left Medicine quick-use cards sorted left-to-right ([F], [G]).
@@ -11416,13 +11481,7 @@ impl HookBridge {
                     let r = read_rect(w);
                     let nx = (r[0] + r[2] * 0.5) / rw;
                     let ny = (r[1] + r[3] * 0.5) / rh;
-                    if (0.35..=0.65).contains(&nx) && (0.35..=0.65).contains(&ny) {
-                        if snap.center_title.is_empty() {
-                            snap.center_title = t;
-                        } else if snap.center_subtitle.is_empty() && t != snap.center_title {
-                            snap.center_subtitle = t;
-                        }
-                    } else if ny > 0.88 && (0.25..=0.72).contains(&nx) {
+                    if ny > 0.88 && (0.25..=0.72).contains(&nx) {
                         if snap.prompts.len() < 6 {
                             snap.prompts.push(t);
                         }
@@ -13122,6 +13181,37 @@ mod tests {
         row.id = 0x2455b2a6770f1a11;
         row.grid_id = GAME_GRID_ID;
         assert!(!row.game_accept());
+    }
+
+    #[test]
+    fn wheel_center_requires_unique_native_selection_and_fresh_identity() {
+        let mut wheel = QuickSelectSnapshot {
+            open: true,
+            center_title: "Unarmed".into(),
+            center_subtitle: "In Hand".into(),
+            ..Default::default()
+        };
+        for index in [2, 7] {
+            wheel.slots[index].occupied = true;
+            wheel.slots[index].node_ptr = 0x20000 + index * 64;
+        }
+        wheel.slots[7].count_text = "3".into();
+        for mask in [0, 1, (1 << 2) | (1 << 7)] {
+            let mut ambiguous = wheel.clone();
+            ambiguous.bind_selection(mask);
+            assert!(ambiguous.selection().is_none() && ambiguous.center_title.is_empty());
+            assert!(ambiguous.slots[7].item_name.is_empty());
+        }
+        wheel.bind_selection(1 << 2);
+        let target = wheel.selection().unwrap();
+        assert_eq!(target.index, 2);
+        assert_eq!(wheel.slots[2].subtitle, "In Hand");
+        assert_eq!(wheel.slots[2].item_name, "Unarmed");
+        wheel.slots[2].cycle_index += 1;
+        assert_ne!(wheel.selection(), Some(target));
+        wheel.slots[2].cycle_index -= 1;
+        wheel.slots[2].icon_texture = 9;
+        assert_ne!(wheel.selection(), Some(target));
     }
 
     #[test]

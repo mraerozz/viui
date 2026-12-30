@@ -37,6 +37,7 @@ mod settings_sidebar;
 mod state;
 mod svg_atlas;
 mod theme;
+mod ui_kit;
 mod vehicle_menu;
 mod vehicle_panel;
 mod weapon_panel;
@@ -306,13 +307,12 @@ fn wheel_changed(old: &QuickSelectSnapshot, new: &QuickSelectSnapshot) -> bool {
 }
 
 struct WheelActivation {
-    slot: usize,
-    requested: bool,
+    target: fwui_hooks::QuickSelectTarget,
 }
 
 impl Request<WheelActivation> {
     fn confirmed(&self, generation: u64, wheel: &QuickSelectSnapshot) -> bool {
-        self.current(generation) && wheel.open && wheel.selected_slot == Some(self.action.slot)
+        self.current(generation) && wheel.selection() == Some(self.action.target)
     }
 }
 
@@ -658,7 +658,6 @@ struct RuntimeState {
     wheel_color_icons: bool,
     wheel_timescale_overridden: bool,
     settings_option_cache: custom_settings::SettingsOptionCache,
-    qs_slot_names_cache: std::collections::HashMap<(bool, usize), String>,
     start_instant: Instant,
     last_overlay_instant: Instant,
     overlay_frame: u64,
@@ -717,7 +716,7 @@ impl RuntimeState {
 
     fn quick_select_candidate(&self, page: Option<u32>) -> QuickSelectOwner {
         QuickSelectOwner::classify(page, self.game_state.vehicle.in_vehicle,
-            self.weapon_panel.replace_stock_wheel && self.weapon_panel.style == WeaponStyle::RadialWheel
+            self.weapon_panel.replace_stock_wheel && self.weapon_panel.style() == WeaponStyle::RadialWheel
                 && self.quick_select.open,
             self.replace_stock_vehicle_menu && self.vehicle_menu.as_ref().is_some_and(|m| Some(m.page_hash) == page))
     }
@@ -725,7 +724,7 @@ impl RuntimeState {
     fn quick_select_replacement_enabled(&self, owner: QuickSelectOwner) -> bool {
         match owner {
             QuickSelectOwner::Weapon => {
-                self.weapon_panel.replace_stock_wheel && self.weapon_panel.style == WeaponStyle::RadialWheel
+                self.weapon_panel.replace_stock_wheel && self.weapon_panel.style() == WeaponStyle::RadialWheel
             }
             QuickSelectOwner::Vehicle => self.replace_stock_vehicle_menu,
             QuickSelectOwner::Native => false,
@@ -1160,6 +1159,9 @@ impl ViuiMod {
             rt.pause_dashboard.provider = self.hooks.pause_provider(mem);
             (rt.live_pause_rows, rt.pause_dashboard.activity) =
                 self.hooks.pause_rows_with_provider(mem, rt.pause_dashboard.provider);
+            if root && !game {
+                rt.pause_dashboard.remember_parent(&rt.live_pause_rows);
+            }
             rt.last_pause_rows_poll = Instant::now();
         }
         let Some(mut req) = rt.pending_pause.take() else {
@@ -1650,7 +1652,6 @@ impl NativeMod for ViuiMod {
                 wheel_color_icons: false,
                 wheel_timescale_overridden: false,
                 settings_option_cache: custom_settings::SettingsOptionCache::default(),
-                qs_slot_names_cache: std::collections::HashMap::new(),
                 start_instant: Instant::now(),
                 last_overlay_instant: Instant::now(),
                 overlay_frame: 0,
@@ -1861,7 +1862,7 @@ impl NativeMod for ViuiMod {
         if let Some(color_id) = cfg.register_bool(
             "wheel_color_icons",
             "Weapon Wheel: Color Native Icons",
-            "Use full-color native in-game icons instead of minimalist pure-white silhouettes in the cross selector.",
+            "Request color icons in script packs. The built-in wheel keeps live artwork and uses labels for missing images when enabled.",
             false,
             Some(on_wheel_color_icons_change),
             user,
@@ -2216,7 +2217,7 @@ impl NativeMod for ViuiMod {
         let wanted = QuickSelectOwner::classify(
             page,
             in_vehicle,
-            rt.weapon_panel.replace_stock_wheel && rt.weapon_panel.style == WeaponStyle::RadialWheel,
+            rt.weapon_panel.replace_stock_wheel && rt.weapon_panel.style() == WeaponStyle::RadialWheel,
             rt.replace_stock_vehicle_menu,
         );
         if wanted != QuickSelectOwner::Native {
@@ -2272,7 +2273,7 @@ impl NativeMod for ViuiMod {
             radio_logos.tick(self.host, active, &game_state.radio, svg_atlas);
         }
         if wanted == QuickSelectOwner::Weapon {
-            let wheel = self.hooks.read_quick_select(mem);
+            let mut wheel = self.hooks.read_quick_select(mem);
             if wheel_changed(&rt.quick_select, &wheel) {
                 self.hooks.clear_quick_select_anchors(QuickSelectOwner::Weapon);
                 rt.wheel_generation = rt.wheel_generation.wrapping_add(1);
@@ -2280,14 +2281,10 @@ impl NativeMod for ViuiMod {
                 rt.pending_qs_focus_slot = None;
                 rt.pending_wheel = None;
             }
+            enrich_quick_select_slots(&mut wheel, &rt.quick_select, &rt.game_state.weapons);
             rt.quick_select = wheel;
             if rt.quick_select.open {
                 let rs = &mut *rt;
-                enrich_quick_select_slots(
-                    &mut rs.quick_select,
-                    &mut rs.qs_slot_names_cache,
-                    &rs.game_state.weapons,
-                );
                 if let Some((generation, action)) = rs.pending_wheel.take()
                     && generation == rs.wheel_generation && !any_pause && !rs.editor.open && !rs.alert.active
                 {
@@ -2307,15 +2304,18 @@ impl NativeMod for ViuiMod {
                     && !any_pause
                     && !rs.editor.open
                 {
-                    let slot = req.action.slot;
-                    let node = rs.quick_select.slots[slot].node_ptr;
-                    if req.confirmed(rs.wheel_generation, &rs.quick_select) {
-                        self.hooks.activate_quick_select_slot(mem, node);
-                    } else if !req.action.requested && self.hooks.focus_quick_select_slot(mem, node) {
-                        // `focus_quick_select_slot` verifies focus synchronously; activate in the same tick.
-                        self.hooks.activate_quick_select_slot(mem, node);
-                    } else {
-                        if req.action.requested { rs.pending_qs_activation = Some(req); }
+                    let target = req.action.target;
+                    let focused = req.confirmed(rs.wheel_generation, &rs.quick_select);
+                    if rs.quick_select.target(target.index) == Some(target)
+                        && (focused
+                            || self
+                                .hooks
+                                .focus_quick_select_slot(mem, rs.quick_select.slots[target.index].node_ptr))
+                    {
+                        // Re-read the same bound card and its Accept gate after
+                        // focus assignment, just as for a built-in wheel click.
+                        self.hooks
+                            .wheel_event(mem, QuickSelectAction::ActivateItem(target));
                     }
                 }
             } else {
@@ -2378,7 +2378,7 @@ impl NativeMod for ViuiMod {
 
         if player_ready
             && rt.weapon_panel.replace_stock_wheel
-            && rt.weapon_panel.style == WeaponStyle::Hotbar
+            && rt.weapon_panel.style() == WeaponStyle::Hotbar
             && !in_vehicle
             && !any_pause
             && !rt.editor.open
@@ -2572,7 +2572,7 @@ impl NativeMod for ViuiMod {
         let wheel_fx_armed = (owner == QuickSelectOwner::Weapon
             || rt.weapon_panel.is_visibly_open()
             || (owner == QuickSelectOwner::Native
-                && rt.weapon_panel.style == WeaponStyle::RadialWheel
+                && rt.weapon_panel.style() == WeaponStyle::RadialWheel
                 && rt.quick_select_allowed(&self.hooks)))
             && player_ready
             && !pause_root
@@ -2701,15 +2701,17 @@ impl NativeMod for ViuiMod {
 
         // Update status counts and release stale textures even with no visible panels.
         let RuntimeState { packs, svg_atlas, prewarm, fonts, .. } = &mut *rt;
+        fonts.begin_frame();
         let pack = packs.active_pack();
+        let asset_generation = packs.generation();
         svg_atlas.sync_pack(
             surface,
             &pack.dir,
-            packs.generation(),
+            asset_generation,
             pack.theme.icon_atlas_file.as_deref(),
             pack.theme.radio_logo_atlas.as_deref(),
         );
-        let changed = prewarm.sync(surface, &pack.manifest.id, packs.generation(), &pack.dir, svg_atlas);
+        let changed = prewarm.sync(surface, &pack.manifest.id, asset_generation, &pack.dir, svg_atlas);
         if changed {
             fonts.reset_pack(surface, pack.font_bytes.as_deref());
         }
@@ -2942,7 +2944,7 @@ impl NativeMod for ViuiMod {
 
         let im = self.host.raw().input_more;
         let raw_btns = unsafe { (im.mouse_buttons)(im.ctx) };
-        let pointer = rt.input.sample_frame(self.host.input(), raw_btns);
+        let mut pointer = rt.input.sample_frame(self.host.input(), raw_btns);
         let pack_gen = rt.packs.generation();
         let pack_list_meta: Vec<(String, String, bool)> = rt
             .packs
@@ -3375,7 +3377,7 @@ impl NativeMod for ViuiMod {
         if help_back || !replace_help {
             *pending_help_select = None;
         }
-        // 1. Full Custom Top-Bar ESC Menu / PC Pause Dashboard (Luau override with safe Rust fallback).
+        // 1. Pause navigation and drawers (Luau override with Rust fallback).
         let draw_pause = pause_vis && !editor.open && !radio_panel.open && !vehicle_panel.open && !weapon_panel.open;
         let pause_root_rendered = draw_pause && pause_open && pause_dashboard.replace_stock;
         if pause_root_rendered {
@@ -3418,14 +3420,14 @@ impl NativeMod for ViuiMod {
                     custom_photo.enabled,
                     weapon_panel.replace_stock_wheel,
                     modular_hud.mode.label(),
-                    modular_hud.is_active(),
-                    &vehicle_snap,
-                    &radio_snap,
-                    &weapon_snap,
                     live_pause_rows,
                     self.host.input(),
                     !pause_yielding_focus(pending_pause),
                 );
+                if pout.consume_tool_click(&mut pointer) {
+                    // Quick Select also derives a press from raw mouse state.
+                    weapon_panel.sync_qs_left_down(raw_btns & pengvin_mod::input::MOUSE_LEFT != 0);
+                }
                 drawer_back = pout.drawer_back;
                 if pout.resume_game {
                     transitions::close_handoff();
@@ -3467,6 +3469,10 @@ impl NativeMod for ViuiMod {
                 if pout.toggle_radio {
                     radio_panel.toggle();
                     luau.set_frame_widgets(Arc::clone(&layout_clone), radio_panel);
+                }
+                if pout.open_hotbar {
+                    weapon_panel.set_style(WeaponStyle::Hotbar);
+                    if !weapon_panel.open { weapon_panel.toggle(); }
                 }
                 if pout.toggle_weapons {
                     weapon_panel.toggle();
@@ -3532,11 +3538,6 @@ impl NativeMod for ViuiMod {
                 );
                 if let Some(tab) = cout.select_tab {
                     *pending_settings_tab = Some(tab);
-                }
-                if cout.back_to_pause {
-                    legend_back = Some(BackTarget::Settings);
-                    self.host
-                        .log(LogLevel::Info, "viui: custom_settings click back");
                 }
                 if cout.toggle_custom_mode {
                     custom_settings.enabled = false;
@@ -3677,6 +3678,8 @@ impl NativeMod for ViuiMod {
             ));
         }
 
+        // Reserve space only when the built-in radial view actually draws its legend.
+        let mut wheel_footer = None;
         // Episodes retain physical navigation.
         if owner == QuickSelectOwner::Vehicle && let Some(menu) = vehicle_menu {
             let anchors = if let Some((anchors, actions)) = luau.render_vehicle_menu(
@@ -3728,20 +3731,29 @@ impl NativeMod for ViuiMod {
                 false
             };
             if !luau_drew_wheel {
-                self.hooks.set_quick_select_owner(owner);
-                if let Some(act) = weapon_panel.render_from_quick_select(
+                wheel_footer = Some(weapon_panel::wheel_footer(surface));
+                let frame = weapon_panel.render_from_quick_select(
                     surface,
                     fonts,
                     pointer,
                     left_down,
                     &theme,
                     quick_select,
-                ) {
+                    prompts_bar,
+                    *wheel_generation,
+                    *wheel_color_icons,
+                    weapon_panel::is_trunk_context(&weapon_snap),
+                );
+                self.hooks.publish_artwork(owner, *wheel_generation, frame.anchors);
+                if let Some(act) = frame.action {
                     *pending_qs_activation = None;
                     *pending_wheel = Some((*wheel_generation, act));
                 }
             }
         } else if weapon_panel.open {
+            if weapon_panel.is_visibly_open() && weapon_panel.style() == WeaponStyle::RadialWheel {
+                wheel_footer = Some(weapon_panel::wheel_footer(surface));
+            }
             if let Some(cmd) = weapon_panel.render_and_interact(
                 surface,
                 fonts,
@@ -3772,6 +3784,7 @@ impl NativeMod for ViuiMod {
                     &theme,
                     prompts_bar,
                     editor.open,
+                    wheel_footer,
                 );
             }
         }
@@ -3796,25 +3809,30 @@ impl NativeMod for ViuiMod {
                 LuauAction::ToggleTab | LuauAction::ActivateItem | LuauAction::UseHealth => {
                     if owner == QuickSelectOwner::Weapon {
                         *pending_qs_activation = None;
-                        *pending_wheel = Some((*wheel_generation, match act {
-                            LuauAction::ToggleTab => QuickSelectAction::ToggleTab,
-                            LuauAction::ActivateItem => QuickSelectAction::ActivateItem,
-                            _ => QuickSelectAction::UseHealth,
-                        }));
+                        let action = match act {
+                            LuauAction::ToggleTab => Some(QuickSelectAction::ToggleTab),
+                            LuauAction::ActivateItem => {
+                                quick_select.selection().map(QuickSelectAction::ActivateItem)
+                            }
+                            _ => Some(QuickSelectAction::UseHealth),
+                        };
+                        *pending_wheel = action.map(|action| (*wheel_generation, action));
                     }
                 }
                 LuauAction::SelectWheelSlot(idx_1based) => {
-                    if pending_qs_activation.as_ref().is_some_and(|req| req.action.slot + 1 != idx_1based) {
+                    if pending_qs_activation
+                        .as_ref()
+                        .is_some_and(|req| req.action.target.index + 1 != idx_1based)
+                    {
                         *pending_qs_activation = None;
                     }
                     *pending_qs_focus_slot = Some(idx_1based);
                 }
                 LuauAction::ActivateWheelSlot(idx_1based) => {
-                    if quick_select.open && (1..=quick_select.slots.len()).contains(&idx_1based) {
+                    if let Some(target) = idx_1based.checked_sub(1).and_then(|i| quick_select.target(i)) {
                         *pending_qs_focus_slot = None;
-                        *pending_qs_activation = Some(Request::new(*wheel_generation, WheelActivation {
-                            slot: idx_1based - 1, requested: false,
-                        }));
+                        *pending_qs_activation =
+                            Some(Request::new(*wheel_generation, WheelActivation { target }));
                     }
                 }
                 LuauAction::TuneRadio(idx) => {
@@ -4179,7 +4197,7 @@ impl NativeMod for ViuiMod {
             && down
             && repeats == 0
             && rt.weapon_panel.replace_stock_wheel
-            && rt.weapon_panel.style == WeaponStyle::RadialWheel
+            && rt.weapon_panel.style() == WeaponStyle::RadialWheel
             && !any_pause
             && !rt.editor.open
             && !passthrough_prompt
@@ -4196,7 +4214,7 @@ impl NativeMod for ViuiMod {
         }
         if vk == VK_TAB
             && rt.weapon_panel.replace_stock_wheel
-            && rt.weapon_panel.style == WeaponStyle::Hotbar
+            && rt.weapon_panel.style() == WeaponStyle::Hotbar
             && !rt.game_state.vehicle.in_vehicle
             && !any_pause
             && !rt.editor.open
@@ -4662,60 +4680,116 @@ fn classify_weapon_icon(name: &str, slot_idx: usize) -> &'static str {
     }
 }
 
+// Only carry a previously observed label across frames of the very same
+// native card. Neither a sector ordinal nor inventory order identifies it.
 fn enrich_quick_select_slots(
     qs: &mut QuickSelectSnapshot,
-    cache: &mut std::collections::HashMap<(bool, usize), String>,
+    previous: &QuickSelectSnapshot,
     weapons: &state::WeaponSnapshot,
 ) {
-    let is_items = qs.tab == QuickSelectTab::Items;
-    let center_title = qs.center_title.trim();
-    if let Some(sel) = qs.selected_slot
-        && !center_title.is_empty()
-    {
-        cache.insert((is_items, sel), center_title.to_owned());
+    if !qs.open {
+        return;
     }
-    if is_items {
-        const ITEM_ICONS: [&str; 8] = [
-            "mask", "gear", "hat", "outfit", "accessory", "armor", "glasses", "smokes",
-        ];
-        for (i, slot) in qs.slots.iter_mut().enumerate() {
-            if !slot.occupied {
-                slot.item_name.clear();
-                slot.icon_kind.clear();
-                continue;
-            }
-            if qs.selected_slot == Some(i) && !center_title.is_empty() {
-                slot.item_name = center_title.to_owned();
-            } else if let Some(name) = cache.get(&(true, i)) {
-                slot.item_name = name.clone();
-            } else {
-                slot.item_name.clear();
-            }
-            slot.icon_kind = ITEM_ICONS[i].to_owned();
+    for i in 0..qs.slots.len() {
+        let Some(target) = qs.target(i) else { continue };
+        let same = previous.target(i) == Some(target) && qs.slots[i].icon_texture != 0;
+        if same && qs.slots[i].item_name.is_empty() {
+            qs.slots[i].item_name.clone_from(&previous.slots[i].item_name);
         }
-    } else {
-        let built = weapon_panel::build_weapons_slots(weapons);
-        for (i, slot) in qs.slots.iter_mut().enumerate() {
-            if !slot.occupied {
-                slot.item_name.clear();
-                slot.icon_kind.clear();
-                continue;
-            }
-            if qs.selected_slot == Some(i) && !center_title.is_empty() {
-                slot.item_name = center_title.to_owned();
-            } else if let Some(name) = cache.get(&(false, i)) {
-                slot.item_name = name.clone();
-            }
-            if slot.item_name.is_empty()
-                && let Some(first) = built.get(i).and_then(|g| g.items.first())
-            {
-                let name = first.name().trim();
-                if !name.is_empty() && name != "+" {
-                    slot.item_name = name.to_owned();
+    }
+
+    if let Some(target) = qs.selection() {
+        let i = target.index;
+        // Navigation can precede the center binding. Do not copy the outgoing
+        // card's caption or subtitle onto a different card during that interval.
+        if !qs.center_title.is_empty()
+            && qs.slots[i].item_name == qs.center_title
+            && qs
+                .slots
+                .iter()
+                .enumerate()
+                .any(|(j, other)| i != j && other.item_name == qs.center_title)
+        {
+            qs.slots[i].item_name.clear();
+            qs.slots[i].subtitle.clear();
+            qs.selected_slot = None;
+            qs.center_title.clear();
+            qs.center_subtitle.clear();
+        }
+    }
+
+    // Stock single-item cards can open without focus or a cycle caption.
+    // Read equipment independently. A missing focus never selects a card.
+    qs.in_hand.clear();
+    let current = weapons.weapons.iter().find(|w| {
+        weapons.ready
+            && qs.tab == QuickSelectTab::Weapons
+            && !w.in_trunk
+            && w.hash != 0
+            && w.hash == weapons.current_hash
+    });
+    if let Some(entry) = current {
+        qs.in_hand.clone_from(&entry.name);
+    }
+
+    // Only a unique exact localized label identifies a named card. Badges
+    // and textual toggle values are not equipment state.
+    use state::WheelCategory::*;
+    for slot in &mut qs.slots {
+        slot.equipped = false;
+        let name = slot.item_name.trim();
+        if !slot.occupied || name.is_empty() {
+            continue;
+        }
+        let category = match qs.tab {
+            QuickSelectTab::Weapons => {
+                let mut entries = weapons.weapons.iter().filter(|w| w.name.trim() == name);
+                let Some(entry) = entries.next() else { continue };
+                if entries.next().is_some() {
+                    continue;
                 }
+                slot.equipped = !entry.in_trunk && current.is_some_and(|w| entry.hash == w.hash);
+                entry.category
             }
-            slot.icon_kind = classify_weapon_icon(&slot.item_name, i).to_owned();
+            QuickSelectTab::Items => {
+                let mut entries = weapons.inventory_items.iter().filter(|it| it.name.trim() == name);
+                let Some(entry) = entries.next() else { continue };
+                if entries.next().is_some() {
+                    continue;
+                }
+                slot.equipped = entry.is_equipped;
+                entry.category
+            }
+        };
+        slot.icon_kind = match category {
+            Unarmed => "unarmed",
+            Sidearm => "pistol",
+            Smg => "smg",
+            Longarm | Heavy => "rifle",
+            Melee => "melee",
+            Throwable => "explosive",
+            Tool => "equipment",
+            Mask => "mask",
+            Hat => "hat",
+            Glasses => "glasses",
+            BodyArmor => "armor",
+            Outfit => "outfit",
+            Accessory => "accessory",
+            Clothing => "gear",
+            Consumable | Medicine | Food => "",
         }
+        .into();
+    }
+    let Some(current) = current else { return };
+    match qs.slots.iter().filter(|slot| slot.equipped).count() {
+        0 => {
+            if let Some(index) = weapon_panel::single_carried_card(qs, weapons, current) {
+                qs.slots[index].equipped = true;
+            }
+        }
+        1 => {}
+        // During recycling two cards may briefly advertise the same caption.
+        _ => qs.slots.iter_mut().for_each(|slot| slot.equipped = false),
     }
 }
 
@@ -4937,12 +5011,10 @@ fn register_console_commands(host: Host) {
                         (format!("{hash:#010x}"), serde_json::json!(entries))
                     })
                     .collect();
-                let br = CustomSettingsMenu::back_button_rect(rt.last_surface_size.0);
                 let mut payload = serde_json::json!({
                     "version": env!("CARGO_PKG_VERSION"),
                     "enabled": m.enabled.load(Ordering::Relaxed),
                     "surface_size": [rt.last_surface_size.0, rt.last_surface_size.1],
-                    "settings_back_rect": [br.x, br.y, br.w, br.h],
                     "active_pack": pack.manifest.id,
                     "active_pack_name": pack.manifest.name,
                     "pack_count": rt.packs.packs().len(),
@@ -4952,7 +5024,7 @@ fn register_console_commands(host: Host) {
                     "vehicle_panel_open": rt.vehicle_panel.open,
                     "radio_panel_open": rt.radio_panel.open,
                     "weapon_panel_open": rt.weapon_panel.open,
-                    "weapon_style": rt.weapon_panel.style.label(),
+                    "weapon_style": rt.weapon_panel.style().label(),
                     "replace_stock_wheel": rt.weapon_panel.replace_stock_wheel,
                     "modular_hud_enabled": rt.modular_hud.is_active(),
                     "modular_hud_mode": rt.modular_hud.mode.label(),
@@ -5429,11 +5501,11 @@ fn register_console_commands(host: Host) {
                         rt.weapon_panel.replace_stock_wheel = true;
                     }
                     "wheel" => {
-                        rt.weapon_panel.style = WeaponStyle::RadialWheel;
+                        rt.weapon_panel.set_style(WeaponStyle::RadialWheel);
                         rt.weapon_panel.open = true;
                     }
                     "hotbar" => {
-                        rt.weapon_panel.style = WeaponStyle::Hotbar;
+                        rt.weapon_panel.set_style(WeaponStyle::Hotbar);
                         rt.weapon_panel.open = true;
                     }
                     "slot" => {
@@ -5472,7 +5544,7 @@ fn register_console_commands(host: Host) {
                 Ok(format!(
                     "weapon_panel_open={} style={}",
                     rt.weapon_panel.open,
-                    rt.weapon_panel.style.label()
+                    rt.weapon_panel.style().label()
                 ))
             })
         },
@@ -6353,6 +6425,8 @@ fn register_console_commands(host: Host) {
                             serde_json::json!({
                                 "occupied": sl.occupied,
                                 "item_name": sl.item_name,
+                                "equipped": sl.equipped,
+                                "can_accept": sl.can_accept,
                                 "icon_node_ptr": format!("{:#x}", sl.icon_node_ptr),
                                 "count_text": sl.count_text,
                                 "cycle_index": sl.cycle_index,
@@ -6375,6 +6449,7 @@ fn register_console_commands(host: Host) {
                         "open": qs.open,
                         "tab": format!("{:?}", qs.tab),
                         "selected_slot": qs.selected_slot,
+                        "in_hand": qs.in_hand,
                         "center_title": qs.center_title,
                         "center_subtitle": qs.center_subtitle,
                         "slots": slots,
@@ -7000,13 +7075,6 @@ mod tests {
 
     #[test]
     fn wheel_requires_exact_slot_and_current_open_tab_and_scene() {
-        let req = Request::new(
-            7,
-            WheelActivation {
-                slot: 2,
-                requested: true,
-            },
-        );
         let mut wheel = QuickSelectSnapshot {
             open: true,
             scene: 1,
@@ -7014,12 +7082,23 @@ mod tests {
             selected_slot: Some(1),
             ..Default::default()
         };
+        wheel.slots[2].occupied = true;
+        wheel.slots[2].node_ptr = 0x30000;
+        let req = Request::new(
+            7,
+            WheelActivation {
+                target: wheel.target(2).unwrap(),
+            },
+        );
         assert!(!req.confirmed(7, &wheel));
         let before = wheel.clone();
         wheel.selected_slot = Some(2);
         assert!(!wheel_changed(&before, &wheel));
         assert!(req.confirmed(7, &wheel));
         assert!(!req.confirmed(8, &wheel));
+        wheel.slots[2].cycle_index = 2;
+        assert!(!req.confirmed(7, &wheel));
+        wheel.slots[2].cycle_index = 0;
         wheel.tab = QuickSelectTab::Weapons;
         assert!(wheel_changed(&before, &wheel));
         wheel.tab = QuickSelectTab::Items;

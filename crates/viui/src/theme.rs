@@ -429,6 +429,41 @@ impl Default for ThemePack {
 }
 
 impl ThemePack {
+    pub fn editorial() -> Self {
+        Self {
+            minimap_frame: MinimapFrameConfig {
+                style: MinimapFrameStyle::Clean,
+                thickness: 1.0,
+                padding: 2.0,
+                corner_radius: 1.0,
+                corner_length: 12.0,
+                glow_strength: 0.0,
+                inner_vignette: 0.0,
+                accent_ticks: false,
+                ..Default::default()
+            },
+            fwui_tint_enabled: false,
+            fwui_tint_strength: 0.0,
+            fwui_bg_tint: "#111110FF".into(),
+            fwui_accent: "#D6B77DFF".into(),
+            hud_widget_backgrounds: false,
+            wanted_style: WantedIconStyle::Stars,
+            wanted_active_color: "#F2EFE8FF".into(),
+            wanted_flash_color: "#D6B77DFF".into(),
+            surface_bg: "#111110F0".into(),
+            surface_alt: "#1C1C1BF2".into(),
+            surface_border: "#F2EFE82E".into(),
+            accent: "#D6B77DFF".into(),
+            accent_soft: "#D6B77D1F".into(),
+            text_primary: "#F2EFE8FF".into(),
+            text_muted: "#C2C0B9FF".into(),
+            danger: "#FF9484FF".into(),
+            success: "#A5B6A1FF".into(),
+            corner_radius: 1.0,
+            ..Self::stock()
+        }
+    }
+
     pub fn survival_cross() -> Self {
         Self {
             minimap_frame: MinimapFrameConfig {
@@ -642,6 +677,7 @@ impl ThemePack {
             text_primary: parse(&self.text_primary, ColorRgba::new(0.95, 0.97, 1.0, 1.0)),
             text_muted: parse(&self.text_muted, ColorRgba::new(0.57, 0.65, 0.78, 1.0)),
             danger: parse(&self.danger, ColorRgba::new(1.0, 0.30, 0.43, 1.0)),
+            success: parse(&self.success, ColorRgba::new(0.17, 0.90, 0.61, 1.0)),
             corner_radius: self.corner_radius.clamp(0.0, 24.0),
         }
     }
@@ -667,6 +703,7 @@ pub struct ResolvedTheme {
     pub text_primary: ColorRgba,
     pub text_muted: ColorRgba,
     pub danger: ColorRgba,
+    pub success: ColorRgba,
     pub corner_radius: f32,
 }
 
@@ -702,6 +739,31 @@ struct ActivePackFile {
     active_pack: String,
 }
 
+pub(crate) const CROSS_FILES: &[(&str, &[u8])] = &[
+    ("NotoSans-Condensed.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-Condensed.ttf")),
+    ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf")),
+    ("pistol.png", include_bytes!("../packs/survival-cross/assets/pistol.png")),
+    ("revolver.png", include_bytes!("../packs/survival-cross/assets/revolver.png")),
+    ("shotgun.png", include_bytes!("../packs/survival-cross/assets/shotgun.png")),
+    ("rifle.png", include_bytes!("../packs/survival-cross/assets/rifle.png")),
+    ("smg.png", include_bytes!("../packs/survival-cross/assets/smg.png")),
+    ("sniper.png", include_bytes!("../packs/survival-cross/assets/sniper.png")),
+    ("explosive.png", include_bytes!("../packs/survival-cross/assets/explosive.png")),
+    ("melee.png", include_bytes!("../packs/survival-cross/assets/melee.png")),
+    ("unarmed.png", include_bytes!("../packs/survival-cross/assets/unarmed.png")),
+    ("equipment.png", include_bytes!("../packs/survival-cross/assets/equipment.png")),
+    ("medkit.png", include_bytes!("../packs/survival-cross/assets/medkit.png")),
+    ("boost.png", include_bytes!("../packs/survival-cross/assets/boost.png")),
+    ("mask.png", include_bytes!("../packs/survival-cross/assets/mask.png")),
+    ("hat.png", include_bytes!("../packs/survival-cross/assets/hat.png")),
+    ("glasses.png", include_bytes!("../packs/survival-cross/assets/glasses.png")),
+    ("outfit.png", include_bytes!("../packs/survival-cross/assets/outfit.png")),
+    ("armor.png", include_bytes!("../packs/survival-cross/assets/armor.png")),
+    ("smokes.png", include_bytes!("../packs/survival-cross/assets/smokes.png")),
+    ("gear.png", include_bytes!("../packs/survival-cross/assets/gear.png")),
+    ("accessory.png", include_bytes!("../packs/survival-cross/assets/accessory.png")),
+];
+
 /// Manages folder packs under `<data_dir>/packs/` plus plugin-registered pack directories.
 pub struct PackManager {
     data_dir: PathBuf,
@@ -709,6 +771,7 @@ pub struct PackManager {
     packs: Vec<LoadedPack>,
     active_index: usize,
     mtimes: HashMap<PathBuf, HashMap<PathBuf, SystemTime>>,
+    last_reload_error: Option<String>,
     last_watch_poll: Instant,
     generation: u64,
 }
@@ -721,17 +784,29 @@ impl PackManager {
             packs: Vec::new(),
             active_index: 0,
             mtimes: HashMap::new(),
+            last_reload_error: None,
             last_watch_poll: Instant::now(),
             generation: 1,
         };
+        // Seeding creates directories even for legacy installs. Inspect the original tree once
+        // and persist the first-run selection so the second launch cannot look like an upgrade.
+        let fresh = matches!(mgr.data_dir.join("active_pack.toml").try_exists(), Ok(false))
+            && !mgr.data_dir.join("theme.toml").exists()
+            && match fs::read_dir(mgr.packs_root()) {
+                Ok(mut entries) => entries.next().is_none(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            };
+        let explicit = mgr.read_active_pack_id();
         mgr.ensure_builtin_packs();
-        let wanted = mgr
-            .read_active_pack_id()
-            .unwrap_or_else(|| "vice-midnight".to_owned());
-        mgr.scan_all(Some(&wanted));
+        let fallback = if fresh { "editorial" } else { "vice-midnight" };
+        mgr.scan_all(Some(explicit.as_deref().unwrap_or(fallback)));
+        if fresh && mgr.active_pack().manifest.id == "editorial" {
+            mgr.write_active_pack_id("editorial");
+        }
         mgr
     }
 
+    /// Resource/structure generation. In-memory edits only set the pack's dirty bit.
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -747,6 +822,7 @@ impl PackManager {
         self.extra_dirs.push(dir);
         let active_id = self.active_pack().manifest.id.clone();
         self.scan_all(Some(&active_id));
+        self.generation = self.generation.wrapping_add(1);
         true
     }
 
@@ -763,7 +839,6 @@ impl PackManager {
     }
 
     pub fn active_pack_mut(&mut self) -> &mut LoadedPack {
-        self.generation = self.generation.wrapping_add(1);
         let p = &mut self.packs[self.active_index];
         p.dirty = true;
         p
@@ -851,14 +926,34 @@ impl PackManager {
         let reloaded = match load_pack_dir(&dir) {
             Ok(pack) => pack,
             Err(err) => {
-                eprintln!("viui: keeping last valid pack: {err}");
-                self.mtimes.insert(dir, pack_mtimes(active));
+                // Retry against the last successful snapshot without logging every poll.
+                if self.last_reload_error.as_ref() != Some(&err) {
+                    eprintln!("viui: keeping last valid pack: {err}");
+                    self.last_reload_error = Some(err);
+                }
                 return false;
             }
         };
-        self.record_pack_mtimes(&reloaded);
+        // A TOML-only palette/layout reload also keeps uploaded textures alive. Changes to
+        // asset paths, atlas files (including deletion), the manifest or script invalidate them.
+        let current = pack_mtimes(&reloaded);
+        let resources_changed = active.script_source != reloaded.script_source
+            || active.theme.font_file != reloaded.theme.font_file
+            || active.theme.icon_atlas_file != reloaded.theme.icon_atlas_file
+            || active.theme.radio_logo_atlas != reloaded.theme.radio_logo_atlas
+            || self.mtimes.get(&dir).is_none_or(|old| {
+                let theme = dir.join("theme.toml");
+                let layout = dir.join("layout.toml");
+                old.keys().chain(current.keys()).any(|path| {
+                    path != &theme && path != &layout && old.get(path) != current.get(path)
+                })
+            });
+        self.last_reload_error = None;
+        self.mtimes.insert(dir, current);
         self.packs[self.active_index] = reloaded;
-        self.generation = self.generation.wrapping_add(1);
+        if resources_changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
         true
     }
 
@@ -874,7 +969,13 @@ impl PackManager {
             eprintln!("viui: create {}: {err}", root.display());
             return;
         }
-        let builtins: [(&str, &str, &str, ThemePack); 4] = [
+        let builtins: [(&str, &str, &str, ThemePack); 5] = [
+            (
+                "editorial",
+                "Editorial — Coastal Wayfinding",
+                "Asphalt, bone and sand with angled wayfinding marks.",
+                ThemePack::editorial(),
+            ),
             (
                 "vice-midnight",
                 "Vice Midnight",
@@ -926,30 +1027,6 @@ impl PackManager {
                 version: "0.2.12".into(),
                 description: "Hot-reloadable Luau cross-style weapon/item selector showcase.".into(),
             };
-            const CROSS_FILES: &[(&str, &[u8])] = &[
-                ("NotoSans-Condensed.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-Condensed.ttf")),
-                ("NotoSans-CondensedMedium.ttf", include_bytes!("../packs/survival-cross/assets/NotoSans-CondensedMedium.ttf")),
-                ("pistol.png", include_bytes!("../packs/survival-cross/assets/pistol.png")),
-                ("revolver.png", include_bytes!("../packs/survival-cross/assets/revolver.png")),
-                ("shotgun.png", include_bytes!("../packs/survival-cross/assets/shotgun.png")),
-                ("rifle.png", include_bytes!("../packs/survival-cross/assets/rifle.png")),
-                ("smg.png", include_bytes!("../packs/survival-cross/assets/smg.png")),
-                ("sniper.png", include_bytes!("../packs/survival-cross/assets/sniper.png")),
-                ("explosive.png", include_bytes!("../packs/survival-cross/assets/explosive.png")),
-                ("melee.png", include_bytes!("../packs/survival-cross/assets/melee.png")),
-                ("unarmed.png", include_bytes!("../packs/survival-cross/assets/unarmed.png")),
-                ("equipment.png", include_bytes!("../packs/survival-cross/assets/equipment.png")),
-                ("medkit.png", include_bytes!("../packs/survival-cross/assets/medkit.png")),
-                ("boost.png", include_bytes!("../packs/survival-cross/assets/boost.png")),
-                ("mask.png", include_bytes!("../packs/survival-cross/assets/mask.png")),
-                ("hat.png", include_bytes!("../packs/survival-cross/assets/hat.png")),
-                ("glasses.png", include_bytes!("../packs/survival-cross/assets/glasses.png")),
-                ("outfit.png", include_bytes!("../packs/survival-cross/assets/outfit.png")),
-                ("armor.png", include_bytes!("../packs/survival-cross/assets/armor.png")),
-                ("smokes.png", include_bytes!("../packs/survival-cross/assets/smokes.png")),
-                ("gear.png", include_bytes!("../packs/survival-cross/assets/gear.png")),
-                ("accessory.png", include_bytes!("../packs/survival-cross/assets/accessory.png")),
-            ];
             if let Err(err) = seed_showcase(
                 &cross_dir,
                 &manifest,
@@ -1072,6 +1149,7 @@ impl PackManager {
     }
 
     fn scan_all(&mut self, preferred_id: Option<&str>) {
+        self.last_reload_error = None;
         let mut dirs = vec![self.packs_root()];
         dirs.extend(self.extra_dirs.iter().cloned());
 
@@ -1088,7 +1166,10 @@ impl PackManager {
             subdirs.sort();
             for dir in subdirs {
                 let pack = match load_pack_dir(&dir) {
-                    Ok(pack) => Some(pack),
+                    Ok(pack) => {
+                        self.record_pack_mtimes(&pack);
+                        Some(pack)
+                    }
                     Err(err) => {
                         eprintln!("viui: cannot reload pack: {err}");
                         self.packs.iter().find(|p| p.dir == dir).cloned()
@@ -1099,7 +1180,6 @@ impl PackManager {
                         .iter()
                         .any(|p: &LoadedPack| p.manifest.id == pack.manifest.id)
                 {
-                    self.record_pack_mtimes(&pack);
                     loaded.push(pack);
                 }
             }
@@ -1127,6 +1207,7 @@ impl PackManager {
 
         let idx = preferred_id
             .and_then(|want| loaded.iter().position(|p| p.manifest.id == want))
+            .or_else(|| loaded.iter().position(|p| p.manifest.id == "vice-midnight"))
             .unwrap_or(0);
         self.packs = loaded;
         self.active_index = idx;
@@ -1167,10 +1248,13 @@ fn pack_mtimes(pack: &LoadedPack) -> HashMap<PathBuf, SystemTime> {
         .into_iter()
         .flatten()
         .filter_map(|rel| crate::svg_atlas::pack_file(&pack.dir, rel));
+    let font = pack.theme.font_file.as_deref()
+        .and_then(|rel| resolve_pack_asset_file(&pack.dir, rel));
     files
         .into_iter()
         .map(|rel| pack.dir.join(rel))
         .chain(paths)
+        .chain(font)
         .filter_map(|path| {
             let modified = fs::metadata(&path).ok()?.modified().ok()?;
             Some((path, modified))
@@ -2200,6 +2284,99 @@ version="1""#).unwrap();
     }
 
     #[test]
+    fn editorial_contrast_and_resolved_tokens() {
+        let t = ThemePack::editorial().resolve();
+        let luminance = |c: ColorRgba| {
+            let linear = |v: f32| ((v + 0.055) / 1.055).powf(2.4);
+            linear(c.r) * 0.2126 + linear(c.g) * 0.7152 + linear(c.b) * 0.0722
+        };
+        for (c, hex, minimum) in [
+            (t.text_primary, "#F2EFE8FF", 16.4), (t.text_muted, "#C2C0B9FF", 10.3),
+            (t.success, "#A5B6A1FF", 8.8), (t.danger, "#FF9484FF", 8.8),
+        ] {
+            assert_eq!(c.to_hex_rgba(), hex);
+            assert!((luminance(c) + 0.05) / (luminance(t.surface_bg) + 0.05) >= minimum);
+        }
+        assert_eq!(t.surface_bg.to_hex_rgba(), "#111110F0");
+        assert_eq!(t.accent.to_hex_rgba(), "#D6B77DFF");
+        assert_eq!(t.surface_alt.to_hex_rgba(), "#1C1C1BF2");
+        assert_eq!(t.surface_border.to_hex_rgba(), "#F2EFE82E");
+        assert_eq!(t.accent_soft.to_hex_rgba(), "#D6B77D1F");
+        assert_eq!(t.corner_radius, 1.);
+        assert_eq!(t.fwui_tint_strength, 0.);
+        assert_eq!(t.wanted_style, WantedIconStyle::Stars);
+        assert_eq!(t.wanted_flash_color, t.accent);
+        assert_eq!(t.wanted_active_color, t.text_primary);
+        assert!(!t.fwui_tint_enabled && !t.hud_widget_backgrounds);
+        assert_eq!(t.minimap_frame.style, MinimapFrameStyle::Clean);
+        assert!(!t.minimap_frame.accent_ticks && t.minimap_frame.glow_strength == 0.0);
+    }
+
+    #[test]
+    fn editorial_first_run_persists_and_all_seeded_packs_are_selectable() {
+        let root = std::env::temp_dir().join(format!("viui_first_run_{}", std::process::id()));
+        let mut mgr = PackManager::new(root.clone());
+        assert_eq!(mgr.active_pack().manifest.id, "editorial");
+        assert_eq!(PackManager::new(root.clone()).active_pack().manifest.id, "editorial");
+        for id in ["vice-midnight", "vice-amber", "vice-crimson", "stock", "ink-blade",
+                   "survival-cross", "viui-showcase", "editorial", "stock"] {
+            let index = mgr.packs().iter().position(|p| p.manifest.id == id).unwrap();
+            assert!(mgr.select_pack(index));
+            assert_eq!(mgr.active_pack().manifest.id, id);
+        }
+        assert_eq!(PackManager::new(root).active_pack().manifest.id, "stock");
+    }
+
+    #[test]
+    fn explicit_selection_before_seeding_and_palette_hot_reload_keep_resources() {
+        let root = std::env::temp_dir().join(format!("viui_explicit_{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("active_pack.toml"), r#"active_pack = "vice-amber""#).unwrap();
+        let mut mgr = PackManager::new(root);
+        assert_eq!(mgr.active_pack().manifest.id, "vice-amber");
+        let generation = mgr.generation();
+        let dir = mgr.active_pack().dir.clone();
+        let edit = |theme: &ThemePack, mgr: &mut PackManager| {
+            let path = dir.join("theme.toml");
+            fs::write(&path, toml::to_string(theme).unwrap()).unwrap();
+            // Make the change observable even on filesystems with coarse timestamps.
+            mgr.mtimes.get_mut(&dir).unwrap().remove(&path);
+            mgr.last_watch_poll = Instant::now() - HOT_RELOAD_INTERVAL;
+            assert!(mgr.poll_hot_reload());
+        };
+        let mut theme = mgr.active_pack().theme.clone();
+        theme.accent = "#112233FF".into();
+        edit(&theme, &mut mgr);
+        assert_eq!(mgr.active_pack().theme.accent, theme.accent);
+        assert_eq!(mgr.generation(), generation);
+        theme.icon_atlas_file = Some("assets/override.svg".into());
+        edit(&theme, &mut mgr);
+        assert_ne!(mgr.generation(), generation);
+    }
+
+    #[test]
+    fn legacy_install_without_selection_keeps_default_and_partial_tokens() {
+        let root = std::env::temp_dir().join(format!("viui_upgrade_{}", std::process::id()));
+        let dir = root.join("packs/vice-midnight");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("theme.toml"), "corner_radius = 7.0").unwrap();
+        fs::write(dir.join("pack.toml"), r#"id = "vice-midnight"
+name = "Legacy"
+author = ""
+description = ""
+version = "1""#).unwrap();
+        let mgr = PackManager::new(root);
+        assert_eq!(mgr.active_pack().manifest.id, "vice-midnight");
+        let theme = &mgr.active_pack().theme;
+        assert_eq!(theme.corner_radius, 7.0);
+        // Partial files use the original per-field serde defaults, independently of new packs.
+        assert_eq!(theme.surface_bg, "#0D1320E6");
+        assert_eq!(ThemePack::default(), ThemePack::vice_midnight());
+        assert_eq!(theme.success, ThemePack::default().success);
+        assert!(mgr.packs().iter().any(|p| p.manifest.id == "editorial"));
+    }
+
+    #[test]
     fn pack_manager_seeds_saves_and_reloads_packs() {
         let root = std::env::temp_dir().join(format!("viui_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
@@ -2239,6 +2416,62 @@ version="1""#).unwrap();
             assert!(mgr.poll_hot_reload());
         }
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn repairing_theme_reloads_script_edited_during_failure() {
+        let root = std::env::temp_dir().join(format!("viui_retry_script_{}", std::process::id()));
+        let mut mgr = PackManager::new(root);
+        let dir = mgr.active_pack().dir.clone();
+        let script = dir.join("ui.luau");
+        let theme = dir.join("theme.toml");
+        let valid = fs::read(&theme).unwrap();
+        fs::write(&script, "return 1").unwrap();
+        mgr.reload_all();
+        let generation = mgr.generation();
+
+        fs::write(&theme, "broken = [").unwrap();
+        fs::write(&script, "return 2").unwrap();
+        advance_mtime(&script);
+        mgr.last_watch_poll = Instant::now() - HOT_RELOAD_INTERVAL;
+        assert!(!mgr.poll_hot_reload());
+        assert_eq!(mgr.generation(), generation);
+        assert_eq!(mgr.active_pack().script_source.as_deref(), Some("return 1"));
+
+        fs::write(&theme, valid).unwrap();
+        advance_mtime(&theme);
+        mgr.last_watch_poll = Instant::now() - HOT_RELOAD_INTERVAL;
+        assert!(mgr.poll_hot_reload());
+        assert_eq!(mgr.generation(), generation + 1);
+        assert_eq!(mgr.active_pack().script_source.as_deref(), Some("return 2"));
+    }
+
+    // Avoid sleeps and same-tick writes on filesystems with coarse timestamps.
+    fn advance_mtime(path: &Path) {
+        let file = fs::File::open(path).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(modified + std::time::Duration::from_secs(5)).unwrap();
+    }
+
+    #[test]
+    fn replacing_font_under_assets_invalidates_resources() {
+        let root = std::env::temp_dir().join(format!("viui_watch_font_{}", std::process::id()));
+        let mut mgr = PackManager::new(root);
+        mgr.active_pack_mut().theme.font_file = Some("face.ttf".into());
+        let dir = mgr.save_active_pack().unwrap();
+        let font = dir.join("assets/face.ttf");
+        fs::create_dir_all(font.parent().unwrap()).unwrap();
+        fs::write(&font, b"before").unwrap();
+        mgr.reload_all();
+        assert_eq!(mgr.active_pack().font_bytes.as_deref(), Some(b"before".as_slice()));
+        let generation = mgr.generation();
+
+        fs::write(&font, b"after").unwrap();
+        advance_mtime(&font);
+        mgr.last_watch_poll = Instant::now() - HOT_RELOAD_INTERVAL;
+        assert!(mgr.poll_hot_reload());
+        assert_eq!(mgr.generation(), generation + 1);
+        assert_eq!(mgr.active_pack().font_bytes.as_deref(), Some(b"after".as_slice()));
     }
 
     #[test]

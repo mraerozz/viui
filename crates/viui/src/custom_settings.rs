@@ -17,7 +17,11 @@ use crate::fwui_hooks::{
 };
 use crate::input::PointerFrame;
 use crate::luau_runtime::MenuKeys;
-use crate::render::{CustomFontCache, Rect, draw_button, draw_panel_shell, draw_slider};
+use crate::render::{CustomFontCache, Rect, draw_button};
+use crate::ui_kit::{
+    BONE, EditorialGrid, LeftRail, RailState, Scrim, body, body_scale, disabled, display, draw_directional_scrim,
+    draw_editorial_slider, draw_footer_legend, draw_hairline, draw_toggle, draw_setting_row, draw_shortcut,
+    draw_wayfinding_bar, wash};
 use crate::theme::{PackManager, ResolvedTheme};
 
 // Verified build 1.0.2.1 `SettingsVM` offsets (cross-checked against PengVIn's `pengvin_menu`).
@@ -296,7 +300,6 @@ pub enum SettingsMutation {
 #[derive(Clone, Debug, Default)]
 pub struct CustomSettingsOutput {
     pub select_tab: Option<usize>,
-    pub back_to_pause: bool,
     pub toggle_custom_mode: bool,
     pub pack_changed: bool,
     pub mutation: Option<SettingsMutation>,
@@ -313,18 +316,29 @@ pub(crate) fn tab_step(vk: u8, pengvin: bool, cur: usize, n: usize) -> Option<us
 }
 
 pub(crate) fn keyboard_row(
-    snap: &SettingsSnapshot, keys: MenuKeys, selected: &mut usize,
-    scroll: &mut f32, viewport: f32, pengvin: bool,
+    snap: &SettingsSnapshot,
+    keys: MenuKeys,
+    selected: &mut usize,
+    scroll: &mut f32,
+    viewport: f32,
+    pengvin: bool,
 ) -> Option<SettingsMutation> {
-    use SettingValueKind::*;
-    if !(keys.up || keys.down || keys.left || keys.right || keys.enter) { return None; }
-    let (header, pitch, gap) = if pengvin { (28., 52., 0.) } else { (26., 50., 6.) };
+    if !(keys.up || keys.down || keys.left || keys.right || keys.enter) {
+        return None;
+    }
+    let (header, pitch, gap) = if pengvin {
+        (28., 52., 0.)
+    } else {
+        (SECTION_H, ROW_PITCH, SECTION_GAP)
+    };
     let mut rows = Vec::new();
     let mut y = 0.0_f32;
     for sec in &snap.sections {
-        if !sec.title.is_empty() { y += header; }
+        if !sec.title.is_empty() {
+            y += header;
+        }
         for item in &sec.items {
-            if !item.disabled && item.state == 0 && !matches!(item.kind, Preview | Unknown(_)) {
+            if editable(item) {
                 rows.push((item, y));
             }
             y += pitch;
@@ -345,19 +359,36 @@ pub(crate) fn keyboard_row(
     *selected = ptr;
     *scroll = scroll.min(top).max(top + pitch - viewport);
     // Never activate a replacement row if a live refresh removed the focused item.
-    if keys.up || keys.down || (current.is_none() && stale_focus) { return None; }
+    if keys.up || keys.down || (current.is_none() && stale_focus) {
+        return None;
+    }
+    step_item(item, keys, pengvin)
+}
+
+fn step_item(item: &SettingItemInfo, keys: MenuKeys, pengvin: bool) -> Option<SettingsMutation> {
+    use SettingValueKind::*;
+    let ptr = item.ptr;
     let dir = if keys.left { -1 } else { 1 };
     Some(match item.kind {
         Bool(on) => SettingsMutation::SetBool { ptr, value: !on },
         Action if keys.enter && pengvin => return crate::custom_pengvin::action_mutation_for_item(item),
         Action if keys.enter => SettingsMutation::TriggerAction { ptr },
         Float { val, min, max, step } if min <= max => SettingsMutation::SetFloat {
-            ptr, value: (val + dir as f32 * step).clamp(min, max),
+            ptr,
+            value: (val + dir as f32 * step).clamp(min, max),
         },
-        Int { val, min, max, step } | IntSlider { val, min, max, step } if min <= max =>
-            crate::custom_pengvin::int_mutation(item, val.saturating_add(dir * step.max(1)).clamp(min, max)),
+        Int { val, min, max, step } | IntSlider { val, min, max, step } if min <= max => {
+            crate::custom_pengvin::int_mutation(item, val.saturating_add(dir * step.max(1)).clamp(min, max))
+        }
         HashEnum { idx, max, .. } if max > 0 => SettingsMutation::SetHashEnumIndex {
-            ptr, idx: if dir < 0 && idx <= 0 { max } else if dir > 0 && idx >= max { 0 } else { idx + dir },
+            ptr,
+            idx: if dir < 0 && idx <= 0 {
+                max
+            } else if dir > 0 && idx >= max {
+                0
+            } else {
+                idx + dir
+            },
         },
         _ => return None,
     })
@@ -367,7 +398,12 @@ pub struct CustomSettingsMenu {
     tab: Option<usize>,
     pub enabled: bool,
     pub snapshot: SettingsSnapshot,
-    scroll_px: f32,
+    scroll_units: f32,
+    rail_start: usize,
+    thumb_grab: Option<f32>,
+    inspect_hover: bool,
+    inspector_ptr: usize,
+    inspector_scroll: f32,
     selected_item_ptr: usize,
     dragging_ptr: Option<usize>,
     last_sent_float: Option<(usize, f32)>,
@@ -379,7 +415,12 @@ impl Default for CustomSettingsMenu {
             tab: None,
             enabled: true,
             snapshot: SettingsSnapshot::default(),
-            scroll_px: 0.0,
+            scroll_units: 0.0,
+            rail_start: 0,
+            thumb_grab: None,
+            inspect_hover: false,
+            inspector_ptr: 0,
+            inspector_scroll: 0.0,
             selected_item_ptr: 0,
             dragging_ptr: None,
             last_sent_float: None,
@@ -390,8 +431,11 @@ impl Default for CustomSettingsMenu {
 impl CustomSettingsMenu {
     pub fn clear_snapshot(&mut self) {
         self.tab = None;
+        self.thumb_grab = None;
+        self.inspector_ptr = 0;
+        self.inspector_scroll = 0.;
         self.snapshot = SettingsSnapshot::default();
-        self.scroll_px = 0.0;
+        self.scroll_units = 0.0;
         self.selected_item_ptr = 0;
         self.dragging_ptr = None;
         self.last_sent_float = None;
@@ -401,14 +445,6 @@ impl CustomSettingsMenu {
     pub fn stock_pill_rect(screen_w: f32) -> Rect {
         let sw = screen_w.max(640.0);
         Rect::new(sw - 148.0, 10.0, 134.0, 28.0)
-    }
-
-    /// Exact screen-space rect of the `Back` button in the custom Settings top bar.
-    pub fn back_button_rect(screen_w: f32) -> Rect {
-        let sw = screen_w.max(640.0);
-        let margin_x = (sw * 0.032).clamp(18.0, 48.0);
-        let content_w = sw - margin_x * 2.0;
-        Rect::new(margin_x + content_w - 94.0, 53.0, 82.0, 30.0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -441,636 +477,746 @@ impl CustomSettingsMenu {
         interactive: bool,
     ) -> CustomSettingsOutput {
         let mut out = CustomSettingsOutput::default();
-        if pointer.left_released {
+        let layout = SettingsLayout::new(surface.width, surface.height);
+        let SettingsLayout {
+            grid,
+            rail,
+            list,
+            inspector,
+            stock,
+            cycle,
+        } = layout;
+        let s = grid.scale;
+        let snap = &self.snapshot;
+        let tab_changed = self.tab != Some(snap.active_tab);
+        if tab_changed {
+            self.tab = Some(snap.active_tab);
+            self.selected_item_ptr = 0;
+            self.scroll_units = 0.;
+            self.rail_start = 0;
+            self.inspect_hover = false;
+            self.inspector_ptr = 0;
+            self.inspector_scroll = 0.;
+        }
+        if tab_changed || pointer.left_released || !interactive || !pointer.left_down {
+            self.thumb_grab = None;
             self.dragging_ptr = None;
             self.last_sent_float = None;
         }
-
-        let sw = surface.width.max(640.0);
-        let sh = surface.height.max(360.0);
-
-        // Full-screen translucent frosted backdrop hiding the game behind the custom Settings UI.
-        surface.rect(
-            0.0,
-            0.0,
-            sw,
-            sh,
-            theme.surface_bg.with_alpha(0.95).to_array(),
-            0.0,
-        );
-        let wash = [
-            theme.accent.with_alpha(0.14).to_array(),
-            theme.accent.with_alpha(0.04).to_array(),
-            [0.0, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0],
-        ];
-        surface.rect_gradient(0.0, 0.0, sw, sh, &wash);
-
-        let margin_x = (sw * 0.032).clamp(18.0, 48.0);
-        let top_y = 42.0_f32;
-        let top_h = 52.0_f32;
-        let content_w = sw - margin_x * 2.0;
-
-        // 1. TOP BAR: Title | Active pack | Theme | Stock UI | Back.
-        let top_r = Rect::new(margin_x, top_y, content_w, top_h);
-        surface.rect(
-            top_r.x,
-            top_r.y,
-            top_r.w,
-            top_r.h,
-            theme.surface_bg.with_alpha(0.95).to_array(),
-            10.0,
-        );
-        surface.outline(
-            top_r.x,
-            top_r.y,
-            top_r.w,
-            top_r.h,
-            theme.surface_border.to_array(),
-            10.0,
-            1.2,
-        );
-        surface.rect(
-            top_r.x + 12.0,
-            top_r.y + 1.0,
-            (top_r.w - 24.0).max(0.0),
-            2.2,
-            theme.accent.to_array(),
-            1.1,
-        );
-
-        let active_tab_label = self
-            .snapshot
-            .tabs
-            .get(self.snapshot.active_tab)
-            .map(|t| t.label.as_str())
-            .unwrap_or("Settings");
-        fonts.draw_heading(
+        draw_directional_scrim(surface, theme, Scrim::Settings);
+        let tab_name = snap.tabs.get(snap.active_tab).map_or("", |t| t.label.as_str());
+        let title = Rect::new(rail.bounds.x, stock.y - 6. * s, rail.bounds.w, stock.h + 12. * s);
+        display(surface, fonts, title, "SETTINGS", 42. * s, theme.text_primary, 0);
+        body(
             surface,
-            top_r.x + 18.0,
-            top_r.y + 16.0,
-            "SETTINGS",
-            19.0,
-            theme.accent,
-        );
-        surface.text(
-            top_r.x + 132.0,
-            top_r.y + 20.0,
-            &format!(
-                "/  {active_tab_label}  ({} items)",
-                self.snapshot.total_items()
-            ),
-            0.78,
-            theme.text_muted.to_array(),
+            Rect::new(list.x, stock.y, (cycle.x - list.x - 8. * s).max(0.), stock.h),
+            tab_name,
+            15. * s,
+            theme.text_muted,
             0,
         );
-
-        let btn_h = 30.0_f32;
-        let btn_y = top_r.y + 11.0;
-        let back_r = Self::back_button_rect(sw);
-        let stock_r = Rect::new(back_r.x - 104.0, btn_y, 96.0, btn_h);
-        let theme_r = Rect::new(stock_r.x - 96.0, btn_y, 88.0, btn_h);
-
-        let back_hov = interactive && back_r.contains(pointer.x, pointer.y);
-        let stock_hov = interactive && stock_r.contains(pointer.x, pointer.y);
-        let theme_hov = interactive && theme_r.contains(pointer.x, pointer.y);
-
-        draw_button(surface, theme_r, "Theme", false, theme_hov, true, theme);
-        draw_button(surface, stock_r, "Stock UI", false, stock_hov, true, theme);
-        draw_button(surface, back_r, "Back", false, back_hov, true, theme);
-
-        if interactive && pointer.left_pressed {
-            if back_hov {
-                out.back_to_pause = true;
-            } else if stock_hov {
-                out.toggle_custom_mode = true;
-            } else if theme_hov && packs.select_next_pack() {
-                out.pack_changed = true;
+        let manifest = &packs.active_pack().manifest;
+        let mut pack = format!("Pack: {}", manifest.name);
+        if manifest.id == "editorial" && surface.measure(&pack, body_scale(surface, 13. * s)).0 > cycle.w {
+            pack = "Pack: Editorial".into();
+        }
+        for (r, label) in [(cycle, pack.as_str()), (stock, "Stock UI")] {
+            let hover = interactive && r.contains(pointer.x, pointer.y);
+            if hover {
+                draw_wayfinding_bar(surface, r, wash(theme));
             }
-        }
-
-        // 2. 3-ZONE BODY: Left category rail | Center scrollable list | Right inspector.
-        let body_y = top_r.y + top_r.h + 14.0;
-        let body_h = (sh - body_y - 24.0).max(260.0);
-        let gap = 14.0_f32;
-        let rail_w = (content_w * 0.17).clamp(160.0, 210.0);
-        let insp_w = (content_w * 0.24).clamp(210.0, 290.0);
-        let list_w = (content_w - rail_w - insp_w - gap * 2.0).max(320.0);
-
-        let rail_r = Rect::new(margin_x, body_y, rail_w, body_h);
-        let list_r = Rect::new(rail_r.x + rail_r.w + gap, body_y, list_w, body_h);
-        let insp_r = Rect::new(list_r.x + list_r.w + gap, body_y, insp_w, body_h);
-
-        if self.tab != Some(self.snapshot.active_tab) {
-            self.tab = Some(self.snapshot.active_tab);
-            self.selected_item_ptr = 0;
-            self.scroll_px = 0.;
-            self.dragging_ptr = None;
-        }
-        // Left Category Rail.
-        draw_panel_shell(surface, fonts, rail_r, "TABS", "[Q] [E]", theme);
-        let mut cy = rail_r.y + 46.0;
-        let row_x = rail_r.x + 10.0;
-        let row_w = rail_r.w - 20.0;
-        let tab_h = 34.0_f32;
-        let tab_gap = 6.0_f32;
-        let visible = ((rail_r.h - 50.) / (tab_h + tab_gap)).max(1.) as usize;
-        let first = (self.snapshot.active_tab + 1).saturating_sub(visible);
-        for tab in self.snapshot.tabs.iter().skip(first) {
-            if cy + tab_h > rail_r.y + rail_r.h - 10.0 {
-                break;
-            }
-            let r = Rect::new(row_x, cy, row_w, tab_h);
-            let active = tab.selected;
-            let hov = interactive && r.contains(pointer.x, pointer.y);
-            draw_button(surface, r, &tab.label, active, hov, true, theme);
-            if interactive && pointer.left_pressed && hov && !active {
-                self.scroll_px = 0.0;
-                self.selected_item_ptr = 0;
-                out.select_tab = Some(tab.index);
-            }
-            cy += tab_h + tab_gap;
-        }
-
-        // Center Scrollable Sections / Items.
-        draw_panel_shell(
-            surface,
-            fonts,
-            list_r,
-            active_tab_label,
-            &packs.active_pack().manifest.name,
-            theme,
-        );
-        let inner_x = list_r.x + 14.0;
-        let inner_w = list_r.w - 28.0;
-        let inner_top = list_r.y + 46.0;
-        let inner_bottom = list_r.y + list_r.h - 14.0;
-        let inner_h = (inner_bottom - inner_top).max(80.0);
-
-        let sec_hdr_h = 26.0_f32;
-        let item_row_h = 44.0_f32;
-        let item_gap = 6.0_f32;
-
-        // Compute total content height for clean scroll clamping.
-        let mut total_h = 0.0_f32;
-        for sec in &self.snapshot.sections {
-            if !sec.title.is_empty() {
-                total_h += sec_hdr_h;
-            }
-            total_h += sec.items.len() as f32 * (item_row_h + item_gap) + 6.0;
-        }
-        let max_scroll = (total_h - inner_h).max(0.0);
-        if interactive && list_r.contains(pointer.x, pointer.y) && pointer.wheel != 0 {
-            self.scroll_px -= pointer.wheel as f32 * 48.0;
-        }
-        if interactive {
-            out.mutation = keyboard_row(&self.snapshot, keys, &mut self.selected_item_ptr,
-                &mut self.scroll_px, inner_h, false);
-        }
-        self.scroll_px = self.scroll_px.clamp(0.0, max_scroll);
-
-        let mut inspected_item: Option<&SettingItemInfo> = None;
-
-        if self.snapshot.total_items() == 0 {
-            // Fallback card for tabs without list rows (e.g. Controller diagram view).
-            let card_h = 128.0_f32;
-            let card = Rect::new(
-                inner_x + 12.0,
-                inner_top + (inner_h - card_h) * 0.35,
-                (inner_w - 24.0).max(200.0),
-                card_h,
-            );
-            surface.rect(
-                card.x,
-                card.y,
-                card.w,
-                card.h,
-                theme.surface_alt.with_alpha(0.75).to_array(),
-                10.0,
-            );
-            surface.outline(
-                card.x,
-                card.y,
-                card.w,
-                card.h,
-                theme.surface_border.to_array(),
-                10.0,
-                1.0,
-            );
-            surface.text(
-                card.x + card.w * 0.5,
-                card.y + 30.0,
-                "This tab uses a custom stock view or has no editable rows.",
-                0.80,
-                theme.text_primary.to_array(),
+            body(
+                surface,
+                r,
+                label,
+                13. * s,
+                if hover {
+                    theme.text_primary
+                } else {
+                    theme.text_muted
+                },
                 1,
             );
-            let fb_r = Rect::new(card.x + card.w * 0.5 - 92.0, card.y + 66.0, 184.0, 34.0);
-            let fb_hov = interactive && fb_r.contains(pointer.x, pointer.y);
-            draw_button(
+            if hover && pointer.left_pressed {
+                if r == stock {
+                    out.toggle_custom_mode = true;
+                } else {
+                    out.pack_changed = packs.select_next_pack();
+                }
+            }
+        }
+
+        // Category shortcuts live in the footer. Hover focuses the rail while
+        // the current pane retains a recessed anchor on its active category.
+        let visible = (list.h / rail.pitch()).floor().max(1.) as usize;
+        if tab_changed {
+            self.rail_start = (snap.active_tab + 1).saturating_sub(visible);
+        }
+        let rail_viewport = Rect {
+            h: list.h,
+            ..rail.bounds
+        };
+        if interactive && rail_viewport.contains(pointer.x, pointer.y) {
+            self.rail_start = self.rail_start.saturating_add_signed(-(pointer.wheel as isize));
+        }
+        self.rail_start = self.rail_start.min(snap.tabs.len().saturating_sub(visible));
+        for (i, tab) in snap.tabs.iter().skip(self.rail_start).take(visible).enumerate() {
+            let r = rail.row(i);
+            let hover = interactive
+                && r.contains(pointer.x, pointer.y)
+                && self.dragging_ptr.is_none()
+                && self.thumb_grab.is_none();
+            let current = tab.index == snap.active_tab;
+            rail.draw(
                 surface,
-                fb_r,
-                "Open in Stock UI",
-                true,
-                fb_hov,
-                true,
+                fonts,
                 theme,
+                r,
+                &tab.label,
+                category_state(current, hover),
+                false,
             );
-            if interactive && pointer.left_pressed && fb_hov {
+            if !current && hover && pointer.left_pressed {
+                out.select_tab = Some(tab.index);
+            }
+        }
+
+        // Scroll in reference units so keyboard reveal uses the same dimensions as rendering.
+        let viewport = list.h / s;
+        let total: f32 = snap
+            .sections
+            .iter()
+            .map(|sec| {
+                (if sec.title.is_empty() { 0. } else { SECTION_H })
+                    + sec.items.len() as f32 * ROW_PITCH
+                    + SECTION_GAP
+            })
+            .sum();
+        let max_scroll = (total - viewport).max(0.);
+        let over_list = interactive && self.thumb_grab.is_none() && list.contains(pointer.x, pointer.y);
+        if over_list && self.dragging_ptr.is_none() {
+            self.scroll_units -= pointer.wheel as f32 * ROW_PITCH;
+        }
+        if interactive {
+            if pointer.dx != 0. || pointer.dy != 0. || pointer.left_pressed || pointer.wheel != 0 {
+                self.inspect_hover = true;
+            }
+            if keys.up || keys.down || keys.enter || keys.left || keys.right {
+                self.inspect_hover = false;
+            }
+            out.mutation = keyboard_row(
+                snap,
+                keys,
+                &mut self.selected_item_ptr,
+                &mut self.scroll_units,
+                viewport,
+                false,
+            );
+        }
+        if self.selected_item_ptr == 0
+            && let Some(item) = snap
+                .sections
+                .iter()
+                .flat_map(|sec| &sec.items)
+                .find(|i| editable(i))
+        {
+            self.selected_item_ptr = item.ptr;
+        }
+        self.scroll_units = self.scroll_units.clamp(0., max_scroll);
+        let scrollbar = Scrollbar::new(list, s, total, viewport);
+        if let Some(bar) = &scrollbar {
+            let thumb = bar.thumb(self.scroll_units);
+            if interactive && pointer.left_pressed && bar.hit.contains(pointer.x, pointer.y) {
+                self.thumb_grab = Some(if (thumb.y..=thumb.y + thumb.h).contains(&pointer.y) {
+                    pointer.y - thumb.y
+                } else {
+                    thumb.h * 0.5
+                });
+            }
+            if let Some(grab) = self.thumb_grab {
+                self.scroll_units = bar.scroll_at(pointer.y - grab);
+            }
+        } else {
+            self.thumb_grab = None;
+        }
+        let mut hovered = None;
+        let mut y = list.y - self.scroll_units * s;
+        surface.push_clip(list.x, list.y, list.w, list.h);
+        if snap.total_items() == 0 {
+            let r = Rect::new(list.x, list.y, list.w, 46. * s);
+            body(
+                surface,
+                r,
+                "This category uses the stock view.",
+                14. * s,
+                theme.text_muted,
+                0,
+            );
+            let open = Rect::new(list.x, r.y + r.h, 190. * s, 40. * s);
+            let hover = interactive && open.contains(pointer.x, pointer.y);
+            draw_wayfinding_bar(
+                surface,
+                open,
+                if hover { theme.text_primary } else { wash(theme) },
+            );
+            body(
+                surface,
+                open,
+                "Open in Stock UI",
+                14. * s,
+                if hover {
+                    theme.surface_bg.with_alpha(1.)
+                } else {
+                    theme.text_primary
+                },
+                1,
+            );
+            if hover && pointer.left_pressed {
                 out.toggle_custom_mode = true;
             }
-        } else {
-            let mut y = inner_top - self.scroll_px;
-            for sec in &self.snapshot.sections {
-                if !sec.title.is_empty() {
-                    if y + sec_hdr_h >= inner_top && y <= inner_bottom - 14.0 {
-                        surface.text(
-                            inner_x + 4.0,
-                            y + 6.0,
-                            &sec.title.to_uppercase(),
-                            0.72,
-                            theme.accent.to_array(),
-                            0,
-                        );
-                    }
-                    y += sec_hdr_h;
+        }
+        for sec in &snap.sections {
+            if !sec.title.is_empty() {
+                let h = SECTION_H * s;
+                if y + h > list.y && y < list.y + list.h {
+                    display(
+                        surface,
+                        fonts,
+                        Rect::new(list.x, y, list.w, h - 4. * s),
+                        &sec.title,
+                        28. * s,
+                        theme.text_primary,
+                        0,
+                    );
+                    draw_hairline(surface, list.x, y + h - SECTION_RULE_INSET * s, list.w, theme);
                 }
-                for item in &sec.items {
-                    if y + item_row_h >= inner_top && y <= inner_bottom {
-                        let row_r = Rect::new(inner_x, y, inner_w, item_row_h);
-                        let disabled = item.disabled || item.state == 1;
-                        let hov = interactive
-                            && pointer.y >= inner_top
-                            && pointer.y <= inner_bottom
-                            && row_r.contains(pointer.x, pointer.y);
-                        if hov && (pointer.left_pressed || pointer.dx != 0. || pointer.dy != 0.) {
-                            self.selected_item_ptr = item.ptr;
-                            inspected_item = Some(item);
-                        } else if inspected_item.is_none() && item.ptr == self.selected_item_ptr {
-                            inspected_item = Some(item);
-                        }
-
-                        let bg = if item.ptr == self.selected_item_ptr {
-                            theme.accent_soft.with_alpha(0.55)
-                        } else {
-                            theme.surface_alt.with_alpha(0.68)
-                        };
-                        surface.rect(row_r.x, row_r.y, row_r.w, row_r.h, bg.to_array(), 7.0);
-                        surface.outline(
-                            row_r.x,
-                            row_r.y,
-                            row_r.w,
-                            row_r.h,
-                            if hov {
-                                theme.accent.with_alpha(0.85).to_array()
-                            } else {
-                                theme.surface_border.with_alpha(0.65).to_array()
+                y += h;
+            }
+            for item in &sec.items {
+                let row = Rect::new(list.x, y + 3. * s, list.w, 44. * s);
+                y += ROW_PITCH * s;
+                if row.y + row.h <= list.y || row.y >= list.y + list.h {
+                    continue;
+                }
+                let hover = over_list && row.contains(pointer.x, pointer.y);
+                let enabled = editable(item);
+                if hover {
+                    hovered = Some(item);
+                    if enabled && pointer.left_pressed {
+                        self.selected_item_ptr = item.ptr;
+                    }
+                }
+                let focused = self.selected_item_ptr == item.ptr && enabled;
+                draw_setting_row(surface, row, focused, hover);
+                let (label, ctrl) = row_zones(row, s);
+                let c = if focused {
+                    BONE
+                } else if enabled {
+                    theme.text_primary
+                } else {
+                    disabled(theme)
+                };
+                body(surface, label, &item.title, 14. * s, c, 0);
+                let value = value_text(item);
+                let click = hover && enabled && pointer.left_pressed;
+                use SettingValueKind::*;
+                match item.kind {
+                    Bool(on) => {
+                        draw_toggle(surface, ctrl, s, on, enabled, theme);
+                        body(
+                            surface,
+                            Rect {
+                                w: ctrl.w - 44. * s,
+                                ..ctrl
                             },
-                            7.0,
-                            1.0,
+                            &value,
+                            14. * s,
+                            c,
+                            2,
                         );
-
-                        let title_col = if disabled {
-                            theme.text_muted.to_array()
+                        if click {
+                            out.mutation = Some(SettingsMutation::SetBool {
+                                ptr: item.ptr,
+                                value: !on,
+                            });
+                        }
+                    }
+                    Float { .. } | IntSlider { .. } => {
+                        let (val, min, max) = slider_values(item);
+                        let span = max - min;
+                        let norm = if span > 0. {
+                            ((val - min) / span) as f32
                         } else {
-                            theme.text_primary.to_array()
+                            0.
                         };
-                        surface.text(
-                            row_r.x + 12.0,
-                            row_r.y + 14.0,
-                            &item.title,
-                            0.78,
-                            title_col,
-                            0,
-                        );
-
-                        let ctrl_w = (inner_w * 0.42).clamp(132.0, 220.0);
-                        let ctrl_r = Rect::new(
-                            row_r.x + row_r.w - ctrl_w - 10.0,
-                            row_r.y + 7.0,
-                            ctrl_w,
-                            row_r.h - 14.0,
-                        );
-
-                        match &item.kind {
-                            SettingValueKind::Bool(val) => {
-                                let val = *val;
-                                let label = if !item.display_value.is_empty() {
-                                    item.display_value.as_str()
-                                } else if val {
-                                    "ON"
-                                } else {
-                                    "OFF"
-                                };
-                                draw_button(
-                                    surface,
-                                    ctrl_r,
-                                    label,
-                                    val,
-                                    hov && !disabled,
-                                    !disabled,
-                                    theme,
-                                );
-                                if interactive && !disabled && pointer.left_pressed && hov {
-                                    out.mutation = Some(SettingsMutation::SetBool {
+                        let track = draw_editorial_slider(surface, ctrl, s, theme, norm, &value, enabled);
+                        if click && pointer.x >= track.x - 6. * s && pointer.x <= track.x + track.w + 6. * s {
+                            self.dragging_ptr = Some(item.ptr);
+                        }
+                        if interactive
+                            && enabled
+                            && span > 0.
+                            && self.dragging_ptr == Some(item.ptr)
+                            && (pointer.left_down || pointer.left_pressed)
+                        {
+                            let fraction = ((pointer.x - track.x) / track.w).clamp(0., 1.);
+                            let next = min + span * f64::from(fraction);
+                            if matches!(item.kind, Float { .. }) {
+                                let next = next as f32;
+                                if self.last_sent_float != Some((item.ptr, next)) {
+                                    self.last_sent_float = Some((item.ptr, next));
+                                    out.mutation = Some(SettingsMutation::SetFloat {
                                         ptr: item.ptr,
-                                        value: !val,
+                                        value: next,
                                     });
                                 }
+                            } else if next.round() != val {
+                                out.mutation =
+                                    Some(crate::custom_pengvin::int_mutation(item, next.round() as i32));
                             }
-                            SettingValueKind::Float {
-                                val,
-                                min,
-                                max,
-                                step: _,
-                            } => {
-                                let (val, min, max) = (*val, *min, *max);
-                                let span = (max - min).abs().max(0.0001);
-                                let norm = ((val - min) / span).clamp(0.0, 1.0);
-                                let sl_r = Rect::new(ctrl_r.x, ctrl_r.y - 2.0, ctrl_r.w, 30.0);
-                                let readout = if !item.display_value.is_empty() {
-                                    item.display_value.clone()
-                                } else {
-                                    format!("{val:.2}")
-                                };
-                                draw_slider(
-                                    surface,
-                                    sl_r,
-                                    "",
-                                    &readout,
-                                    norm,
-                                    hov && !disabled,
-                                    theme.accent,
-                                    theme,
-                                );
-                                if interactive && !disabled {
-                                    if pointer.left_pressed
-                                        && ctrl_r.contains(pointer.x, pointer.y)
-                                    {
-                                        self.dragging_ptr = Some(item.ptr);
-                                    }
-                                    if self.dragging_ptr == Some(item.ptr) && pointer.left_down {
-                                        let n = ((pointer.x - ctrl_r.x) / ctrl_r.w.max(1.0))
-                                            .clamp(0.0, 1.0);
-                                        let new_val = min + n * span;
-                                        let send = self
-                                            .last_sent_float
-                                            .is_none_or(|(p, prev)| {
-                                                p != item.ptr || (new_val - prev).abs() >= span * 0.015
-                                            });
-                                        if send {
-                                            self.last_sent_float = Some((item.ptr, new_val));
-                                            out.mutation = Some(SettingsMutation::SetFloat {
-                                                ptr: item.ptr,
-                                                value: new_val,
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            SettingValueKind::IntSlider {
-                                val,
-                                min,
-                                max,
-                                step: _,
-                            } => {
-                                let (val, min, max) = (*val, *min, *max);
-                                let span = (i64::from(max) - i64::from(min)).max(1) as f32;
-                                let norm = ((i64::from(val) - i64::from(min)) as f32 / span).clamp(0.0, 1.0);
-                                let sl_r = Rect::new(ctrl_r.x, ctrl_r.y - 2.0, ctrl_r.w, 30.0);
-                                draw_slider(
-                                    surface,
-                                    sl_r,
-                                    "",
-                                    &format!("{val}"),
-                                    norm,
-                                    hov && !disabled,
-                                    theme.accent,
-                                    theme,
-                                );
-                                if interactive && !disabled {
-                                    if pointer.left_pressed
-                                        && ctrl_r.contains(pointer.x, pointer.y)
-                                    {
-                                        self.dragging_ptr = Some(item.ptr);
-                                    }
-                                    if self.dragging_ptr == Some(item.ptr) && pointer.left_down {
-                                        let n = ((pointer.x - ctrl_r.x) / ctrl_r.w.max(1.0))
-                                            .clamp(0.0, 1.0);
-                                        let new_val = (min as f32 + n * span).round() as i32;
-                                        if new_val != val {
-                                            out.mutation = Some(SettingsMutation::SetInt {
-                                                ptr: item.ptr,
-                                                value: new_val.clamp(min, max),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            SettingValueKind::Int {
-                                val,
-                                min,
-                                max,
-                                step,
-                            } => {
-                                let (val, min, max, step) = (*val, *min, *max, *step);
-                                let s = step.max(1);
-                                let btn_w = 30.0_f32;
-                                let minus_r = Rect::new(ctrl_r.x, ctrl_r.y, btn_w, ctrl_r.h);
-                                let plus_r = Rect::new(
-                                    ctrl_r.x + ctrl_r.w - btn_w,
-                                    ctrl_r.y,
-                                    btn_w,
-                                    ctrl_r.h,
-                                );
-                                let m_hov = interactive && minus_r.contains(pointer.x, pointer.y);
-                                let p_hov = interactive && plus_r.contains(pointer.x, pointer.y);
-                                draw_button(surface, minus_r, "-", false, m_hov, !disabled, theme);
-                                draw_button(surface, plus_r, "+", false, p_hov, !disabled, theme);
-                                let readout = if !item.display_value.is_empty() {
-                                    item.display_value.clone()
-                                } else if max > min && max <= 64 {
-                                    format!("{} / {}", i64::from(val) - i64::from(min) + 1, i64::from(max) - i64::from(min) + 1)
-                                } else {
-                                    format!("{val}")
-                                };
-                                surface.text(
-                                    ctrl_r.x + ctrl_r.w * 0.5,
-                                    ctrl_r.y + 7.0,
-                                    &readout,
-                                    0.80,
-                                    theme.text_primary.to_array(),
-                                    1,
-                                );
-                                if interactive && !disabled && pointer.left_pressed {
-                                    let make_mut = |next: i32| {
-                                        if item.is_u8 {
-                                            SettingsMutation::SetU8 {
-                                                ptr: item.ptr,
-                                                value: next.clamp(0, u8::MAX as i32) as u8,
-                                            }
-                                        } else if item.is_64bit {
-                                            SettingsMutation::SetInt64 {
-                                                ptr: item.ptr,
-                                                value: i64::from(next),
-                                            }
-                                        } else {
-                                            SettingsMutation::SetInt {
-                                                ptr: item.ptr,
-                                                value: next,
-                                            }
-                                        }
-                                    };
-                                    if m_hov {
-                                        out.mutation = Some(make_mut(val.saturating_sub(s).max(min)));
-                                    } else if p_hov {
-                                        out.mutation = Some(make_mut(val.saturating_add(s).min(max.max(min))));
-                                    }
-                                }
-                            }
-                            SettingValueKind::HashEnum { label, idx, max } => {
-                                let (idx, max) = (*idx, *max);
-                                let btn_w = 28.0_f32;
-                                let minus_r = Rect::new(ctrl_r.x, ctrl_r.y, btn_w, ctrl_r.h);
-                                let plus_r = Rect::new(
-                                    ctrl_r.x + ctrl_r.w - btn_w,
-                                    ctrl_r.y,
-                                    btn_w,
-                                    ctrl_r.h,
-                                );
-                                let m_hov = interactive && minus_r.contains(pointer.x, pointer.y);
-                                let p_hov = interactive && plus_r.contains(pointer.x, pointer.y);
-                                let can_step = !disabled && max > 0;
-                                draw_button(surface, minus_r, "<", false, m_hov, can_step, theme);
-                                draw_button(surface, plus_r, ">", false, p_hov, can_step, theme);
-                                surface.text(
-                                    ctrl_r.x + ctrl_r.w * 0.5,
-                                    ctrl_r.y + 7.0,
-                                    label,
-                                    0.76,
-                                    theme.text_primary.to_array(),
-                                    1,
-                                );
-                                if interactive && can_step && pointer.left_pressed {
-                                    if m_hov {
-                                        let next = if idx <= 0 { max } else { idx - 1 };
-                                        out.mutation = Some(SettingsMutation::SetHashEnumIndex {
-                                            ptr: item.ptr,
-                                            idx: next,
-                                        });
-                                    } else if p_hov {
-                                        let next = if idx >= max { 0 } else { idx + 1 };
-                                        out.mutation = Some(SettingsMutation::SetHashEnumIndex {
-                                            ptr: item.ptr,
-                                            idx: next,
-                                        });
-                                    }
-                                }
-                            }
-                            SettingValueKind::Action => {
-                                draw_button(
-                                    surface,
-                                    ctrl_r,
-                                    "Run",
+                        }
+                    }
+                    Int { .. } | HashEnum { .. } => {
+                        let w = (28. * s).min(ctrl.w * 0.24);
+                        body(
+                            surface,
+                            Rect::new(ctrl.x + w, ctrl.y, ctrl.w - 2. * w, ctrl.h),
+                            &value,
+                            14. * s,
+                            c,
+                            1,
+                        );
+                        for (i, sign) in ["<", ">"].into_iter().enumerate() {
+                            let hit = Rect::new(ctrl.x + i as f32 * (ctrl.w - w), ctrl.y, w, ctrl.h);
+                            let over = hover && enabled && hit.contains(pointer.x, pointer.y);
+                            body(
+                                surface,
+                                hit,
+                                sign,
+                                16. * s,
+                                if over { theme.accent } else { c },
+                                1,
+                            );
+                            if over && click {
+                                out.mutation = step_item(
+                                    item,
+                                    MenuKeys {
+                                        left: i == 0,
+                                        right: i == 1,
+                                        ..Default::default()
+                                    },
                                     false,
-                                    hov && !disabled,
-                                    !disabled,
-                                    theme,
-                                );
-                                if interactive
-                                    && !disabled
-                                    && pointer.left_pressed
-                                    && ctrl_r.contains(pointer.x, pointer.y)
-                                {
-                                    out.mutation = if self.snapshot.is_pengvin {
-                                        crate::custom_pengvin::action_mutation_for_item(item)
-                                    } else {
-                                        Some(SettingsMutation::TriggerAction { ptr: item.ptr })
-                                    };
-                                }
-                            }
-                            SettingValueKind::Preview => {
-                                surface.text(
-                                    ctrl_r.x + ctrl_r.w * 0.5,
-                                    ctrl_r.y + 7.0,
-                                    "Preview",
-                                    0.74,
-                                    theme.text_muted.to_array(),
-                                    1,
-                                );
-                            }
-                            SettingValueKind::Unknown(_) => {
-                                surface.text(
-                                    ctrl_r.x + ctrl_r.w * 0.5,
-                                    ctrl_r.y + 7.0,
-                                    "...",
-                                    0.72,
-                                    theme.text_muted.to_array(),
-                                    1,
                                 );
                             }
                         }
                     }
-                    y += item_row_h + item_gap;
+                    Action | Preview | Unknown(_) => {
+                        body(surface, ctrl, &value, 14. * s, c, 2);
+                        if click && ctrl.contains(pointer.x, pointer.y) {
+                            out.mutation = step_item(
+                                item,
+                                MenuKeys {
+                                    enter: true,
+                                    ..Default::default()
+                                },
+                                snap.is_pengvin,
+                            );
+                        }
+                    }
                 }
-                y += 6.0;
             }
-
-            // Compact scrollbar indicator.
-            if max_scroll > 1.0 {
-                let track_x = list_r.x + list_r.w - 7.0;
-                let thumb_h = ((inner_h / total_h) * inner_h).clamp(24.0, inner_h);
-                let thumb_y = inner_top + (self.scroll_px / max_scroll) * (inner_h - thumb_h);
-                surface.rect(
-                    track_x,
-                    inner_top,
-                    4.0,
-                    inner_h,
-                    theme.surface_alt.with_alpha(0.6).to_array(),
-                    2.0,
-                );
-                surface.rect(
-                    track_x,
-                    thumb_y,
-                    4.0,
-                    thumb_h,
-                    theme.accent.with_alpha(0.85).to_array(),
-                    2.0,
-                );
-            }
+            y += SECTION_GAP * s;
         }
-
-        // 3. RIGHT DESCRIPTION INSPECTOR.
-        draw_panel_shell(surface, fonts, insp_r, "DETAILS", "", theme);
-        let ix = insp_r.x + 14.0;
-        let iy = insp_r.y + 52.0;
-        if let Some(item) = inspected_item {
-            fonts.draw_heading(surface, ix, iy, &item.title, 15.0, theme.text_primary);
-            let desc_text = if item.desc.is_empty() {
-                "Hover or select a setting row to inspect its details."
-            } else {
-                item.desc.as_str()
-            };
-            let max_chars = ((insp_r.w - 28.0) / 7.2).floor().max(18.0) as usize;
-            let mut ly = iy + 28.0;
-            for line in wrap_text(desc_text, max_chars).into_iter().take(12) {
-                surface.text(ix, ly, &line, 0.74, theme.text_muted.to_array(), 0);
-                ly += 18.0;
-            }
-        } else {
-            let max_chars = ((insp_r.w - 28.0) / 7.2).floor().max(18.0) as usize;
-            let mut ly = iy;
-            for line in wrap_text(
-                "Hover any option on the left\nto view its description here.",
-                max_chars,
-            ) {
-                surface.text(ix, ly, &line, 0.76, theme.text_muted.to_array(), 0);
-                ly += 18.0;
-            }
+        surface.pop_clip();
+        if let Some(bar) = scrollbar {
+            let track = bar.track;
+            let thumb = bar.thumb(self.scroll_units);
+            surface.rect(
+                track.x,
+                track.y,
+                track.w,
+                track.h,
+                theme.surface_border.to_array(),
+                2. * s,
+            );
+            surface.rect(
+                thumb.x,
+                thumb.y,
+                thumb.w,
+                thumb.h,
+                if self.thumb_grab.is_some() {
+                    theme.accent
+                } else {
+                    theme.text_muted
+                }
+                .to_array(),
+                2. * s,
+            );
         }
-
+        surface.rect(
+            inspector.x - 14. * s,
+            inspector.y,
+            1.,
+            inspector.h,
+            theme.surface_border.to_array(),
+            0.,
+        );
+        // Include the gutter so crossing it slowly doesn't discard the hovered row.
+        // Resolve its identity against this frame's snapshot, independently of edit focus.
+        let over_inspector = interactive && inspector.contains(pointer.x, pointer.y);
+        let crossing = interactive && pointer.x > list.x + list.w && pointer.x < inspector.x
+            && pointer.y >= inspector.y && pointer.y <= inspector.y + inspector.h;
+        if (over_inspector || crossing) && self.inspect_hover && self.inspector_ptr != 0 {
+            hovered = snap.sections.iter().flat_map(|sec| &sec.items)
+                .find(|item| item.ptr == self.inspector_ptr);
+        }
+        let inspect = inspected_item(
+            snap,
+            self.selected_item_ptr,
+            hovered,
+            self.inspect_hover && self.dragging_ptr.is_none(),
+        );
+        if let Some(item) = inspect {
+            if self.inspector_ptr != item.ptr {
+                self.inspector_ptr = item.ptr;
+                self.inspector_scroll = 0.;
+            }
+            if over_inspector {
+                self.inspector_scroll -= pointer.wheel as f32 * 42. * s;
+            }
+            draw_inspector(
+                surface,
+                fonts,
+                inspector,
+                item,
+                s,
+                theme,
+                &mut self.inspector_scroll,
+            );
+        }
+        // Keyboard legend only. Physical Esc continues down the native Back path.
+        let footer = grid.footer(surface.height);
+        let hint = grid.dismissal(surface.height);
+        draw_footer_legend(
+            surface,
+            Rect { w: hint.x - footer.x, ..footer },
+            s,
+            theme,
+            [
+                ("Q", "E", "Category"),
+                ("↑", "↓", "Navigate"),
+                ("←", "→", "Adjust"),
+            ],
+        );
+        draw_hairline(surface, hint.x, hint.y - 7. * s, hint.w, theme);
+        draw_shortcut(surface, hint, s, theme, ("Esc", "", "Back"));
         out
     }
+}
+
+const SECTION_H: f32 = 36.;
+const SECTION_RULE_INSET: f32 = 5.;
+const ROW_PITCH: f32 = 50.;
+const SECTION_GAP: f32 = 6.;
+
+fn category_state(current: bool, hover: bool) -> RailState {
+    match (current, hover) {
+        (_, true) => RailState::Focused,
+        (true, false) => RailState::Parent,
+        _ => RailState::Idle,
+    }
+}
+
+struct Scrollbar {
+    track: Rect,
+    hit: Rect,
+    thumb_h: f32,
+    max_scroll: f32,
+}
+
+impl Scrollbar {
+    fn new(list: Rect, s: f32, total: f32, viewport: f32) -> Option<Self> {
+        if total <= viewport {
+            return None;
+        }
+        let track = Rect::new(list.x + list.w + 7. * s, list.y, 4. * s, list.h);
+        Some(Self {
+            track,
+            hit: Rect {
+                x: track.x - 5. * s,
+                w: 14. * s,
+                ..track
+            },
+            thumb_h: (list.h * viewport / total).max(22. * s).min(list.h),
+            max_scroll: total - viewport,
+        })
+    }
+
+    fn thumb(&self, scroll: f32) -> Rect {
+        let y = self.track.y + scroll / self.max_scroll * (self.track.h - self.thumb_h);
+        Rect {
+            y,
+            h: self.thumb_h,
+            ..self.track
+        }
+    }
+
+    fn scroll_at(&self, y: f32) -> f32 {
+        ((y - self.track.y) / (self.track.h - self.thumb_h).max(1.)).clamp(0., 1.) * self.max_scroll
+    }
+}
+
+struct SettingsLayout {
+    grid: EditorialGrid,
+    rail: LeftRail,
+    list: Rect,
+    inspector: Rect,
+    stock: Rect,
+    cycle: Rect,
+}
+impl SettingsLayout {
+    fn new(w: f32, h: f32) -> Self {
+        let grid = EditorialGrid::new(w, h);
+        let rail = LeftRail::new(grid, h);
+        let s = rail.scale;
+        let x = rail.bounds.x + rail.bounds.w + 24. * s;
+        let right = grid.content_x + grid.content_w;
+        let top = rail.bounds.y;
+        let height = (grid.footer(h).y - top - 26. * s).max(1.);
+        let inspector_w = (298. * s).min(grid.content_w * 0.27);
+        let inspector = Rect::new(right - inspector_w, top, inspector_w, height);
+        let stock = Rect::new(
+            inspector.x + inspector.w - 100. * s,
+            top - 64. * s,
+            100. * s,
+            36. * s,
+        );
+        let pack_w = (360. * s).min((stock.x - x) * 0.60);
+        Self {
+            grid,
+            rail,
+            inspector,
+            stock,
+            list: Rect::new(x, top, inspector.x - x - 40. * s, height),
+            cycle: Rect::new(stock.x - pack_w - 8. * s, stock.y, pack_w, stock.h),
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn settings_test_rail(w: f32, h: f32) -> LeftRail {
+    SettingsLayout::new(w, h).rail
+}
+
+fn row_zones(row: Rect, s: f32) -> (Rect, Rect) {
+    let pad = (12. * s).min(row.w * 0.04);
+    let control = Rect::new(row.x + row.w * 0.60 - pad, row.y, row.w * 0.40, row.h);
+    (
+        Rect::new(row.x + pad, row.y, control.x - row.x - 2. * pad, row.h),
+        control,
+    )
+}
+
+fn editable(item: &SettingItemInfo) -> bool {
+    !item.disabled
+        && item.state == 0
+        && !matches!(
+            item.kind,
+            SettingValueKind::Preview | SettingValueKind::Unknown(_)
+        )
+}
+
+fn inspected_item<'a>(
+    snap: &'a SettingsSnapshot,
+    focus: usize,
+    hovered: Option<&'a SettingItemInfo>,
+    prefer_hover: bool,
+) -> Option<&'a SettingItemInfo> {
+    let rows = snap.sections.iter().flat_map(|sec| &sec.items);
+    let focused = rows.clone().find(|i| i.ptr == focus);
+    if prefer_hover {
+        hovered.or(focused)
+    } else {
+        focused.or(hovered)
+    }
+    .or_else(|| rows.clone().find(|i| editable(i)))
+    .or_else(|| rows.into_iter().next())
+}
+
+fn slider_values(item: &SettingItemInfo) -> (f64, f64, f64) {
+    match item.kind {
+        SettingValueKind::Float { val, min, max, .. } => (val.into(), min.into(), max.into()),
+        SettingValueKind::IntSlider { val, min, max, .. } => (val.into(), min.into(), max.into()),
+        _ => unreachable!(),
+    }
+}
+
+fn value_text(item: &SettingItemInfo) -> std::borrow::Cow<'_, str> {
+    // A snapshot's resolved or optimistic value supersedes a label sampled on the previous tick.
+    if !item.display_value.trim().is_empty() {
+        return item.display_value.as_str().into();
+    }
+    let live = crate::custom_pengvin::value_label(item);
+    if !live.is_empty() {
+        return live.into();
+    }
+    use SettingValueKind::*;
+    match item.kind {
+        Bool(on) => if on { "On" } else { "Off" }.into(),
+        Int { val, .. } | IntSlider { val, .. } => val.to_string().into(),
+        Float { val, .. } => format!("{val:.2}").into(),
+        HashEnum { idx, max, .. } => format!("{} / {}", i64::from(idx) + 1, i64::from(max) + 1).into(),
+        Action => "Edit".into(),
+        Preview => "Preview".into(),
+        Unknown(_) => "...".into(),
+    }
+}
+
+fn inspector_metadata(item: &SettingItemInfo) -> Vec<(&'static str, String)> {
+    use SettingValueKind::*;
+    let mut values = Vec::new();
+    if !matches!(item.kind, Action | Preview | Unknown(_)) {
+        values.push(("Current", value_text(item).into_owned()));
+    }
+    let range = match item.kind {
+        Float { min, max, step, .. } => Some((format!("{min} – {max}"), step.to_string())),
+        IntSlider { min, max, step, .. } => Some((format!("{min} – {max}"), step.to_string())),
+        Int { min, max, step, val }
+            if item.options.iter().all(|s| s.trim().parse::<i32>().is_ok())
+                && value_text(item).trim().parse::<i32>() == Ok(val)
+                && (item.live_value.is_empty() || item.live_value.trim().parse::<i32>() == Ok(val)) =>
+        {
+            Some((format!("{min} – {max}"), step.to_string()))
+        }
+        _ => None,
+    };
+    if let Some((range, step)) = range {
+        values.extend([("Range", range), ("Step", step)]);
+    }
+    values
+}
+
+// Native descriptions may place successive "Label: explanation" clauses on
+// one line. Keep each label with its explanation without hardcoding choices.
+fn paragraphs(text: &str) -> Vec<&str> {
+    let mut paragraphs = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let mut from = 0;
+        for (end, _) in line.match_indices(':') {
+            let Some(label) = line[..end].split_whitespace().next_back() else {
+                continue;
+            };
+            if !line[..end].ends_with(label)
+                || !label.chars().all(char::is_alphabetic)
+                || !line[end + 1..].starts_with(char::is_whitespace)
+            {
+                continue;
+            }
+            let start = end - label.len();
+            let prefix = line[from..start].trim_end();
+            if prefix.ends_with(['.', '!', '?']) || prefix.contains(':') {
+                paragraphs.push(prefix);
+                from = start;
+            }
+        }
+        if !line.is_empty() {
+            paragraphs.push(&line[from..]);
+        }
+    }
+    paragraphs
+}
+
+fn draw_inspector(
+    ov: &Overlay,
+    fonts: &mut CustomFontCache,
+    r: Rect,
+    item: &SettingItemInfo,
+    s: f32,
+    t: &ResolvedTheme,
+    scroll: &mut f32,
+) {
+    let scale = body_scale(ov, 14. * s);
+    let wrap = |text: &str| {
+        let mut lines = Vec::new();
+        for para in paragraphs(text) {
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.extend(
+                crate::custom_help::split_to_width(ov, para, r.w, scale)
+                    .into_iter()
+                    .map(str::to_owned),
+            );
+        }
+        lines
+    };
+    let desc = wrap(&item.desc);
+    let reason = if item.disabled || item.state != 0 {
+        wrap(if item.disabled_reason.is_empty() {
+            "Unavailable"
+        } else {
+            &item.disabled_reason
+        })
+    } else {
+        Vec::new()
+    };
+    let values = inspector_metadata(item);
+    let mut titles = Vec::new();
+    let mut line = String::new();
+    for word in item.title.split_whitespace() {
+        let next = if line.is_empty() { word.to_owned() } else { format!("{line} {word}") };
+        if !line.is_empty() && fonts.measure_named(ov, crate::render::DISPLAY, &next, 31. * s).0 > r.w {
+            titles.push(line);
+            line = word.to_owned();
+        } else {
+            line = next;
+        }
+    }
+    titles.push(line);
+    let pitch = |line: &String| if line.is_empty() { 8. } else { 22. };
+    let reason_gap = if !reason.is_empty() && !desc.is_empty() { 10. } else { 0. };
+    let height = (28. + reason_gap
+        + titles.len() as f32 * 38.
+        + reason.iter().chain(&desc).map(pitch).sum::<f32>()
+        + values.len() as f32 * 30.)
+        * s;
+    *scroll = scroll.clamp(0., (height - r.h).max(0.));
+    ov.push_clip(r.x, r.y, r.w, r.h);
+    let mut y = r.y - *scroll;
+    for line in titles {
+        display(ov, fonts, Rect::new(r.x, y, r.w, 38. * s), &line, 31. * s, t.text_primary, 0);
+        y += 38. * s;
+    }
+    y += 10. * s;
+    for (lines, color, gap) in [(&reason, t.danger, 0.), (&desc, t.text_muted, reason_gap)] {
+        y += gap * s;
+        for line in lines {
+            ov.text(r.x, y, line, scale, color.to_array(), 0);
+            y += pitch(line) * s;
+        }
+    }
+    y += 18. * s;
+    for (label, val) in values {
+        body(
+            ov,
+            Rect::new(r.x, y, r.w * 0.35, 30. * s),
+            label,
+            13. * s,
+            t.text_muted,
+            0,
+        );
+        body(
+            ov,
+            Rect::new(r.x + r.w * 0.36, y, r.w * 0.64, 30. * s),
+            &val,
+            14. * s,
+            t.text_primary,
+            2,
+        );
+        y += 30. * s;
+    }
+    ov.pop_clip();
 }
 
 pub(crate) fn wrap_text(text: &str, max_chars: usize) -> Vec<String> {
@@ -1787,6 +1933,215 @@ mod tests {
             sections: vec![SettingsSectionInfo { title: String::new(), items: vec![item] }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn named_steppers_hide_storage_and_choices_keep_paragraphs() {
+        let mut snap = int_snapshot(0, 0, 2, 1);
+        let item = &mut snap.sections[0].items[0];
+        item.display_value = "Free Aim".into();
+        assert_eq!(inspector_metadata(item), [("Current", "Free Aim".into())]);
+        item.options = vec!["Free Aim".into(), "Partial".into(), "On".into()];
+        item.display_value = "0".into();
+        assert_eq!(inspector_metadata(item).len(), 1);
+        item.kind = SettingValueKind::HashEnum {
+            label: "Partial".into(),
+            idx: 1,
+            max: 2,
+        };
+        assert_eq!(inspector_metadata(item).len(), 1);
+        item.kind = SettingValueKind::IntSlider {
+            val: 0,
+            min: 0,
+            max: 10,
+            step: 1,
+        };
+        assert_eq!(inspector_metadata(item).len(), 3);
+        assert_eq!(
+            paragraphs("On: Always. Partial: Sometimes.\n\nOff: Never."),
+            ["On: Always.", "Partial: Sometimes.", "Off: Never."]
+        );
+        assert_eq!(
+            paragraphs("Élevé: Oui. Désactivé: Non."),
+            ["Élevé: Oui.", "Désactivé: Non."]
+        );
+    }
+
+    #[test]
+    fn category_hover_and_scrollbar_keep_separate_targets() {
+        assert_eq!(category_state(true, false), RailState::Parent);
+        assert_eq!(category_state(false, true), RailState::Focused);
+        assert_eq!(category_state(true, true), RailState::Focused);
+        assert_eq!(category_state(false, false), RailState::Idle);
+        assert!((6.0..=8.0).contains(&(SECTION_RULE_INSET + 3.)));
+        for (w, h) in [(1280., 720.), (1920., 1080.), (2560., 1440.), (3440., 1440.)] {
+            let layout = SettingsLayout::new(w, h);
+            let s = layout.grid.scale;
+            let list = layout.list;
+            let bar = Scrollbar::new(list, s, 1200., list.h / s).unwrap();
+            assert!(bar.hit.x > list.x + list.w);
+            assert!(bar.track.x + bar.track.w + 12. * s <= layout.inspector.x - 14. * s);
+            assert_eq!(bar.scroll_at(list.y - s), 0.);
+            assert_eq!(bar.scroll_at(list.y + list.h), bar.max_scroll);
+            assert!((bar.scroll_at(bar.thumb(212.).y) - 212.).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn settings_columns_and_control_budgets_are_bounded() {
+        for (w, h) in [(1280., 720.), (1920., 1080.), (2560., 1440.), (3440., 1440.)] {
+            let SettingsLayout {
+                grid,
+                rail,
+                list,
+                inspector,
+                stock,
+                cycle,
+            } = SettingsLayout::new(w, h);
+            let s = grid.scale;
+            assert_eq!(rail, LeftRail::new(grid, h));
+            let rail = rail.bounds;
+            assert_eq!((rail.w, list.w, inspector.w), (224. * s, 566. * s, 298. * s));
+            assert!(cycle.w >= 350. * s && cycle.x - list.x >= 300. * s);
+            assert_eq!(list.x - rail.x - rail.w, 24. * s);
+            assert_eq!(inspector.x - list.x - list.w, 40. * s);
+            assert_eq!(inspector.x + inspector.w, w - grid.content_x);
+            assert!(
+                list.y + list.h < grid.footer(h).y && stock.y + stock.h < list.y && cycle.x + cycle.w < stock.x
+            );
+            let (label, ctrl) = row_zones(list, s);
+            assert!(label.x + label.w < ctrl.x && ctrl.x + ctrl.w < list.x + list.w);
+            assert!(ctrl.w >= 200.*s && label.w >= 300.*s);
+        }
+    }
+
+    #[test]
+    fn scaled_slider_drag_uses_the_track_and_inspection_follows_input() {
+        let root = std::env::temp_dir().join(format!("viui_drag_{}", std::process::id()));
+        let mut packs = PackManager::new(root);
+        let theme = packs.active_pack().theme.resolve();
+        let mut fonts = CustomFontCache::default();
+        let mut ov = crate::svg_atlas::tests::test_overlay();
+        for (w, h) in [(1280.,720.), (1920.,1080.), (2560.,1440.), (3440.,1440.)] {
+            ov.width = w;
+            ov.height = h;
+            let mut menu = CustomSettingsMenu { snapshot: int_snapshot(3, 0, 100, 1), ..Default::default() };
+            let item = &mut menu.snapshot.sections[0].items[0];
+            item.ptr = 51;
+            item.is_u8 = true;
+            item.kind = SettingValueKind::IntSlider { val: 3, min: 0, max: 100, step: 1 };
+            let mut second = item.clone();
+            second.disabled = true;
+            second.ptr = 52;
+            menu.snapshot.sections[0].items.push(second);
+            let layout = SettingsLayout::new(w, h);
+            let s = layout.grid.scale;
+            let (_, ctrl) = row_zones(layout.list, s);
+            let mut draw = |menu: &mut CustomSettingsMenu, keys, p| {
+                menu.render_and_interact(keys, &ov, &mut fonts, p, &mut packs, &theme, true)
+            };
+            let mut p = PointerFrame { x: ctrl.x + 5.*s, y: ctrl.y + 20.*s, left_pressed: true,
+                left_down: true, ..Default::default() };
+            assert_eq!(draw(&mut menu, MenuKeys::default(), p).mutation,
+                Some(SettingsMutation::SetU8 { ptr: 51, value: 0 }));
+            p.left_pressed = false;
+            p.x = ctrl.x + ctrl.w - 59. * s;
+            assert_eq!(
+                draw(&mut menu, MenuKeys::default(), p).mutation,
+                Some(SettingsMutation::SetU8 { ptr: 51, value: 100 })
+            );
+            p.left_down = false;
+            p.left_released = true;
+            p.y += ROW_PITCH*s;
+            p.dy = 1.;
+            assert!(draw(&mut menu, MenuKeys::default(), p).mutation.is_none());
+            assert_eq!(menu.inspector_ptr, 52);
+            assert!(menu.dragging_ptr.is_none());
+            let keys = MenuKeys { right: true, ..Default::default() };
+            assert_eq!(draw(&mut menu, keys, p).mutation, Some(SettingsMutation::SetU8 { ptr: 51, value: 4 }));
+            assert_eq!(menu.inspector_ptr, 51);
+            p = PointerFrame {
+                x: layout.stock.x + 1.,
+                y: layout.stock.y + 1.,
+                left_pressed: true,
+                ..Default::default()
+            };
+            assert!(draw(&mut menu, MenuKeys::default(), p).toggle_custom_mode);
+        }
+    }
+
+    #[test]
+    fn settings_footer_back_is_only_a_keyboard_hint() {
+        let root = std::env::temp_dir().join(format!("viui_back_hint_{}", std::process::id()));
+        let mut packs = PackManager::new(root);
+        let theme = packs.active_pack().theme.resolve();
+        let mut fonts = CustomFontCache::default();
+        let ov = crate::svg_atlas::tests::test_overlay();
+        let mut menu = CustomSettingsMenu { snapshot: int_snapshot(3, 0, 8, 1), ..Default::default() };
+        let layout = SettingsLayout::new(ov.width, ov.height);
+        let footer = layout.grid.dismissal(ov.height);
+        let mut click = |x, y| {
+            let p = PointerFrame { x, y, left_pressed: true, left_down: true, ..Default::default() };
+            menu.render_and_interact(MenuKeys::default(), &ov, &mut fonts, p, &mut packs, &theme, true)
+        };
+        let hint = click(footer.x + 12., footer.y + footer.h * 0.5);
+        assert!(
+            hint.mutation.is_none()
+                && !hint.toggle_custom_mode
+                && !hint.pack_changed
+                && hint.select_tab.is_none()
+        );
+        assert!(click(layout.stock.x + 1., layout.stock.y + 1.).toggle_custom_mode);
+        assert!(click(layout.cycle.x + 1., layout.cycle.y + 1.).pack_changed);
+    }
+
+    #[test]
+    fn disabled_inspector_keeps_scroll_without_taking_edit_focus() {
+        let root = std::env::temp_dir().join(format!("viui_inspect_{}", std::process::id()));
+        let mut packs = PackManager::new(root);
+        let theme = packs.active_pack().theme.resolve();
+        let mut fonts = CustomFontCache::default();
+        let ov = crate::svg_atlas::tests::test_overlay();
+        let mut menu = CustomSettingsMenu { snapshot: int_snapshot(3, 0, 8, 1), ..Default::default() };
+        let items = &mut menu.snapshot.sections[0].items;
+        items[0].ptr = 51;
+        let mut blocked = items[0].clone();
+        blocked.ptr = 52;
+        blocked.disabled = true;
+        blocked.disabled_reason = "Unavailable until enabled.\n".repeat(40);
+        items.push(blocked);
+        let SettingsLayout { list, inspector, .. } = SettingsLayout::new(ov.width, ov.height);
+        let mut move_to = |x, wheel| {
+            let p = PointerFrame { x, y: list.y + ROW_PITCH + 12., dx: 1., wheel, ..Default::default() };
+            let out = menu.render_and_interact(MenuKeys::default(), &ov, &mut fonts, p, &mut packs, &theme, true);
+            assert!(out.mutation.is_none());
+            assert_eq!(menu.selected_item_ptr, 51);
+            (menu.inspector_ptr, menu.inspector_scroll)
+        };
+        assert_eq!(move_to(list.x + 12., 0), (52, 0.));
+        assert_eq!(move_to(inspector.x - 4., 0), (52, 0.));
+        assert_eq!(move_to(inspector.x + 4., -1), (52, 42.));
+        assert_eq!(move_to(inspector.x + 12., 0), (52, 42.));
+        assert_eq!(move_to(inspector.x + inspector.w + 4., 0), (51, 0.));
+    }
+
+    #[test]
+    fn inspector_prioritizes_active_input_and_preserves_range_and_disabled_reason() {
+        let mut snap = int_snapshot(3, 0, 8, 2);
+        let first = &mut snap.sections[0].items[0];
+        first.ptr = 51;
+        first.display_value = "3".into();
+        let mut blocked = first.clone();
+        blocked.ptr = 52;
+        blocked.disabled = true;
+        blocked.disabled_reason = "Locked".into();
+        snap.sections[0].items.push(blocked);
+        let hover = Some(&snap.sections[0].items[1]);
+        let focused = inspected_item(&snap, 51, hover, false).unwrap();
+        assert_eq!(focused.ptr, 51);
+        assert_eq!(inspector_metadata(focused), vec![("Current","3".into()), ("Range","0 – 8".into()), ("Step","2".into())]);
+        assert_eq!(inspected_item(&snap, 51, hover, true).unwrap().disabled_reason, "Locked");
+        assert_eq!(inspected_item(&snap, 51, None, true).unwrap().ptr, 51);
     }
 
     #[test]

@@ -847,6 +847,28 @@ fn plan_prompt_pills(
     pills
 }
 
+// Pills wrap upward from the configured bar, so its editor rect alone cannot predict
+// a collision. Keep the stack together below the legend when it fits.
+fn clear_wheel_footer(pills: &mut [PromptPill<'_>], footer: Rect, sh: f32) {
+    let (Some(first), Some(last)) = (pills.first(), pills.last()) else { return };
+    let top = last.rect.y;
+    let bottom = first.rect.y + first.rect.h;
+    let gap = 6. * first.scale;
+    let below = footer.y + footer.h + gap;
+    let above = footer.y - 2. * gap;
+    if top >= below || bottom <= above {
+        return;
+    }
+    let shift = if bottom + (below - top) <= sh - 8. {
+        below - top
+    } else {
+        above - bottom
+    };
+    for pill in pills {
+        pill.rect.y += shift;
+    }
+}
+
 /// Renders the themed bottom-right instructional prompts bar directly from `PromptsBarSnapshot`.
 pub fn render_prompts_bar(
     surface: &Overlay,
@@ -854,6 +876,7 @@ pub fn render_prompts_bar(
     theme: &ResolvedTheme,
     prompts: &crate::fwui_hooks::PromptsBarSnapshot,
     editor_open: bool,
+    wheel_footer: Option<Rect>,
 ) {
     let sw = surface.width;
     let sh = surface.height;
@@ -896,7 +919,10 @@ pub fn render_prompts_bar(
 
     let shadow_col = [0.0, 0.0, 0.0, 0.84];
     let r = (theme.corner_radius * 0.55).clamp(4.0, 10.0);
-    let pills = plan_prompt_pills(entries, rect, sw, sh, |text, scale| surface.measure(text, scale));
+    let mut pills = plan_prompt_pills(entries, rect, sw, sh, |text, scale| surface.measure(text, scale));
+    if let Some(footer) = wheel_footer {
+        clear_wheel_footer(&mut pills, footer, sh);
+    }
     for pill in pills {
         let Rect {
             x: px,
@@ -1074,6 +1100,24 @@ mod tests {
             ["1", "2"]
         );
         assert_prompt_bounds(&pills, rect);
+    }
+
+    #[test]
+    fn wrapped_prompts_clear_the_wheel_legend_at_720p() {
+        let ov = crate::svg_atlas::tests::test_overlay();
+        let footer = crate::weapon_panel::wheel_footer(&ov);
+        let rect = Rect::from_array(HudLayout::default().find("hud_prompts").unwrap()
+            .screen_rect_px(ov.width, ov.height));
+        for count in [1, 2, 4] {
+            let entries = vec![prompt("Long instructional prompt", &["E"]); count];
+            let mut pills = plan_prompt_pills(&entries, rect, ov.width, ov.height, measure_prompt);
+            assert_eq!(pills.len(), count);
+            clear_wheel_footer(&mut pills, footer, ov.height);
+            assert_prompt_bounds(&pills, rect);
+            for pill in pills {
+                assert!(pill.rect.y > footer.y + footer.h || pill.rect.y + pill.rect.h < footer.y);
+            }
+        }
     }
 
     #[test]

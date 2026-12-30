@@ -73,6 +73,7 @@ pub struct HudThemeEditor {
     selected_elem: usize,
     drag: DragMode,
     dock_pos: [f32; 2],
+    pack_page: usize,
     export_counter: u32,
     status_line: String,
 }
@@ -85,6 +86,7 @@ impl Default for HudThemeEditor {
             selected_elem: 0,
             drag: DragMode::None,
             dock_pos: [24.0, 56.0],
+            pack_page: 0,
             export_counter: 1,
             status_line: "Drag HUD boxes on screen or edit theme tokens live.".into(),
         }
@@ -320,7 +322,9 @@ impl HudThemeEditor {
                 p.manifest.name.clone()
             }
         };
-        draw_panel_shell(surface, fonts, dock_rect, "VIUI STUDIO", &pack_title, &theme);
+        let title = pack_title.replace('—', "–");
+        let title = crate::ui_kit::ellipsize(&title, dock_rect.w * 0.5, |s| surface.measure(s, 0.78).0);
+        draw_panel_shell(surface, fonts, dock_rect, "VIUI STUDIO", &title, &theme);
 
         // Titlebar drag zone.
         let titlebar = Rect::new(dock_rect.x, dock_rect.y, dock_rect.w, 38.0);
@@ -389,6 +393,7 @@ impl HudThemeEditor {
                     content_x,
                     body_y,
                     content_w,
+                    body_bottom,
                     &mut out,
                 );
             }
@@ -1016,46 +1021,41 @@ impl HudThemeEditor {
         x: f32,
         mut y: f32,
         w: f32,
+        bottom: f32,
         out: &mut EditorOutput,
     ) {
-        surface.text(
-            x,
-            y,
-            "Installed Packs (auto hot-reload on TOML edit)",
-            0.76,
-            theme.text_muted.to_array(),
-            0,
-        );
-        y += 22.0;
-
-        let active_idx = packs.active_index();
-        let entries: Vec<(String, String)> = packs
-            .packs()
-            .iter()
-            .take(6)
-            .map(|p| (p.manifest.name.clone(), p.manifest.author.clone()))
-            .collect();
-
-        for (i, (name, author)) in entries.iter().enumerate() {
-            let r = Rect::new(x, y, w, 32.0);
+        let count = packs.packs().len();
+        let rows = ((bottom - y - 74.0) / 36.0).floor().max(1.0) as usize;
+        let pages = count.div_ceil(rows).max(1);
+        let area = Rect::new(x, y, w, bottom - y);
+        let wheel = if area.contains(pointer.x, pointer.y) { pointer.wheel } else { 0 };
+        self.pack_page = self.pack_page.min(pages - 1);
+        for (i, label) in ["<", ">"].into_iter().enumerate() {
+            let r = Rect::new(x + w - 72.0 + 38.0 * i as f32, y, 34.0, 26.0);
+            let hover = r.contains(pointer.x, pointer.y);
+            let enabled = if i == 0 { self.pack_page > 0 } else { self.pack_page + 1 < pages };
+            draw_button(surface, r, label, false, hover, enabled, theme);
+            if enabled && ((hover && pointer.left_pressed) || (if i == 0 { wheel > 0 } else { wheel < 0 })) {
+                self.pack_page = if i == 0 { self.pack_page - 1 } else { self.pack_page + 1 };
+            }
+        }
+        let title = format!("Installed packs   {} / {pages}", self.pack_page + 1);
+        surface.text(x, y + 5.0, &title, 0.76, theme.text_muted.to_array(), 0);
+        y += 34.0;
+        let first = self.pack_page * rows;
+        for i in first..(first + rows).min(count) {
+            let r = Rect::new(x, y, w, 30.0);
             let hov = r.contains(pointer.x, pointer.y);
-            draw_button(
-                surface,
-                r,
-                &format!("{name}  by {author}"),
-                i == active_idx,
-                hov,
-                true,
-                theme,
-            );
+            let name = packs.packs()[i].manifest.name.replace('—', "–");
+            let name = crate::ui_kit::ellipsize(&name, w - 40.0, |s| surface.measure(s, 0.84).0);
+            draw_button(surface, r, &name, i == packs.active_index(), hov, true, theme);
             if pointer.left_pressed && hov && packs.select_pack(i) {
-                self.status_line = format!("Switched to pack '{name}'");
+                self.status_line = format!("Switched to pack '{}'", packs.active_pack().manifest.name);
                 out.pack_changed = true;
             }
-            y += 38.0;
+            y += 36.0;
         }
-
-        y += 8.0;
+        y = bottom - 36.0;
         let half_w = (w - 8.0) * 0.5;
         let export_r = Rect::new(x, y, half_w, 30.0);
         let reload_r = Rect::new(x + half_w + 8.0, y, half_w, 30.0);
@@ -1174,6 +1174,29 @@ fn editor_gizmo_rect(
 mod tests {
     use super::*;
     use crate::layout::HudLayout;
+
+    #[test]
+    fn packs_tab_can_select_beyond_the_first_page_and_return_to_editorial() {
+        let root = std::env::temp_dir().join(format!("viui_editor_paging_{}", std::process::id()));
+        let mut packs = PackManager::new(root);
+        packs.export_active_as("z-extra", "Extra").unwrap();
+        assert!(packs.select_pack(0));
+        let mut editor = HudThemeEditor::default();
+        let ov = crate::svg_atlas::tests::test_overlay();
+        let mut render = |wheel, click, packs: &mut PackManager| {
+            let p = PointerFrame { x: 50., y: 51., wheel, left_pressed: click, ..Default::default() };
+            let mut out = EditorOutput::default();
+            let theme = packs.active_pack().theme.resolve();
+            editor.render_packs_tab(&ov, p, packs, &theme, 0., 0., 320., 392., &mut out);
+            out.pack_changed
+        };
+        assert!(!render(-1, false, &mut packs));
+        assert!(render(0, true, &mut packs));
+        assert_eq!(packs.active_pack().manifest.id, "z-extra");
+        assert!(!render(1, false, &mut packs));
+        assert!(render(0, true, &mut packs));
+        assert_eq!(packs.active_pack().manifest.id, "editorial");
+    }
 
     #[test]
     fn visible_minimap_uses_transformed_target_once() {
