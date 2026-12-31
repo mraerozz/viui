@@ -34,6 +34,15 @@ run_offline_cargo() {
 run_offline_cargo test -j 4
 run_offline_cargo test -j 4 -p viui-sdk --no-default-features
 run_offline_cargo test -j 4 -p viui-core
+run_offline_cargo test -j 4 -p viui-host-vise
+run_offline_cargo check -j 4 -p viui-host-vise
+# Cargo rejects an inverse query when the package is absent from the graph.
+if inverse="$(LC_ALL=C run_offline_cargo tree -p viui-host-vise -i pengvin-mod 2>&1)"; then
+  [[ -z "$inverse" ]] || { echo "Unexpected inverse dependency: $inverse" >&2; exit 1; }
+elif [[ "$inverse" != "error: package ID specification \`pengvin-mod\` did not match any packages" ]]; then
+  echo "$inverse" >&2
+  exit 1
+fi
 
 check_portable_tree() {
   local tree
@@ -46,16 +55,18 @@ check_portable_tree() {
 }
 check_portable_tree -p viui-sdk --no-default-features
 check_portable_tree -p viui-core
+check_portable_tree -p viui-host-vise
 python3 - <<'PYTHON'
 from pathlib import Path
 
-for source in Path("crates/viui-core/src").rglob("*.rs"):
-    if "pengvin_mod" in source.read_text(encoding="utf-8"):
-        raise SystemExit(f"ERROR: direct host reference in {source}")
+for tree in ("viui-core", "viui-host-vise"):
+    for source in (Path("crates") / tree / "src").rglob("*.rs"):
+        if "pengvin_mod" in source.read_text(encoding="utf-8"):
+            raise SystemExit(f"ERROR: direct host reference in {source}")
 PYTHON
 
 run_offline_cargo build --release -j 4
-library="$(run_offline_cargo build --release -p viui --lib --message-format=json-render-diagnostics | python3 -c '
+library="$(run_offline_cargo build --release -j 4 -p viui --lib --message-format=json-render-diagnostics | python3 -c '
 import json, sys
 found = None
 for line in sys.stdin:

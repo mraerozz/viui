@@ -730,6 +730,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "viui-host-vise"
+version = "0.3.0"
+dependencies = [
+ "png",
+ "resvg",
+ "serde_json",
+ "viui-core",
+ "viui-sdk",
+]
+
+[[package]]
 name = "viui-pack-ink-blade"
 version = "0.3.0"
 dependencies = [

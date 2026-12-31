@@ -4,6 +4,7 @@ members = [
     "crates/viui-sdk",
     "crates/viui-core",
     "crates/viui",
+    "crates/viui-host-vise",
     "addons/viui-pack-ink-blade",
     "addons/viui-pack-survival-cross",
     "addons/viui-pack-template",
