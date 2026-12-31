@@ -59,6 +59,7 @@ use pengvin_mod::input::{
 use pengvin_mod::overlay::Overlay;
 use pengvin_mod::{Host, LogLevel, NativeMod, Utf8, declare_mod};
 use viui_sdk::{
+    FocusChangedEvent, TOPIC_FOCUS_CHANGED,
     InputMode, PackDirRegistration, PanelActionEvent, PanelSpec, PluginRegistration,
     TOPIC_PANEL_ACTION, TOPIC_READY, TOPIC_REGISTER_PACK_DIR, TOPIC_REGISTER_PANEL,
     TOPIC_REGISTER_PLUGIN, TOPIC_THEME_CHANGED, TOPIC_STATE_QUERY, TOPIC_STATE_REPLY,
@@ -97,17 +98,55 @@ use weapon_panel::{QuickSelectAction, WeaponPanel, WeaponStyle};
 
 static LIVE_INSTANCE: AtomicUsize = AtomicUsize::new(0);
 
+const MAX_STATE_QUERIES: usize = 64;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct FocusState {
+    cursor_captured: bool,
+    owner: Option<&'static str>,
+}
+
+impl FocusState {
+    fn from_mode(mode: InputMode, surface: Option<&'static str>) -> Self {
+        let cursor_captured = mode != InputMode::HudPassive;
+        Self {
+            cursor_captured,
+            owner: surface.or(cursor_captured.then_some("panel")),
+        }
+    }
+
+    fn payload(self) -> String {
+        viui_sdk::event_payload(&FocusChangedEvent {
+            schema: STATE_SCHEMA_VERSION,
+            cursor_captured: self.cursor_captured,
+            focus_owner: self.owner.map(str::to_owned),
+        }).expect("focus owner is a bounded surface name")
+    }
+}
+
+fn warn_throttled(host: Host, last: &Mutex<Option<Instant>>, message: &str) {
+    let mut previous = last.lock().unwrap_or_else(|e| e.into_inner());
+    if previous.is_some_and(|time| time.elapsed() < Duration::from_secs(5)) {
+        return;
+    }
+    *previous = Some(Instant::now());
+    drop(previous);
+    host.log(LogLevel::Warn, message);
+}
+
 #[derive(Default)]
 struct PluginHostState {
     plugins: Vec<PluginRegistration>,
     panels: Vec<PanelSpec>,
     keep_cursor_visible: bool,
     queries: Vec<StateQueryRequest>,
+    last_focus: Option<FocusState>,
     previous: Option<Arc<ViuiStateSnapshot>>,
     revision: u64,
 }
 
 struct StateBatch {
+    focus: Option<FocusState>,
     state: Arc<ViuiStateSnapshot>,
     revision: u64,
     changed: Vec<String>,
@@ -115,7 +154,13 @@ struct StateBatch {
 }
 
 impl StateBatch {
-    fn publish(self, mut emit: impl FnMut(&str, &str)) {
+    /// Returns true if any state event exceeded the wire limit.
+    fn publish(self, mut emit: impl FnMut(&str, &str)) -> bool {
+        let mut dropped = false;
+        let focus = self.focus.map(FocusState::payload);
+        if self.queries.is_empty() && let Some(payload) = &focus {
+            emit(TOPIC_FOCUS_CHANGED, payload);
+        }
         if !self.changed.is_empty() {
             let event = StateChangedEvent {
                 schema: STATE_SCHEMA_VERSION,
@@ -124,9 +169,14 @@ impl StateBatch {
             };
             if let Some(payload) = viui_sdk::event_payload(&event) {
                 emit(TOPIC_STATE_CHANGED, &payload);
+            } else {
+                dropped = true;
             }
         }
         for request in self.queries {
+            if let Some(payload) = &focus {
+                emit(TOPIC_FOCUS_CHANGED, payload);
+            }
             let event = StateReplyEvent {
                 schema: STATE_SCHEMA_VERSION,
                 client_id: request.client_id,
@@ -136,13 +186,26 @@ impl StateBatch {
             };
             if let Some(payload) = viui_sdk::event_payload(&event) {
                 emit(TOPIC_STATE_REPLY, &payload);
+            } else {
+                dropped = true;
             }
         }
+        dropped
     }
 }
 
 impl PluginHostState {
-    fn collect_events(&mut self, state: ViuiStateSnapshot) -> StateBatch {
+    fn enqueue_query(&mut self, query: StateQueryRequest) -> bool {
+        if self.queries.len() >= MAX_STATE_QUERIES {
+            return false;
+        }
+        self.queries.push(query);
+        true
+    }
+
+    fn collect_events(&mut self, state: ViuiStateSnapshot, focus: FocusState) -> StateBatch {
+        // Each query gets a focus snapshot even when the owner has not changed.
+        let publish_focus = self.last_focus.replace(focus) != Some(focus) || !self.queries.is_empty();
         let mut changed = Vec::new();
         if let Some(old) = &self.previous {
             for (key, differs) in [
@@ -162,10 +225,26 @@ impl PluginHostState {
         let state = Arc::new(state);
         self.previous = Some(Arc::clone(&state));
         StateBatch {
+            focus: publish_focus.then_some(focus),
             state,
             revision: self.revision,
             changed,
             queries: std::mem::take(&mut self.queries),
+        }
+    }
+
+    /// Returns whether the input router needs to reconsider this panel.
+    fn upsert_panel(&mut self, spec: PanelSpec) -> bool {
+        if let Some(existing) = self.panels.iter_mut()
+            .find(|p| p.plugin_id == spec.plugin_id && p.panel_id == spec.panel_id)
+        {
+            let changed = existing.visible != spec.visible || existing.input_mode != spec.input_mode;
+            *existing = spec;
+            changed
+        } else {
+            let visible = spec.visible;
+            self.panels.push(spec);
+            visible
         }
     }
 
@@ -1787,6 +1866,13 @@ impl ViuiMod {
         }
     }
 
+    fn sync_panel_input(&self, rt: &mut RuntimeState) {
+        if self.enabled.load(Ordering::Relaxed) {
+            let mode = self.current_input_mode(rt);
+            rt.input.sync_arbitration(self.host.input(), mode, rt.plugins.keep_cursor_visible);
+        }
+    }
+
     fn current_input_mode(&self, rt: &RuntimeState) -> InputMode {
         if rt.editor.open {
             return InputMode::ModalCursor;
@@ -1834,19 +1920,9 @@ impl ViuiMod {
                 InputMode::HudPassive
             };
         }
-        let mode = if rt.vehicle_panel.open
-            || (rt.radio_panel.open && rt.packs.active_pack().layout.find("radio_panel").is_none_or(|e| e.visible))
-            || rt.weapon_panel.is_visibly_open()
-            || rt.vehicle_menu.as_ref().is_some_and(|m| m.page_hash == vehicle_menu::MAIN_PAGE)
-            || (rt.quick_select.open && rt.luau.wheel_accepted && rt.luau.wheel_fx().free_cursor)
-        {
+        let mode = if Self::quick_owner(rt).is_some() {
             InputMode::HoldWheel
-        } else if !pause_yielding_focus(&rt.pending_pause)
-            && ((rt.pause_dashboard.force_preview && !self.hooks.is_any_pause_menu_open())
-                || (rt.pause_dashboard.replace_stock
-                    && rt.pause_dashboard.enabled
-                    && self.hooks.is_pause_root_active()))
-        {
+        } else if self.pause_interactive(rt) {
             InputMode::ModalCursor
         } else {
             InputMode::HudPassive
@@ -1854,7 +1930,57 @@ impl ViuiMod {
         rt.plugins.input_mode(mode)
     }
 
-    fn publish_state(&self, mut rt: std::sync::MutexGuard<'_, RuntimeState>) {
+    fn quick_owner(rt: &RuntimeState) -> Option<&'static str> {
+        if rt.weapon_panel.is_visibly_open()
+            || (rt.quick_select.open && rt.luau.wheel_accepted && rt.luau.wheel_fx().free_cursor)
+        {
+            Some("wheel")
+        } else if rt.radio_panel.open
+            && rt.packs.active_pack().layout.find("radio_panel").is_none_or(|e| e.visible)
+        {
+            Some("radio")
+        } else if rt.vehicle_panel.open
+            || rt.vehicle_menu.as_ref().is_some_and(|m| m.page_hash == vehicle_menu::MAIN_PAGE)
+        {
+            Some("vehicle")
+        } else {
+            None
+        }
+    }
+
+    fn pause_interactive(&self, rt: &RuntimeState) -> bool {
+        !pause_yielding_focus(&rt.pending_pause)
+            && ((rt.pause_dashboard.force_preview && !self.hooks.is_any_pause_menu_open())
+                || (rt.pause_dashboard.replace_stock
+                    && rt.pause_dashboard.enabled
+                    && self.hooks.is_pause_root_active()))
+    }
+
+    fn focus_state(&self, rt: &RuntimeState, mode: InputMode) -> FocusState {
+        if !self.enabled.load(Ordering::Relaxed) || !self.host.input().window_focused() {
+            return FocusState::default();
+        }
+        let owner = if self.hooks.is_alert_active() {
+            Some("alert")
+        } else if self.hooks.is_saveload_page_active() && !self.hooks.saveload_covered() {
+            Some("saveload")
+        } else if self.hooks.is_photo_page_active() {
+            Some("photo")
+        } else if self.hooks.is_help_page_active() {
+            Some("help")
+        } else if self.hooks.is_settings_open() {
+            Some(if self.hooks.settings_is_pengvin() { "pengvin" } else { "settings" })
+        } else if self.hooks.is_game_interactive() || self.pause_interactive(rt) {
+            Some("pause")
+        } else if rt.editor.open {
+            Some("editor")
+        } else {
+            Self::quick_owner(rt)
+        };
+        FocusState::from_mode(mode, owner)
+    }
+
+    fn publish_state(&self, mut rt: std::sync::MutexGuard<'_, RuntimeState>, mode: InputMode) {
         let pack = rt.packs.active_pack();
         let state = ViuiStateSnapshot {
             enabled: self.enabled.load(Ordering::Relaxed),
@@ -1862,10 +1988,14 @@ impl ViuiMod {
             hud: rt.modular_hud.mode.snapshot(&rt.game_state.hud),
             layout: pack.layout.state_snapshots(),
         };
-        let batch = rt.plugins.collect_events(state);
+        let focus = self.focus_state(&rt, mode);
+        let batch = rt.plugins.collect_events(state, focus);
         // Delivery is synchronous. Callbacks may immediately query or remove panels.
         drop(rt);
-        batch.publish(|topic, payload| self.emit_plugin_event(topic, payload));
+        if batch.publish(|topic, payload| self.emit_plugin_event(topic, payload)) {
+            static LAST_DROP: Mutex<Option<Instant>> = Mutex::new(None);
+            warn_throttled(self.host, &LAST_DROP, "viui: dropped state payload exceeding 32 KiB");
+        }
     }
 
     fn sync_hooks(&self, rt: &mut RuntimeState) -> Option<String> {
@@ -2390,7 +2520,13 @@ impl NativeMod for ViuiMod {
             .on_trigger(on_action_weapon, user);
 
         // Subscribe to viui-sdk plugin registration bus and announce host readiness.
-        if !init_plugin_bus(host.events(), user, &self.sub_handles) {
+        if !init_plugin_bus(host.events(), user, &self.sub_handles, || {
+            // Ready listeners may have registered interactive panels synchronously.
+            let mut rt = self.rt.lock().unwrap_or_else(|e| e.into_inner());
+            let focus = self.focus_state(&rt, self.current_input_mode(&rt));
+            rt.plugins.last_focus = Some(focus);
+            focus
+        }) {
             host.log(LogLevel::Warn, "viui: plugin bus initialization failed");
         }
 
@@ -2460,7 +2596,7 @@ impl NativeMod for ViuiMod {
             rt.game_state.unfreeze_radio_on_shutdown(self.host.natives());
             rt.input.release_all(self.host.input());
             rt.plugins.keep_cursor_visible = false;
-            self.publish_state(rt);
+            self.publish_state(rt, InputMode::HudPassive);
             return;
         }
 
@@ -3110,7 +3246,7 @@ impl NativeMod for ViuiMod {
         rt.input
             .sync_arbitration(self.host.input(), mode, any_passive_ui);
         // Host listeners can synchronously re-enter the mod.
-        self.publish_state(rt);
+        self.publish_state(rt, mode);
         if let Some(payload) = theme_event {
             self.emit_plugin_event(TOPIC_THEME_CHANGED, &payload);
         }
@@ -5271,18 +5407,26 @@ unsafe extern "C" fn on_action_weapon(user: usize, _id: ActionId) {
     unsafe { with_mod(user, ViuiMod::toggle_weapon_panel) };
 }
 
+unsafe fn registration<T: serde::de::DeserializeOwned>(
+    payload: Utf8, valid: fn(&T) -> bool,
+) -> Option<T> {
+    let text = unsafe { payload.text(MAX_EVENT_PAYLOAD_BYTES) }?;
+    serde_json::from_str(text).ok().filter(valid)
+}
+
 unsafe extern "C" fn on_evt_register_plugin(user: usize, _name: Utf8, payload: Utf8) {
     unsafe {
         with_mod(user, |m| {
-            let Some(text) = payload.text(65_536) else {
-                return;
-            };
-            let Ok(reg) = serde_json::from_str::<PluginRegistration>(text) else {
+            let Some(reg) = registration(payload, PluginRegistration::is_valid) else {
                 return;
             };
             if let Ok(mut rt) = m.rt.lock() {
-                if let Some(dir) = &reg.packs_dir {
-                    let _ = rt.packs.add_search_dir(PathBuf::from(dir));
+                if let Some(dir) = &reg.packs_dir
+                    && !dir.trim().is_empty()
+                    && rt.packs.add_search_dir(PathBuf::from(dir))
+                {
+                    rt.pending_pack_sync = true;
+                    rt.pending_theme_broadcast = true;
                 }
                 if !rt.plugins.plugins.iter().any(|p| p.id == reg.id) {
                     m.host.log(
@@ -5299,10 +5443,7 @@ unsafe extern "C" fn on_evt_register_plugin(user: usize, _name: Utf8, payload: U
 unsafe extern "C" fn on_evt_register_pack_dir(user: usize, _name: Utf8, payload: Utf8) {
     unsafe {
         with_mod(user, |m| {
-            let Some(text) = payload.text(65_536) else {
-                return;
-            };
-            let Ok(reg) = serde_json::from_str::<PackDirRegistration>(text) else {
+            let Some(reg) = registration(payload, PackDirRegistration::is_valid) else {
                 return;
             };
             if let Ok(mut rt) = m.rt.lock()
@@ -5319,7 +5460,9 @@ unsafe extern "C" fn on_evt_register_pack_dir(user: usize, _name: Utf8, payload:
     }
 }
 
-fn init_plugin_bus(events: Events, user: usize, handles: &Mutex<Vec<u64>>) -> bool {
+fn init_plugin_bus(
+    events: Events, user: usize, handles: &Mutex<Vec<u64>>, initial_focus: impl FnOnce() -> FocusState,
+) -> bool {
     let topics: [(&str, EventFn); 5] = [
         (TOPIC_REGISTER_PLUGIN, on_evt_register_plugin),
         (TOPIC_REGISTER_PACK_DIR, on_evt_register_pack_dir),
@@ -5340,7 +5483,8 @@ fn init_plugin_bus(events: Events, user: usize, handles: &Mutex<Vec<u64>>) -> bo
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": viui_sdk::VIUI_PROTOCOL_VERSION,
     });
-    events.emit(TOPIC_READY, &ready.to_string(), EVENT_EXCLUDE_SELF)
+    let ready_sent = events.emit(TOPIC_READY, &ready.to_string(), EVENT_EXCLUDE_SELF);
+    events.emit(TOPIC_FOCUS_CHANGED, &initial_focus().payload(), EVENT_EXCLUDE_SELF) && ready_sent
 }
 
 unsafe extern "C" fn on_evt_state_query(user: usize, _name: Utf8, payload: Utf8) {
@@ -5351,7 +5495,11 @@ unsafe extern "C" fn on_evt_state_query(user: usize, _name: Utf8, payload: Utf8)
                 .and_then(StateQueryRequest::parse)
                 && let Ok(mut rt) = m.rt.lock()
             {
-                rt.plugins.queries.push(query);
+                if !rt.plugins.enqueue_query(query) {
+                    drop(rt);
+                    static LAST_OVERFLOW: Mutex<Option<Instant>> = Mutex::new(None);
+                    warn_throttled(m.host, &LAST_OVERFLOW, "viui: state query limit reached (64 per frame)");
+                }
             }
         });
     }
@@ -5365,11 +5513,8 @@ unsafe extern "C" fn on_evt_unregister_panel(user: usize, _name: Utf8, payload: 
                 .and_then(UnregisterPanelRequest::parse)
                 && let Ok(mut rt) = m.rt.lock()
                 && rt.plugins.unregister(&request)
-                && m.enabled.load(Ordering::Relaxed)
             {
-                let mode = m.current_input_mode(&rt);
-                let keep_cursor = rt.plugins.keep_cursor_visible;
-                rt.input.sync_arbitration(m.host.input(), mode, keep_cursor);
+                m.sync_panel_input(&mut rt);
             }
         });
     }
@@ -5378,22 +5523,12 @@ unsafe extern "C" fn on_evt_unregister_panel(user: usize, _name: Utf8, payload: 
 unsafe extern "C" fn on_evt_register_panel(user: usize, _name: Utf8, payload: Utf8) {
     unsafe {
         with_mod(user, |m| {
-            let Some(text) = payload.text(65_536) else {
-                return;
-            };
-            let Ok(spec) = serde_json::from_str::<PanelSpec>(text) else {
+            let Some(spec) = registration(payload, PanelSpec::is_valid) else {
                 return;
             };
             if let Ok(mut rt) = m.rt.lock() {
-                if let Some(existing) = rt
-                    .plugins
-                    .panels
-                    .iter_mut()
-                    .find(|p| p.plugin_id == spec.plugin_id && p.panel_id == spec.panel_id)
-                {
-                    *existing = spec;
-                } else {
-                    rt.plugins.panels.push(spec);
+                if rt.plugins.upsert_panel(spec) {
+                    m.sync_panel_input(&mut rt);
                 }
             }
         });
@@ -7185,6 +7320,107 @@ mod tests {
     }
 
     #[test]
+    fn focus_transitions_coalesce_independently_of_state_revision() {
+        use InputMode::{HoldWheel, HudPassive, ModalCursor};
+        let mut host = PluginHostState::default();
+        for (mode, surface, captured, owner) in [
+            (HudPassive, None, false, None),
+            (ModalCursor, None, true, Some("panel")),
+            (HoldWheel, Some("alert"), true, Some("alert")),
+            (HudPassive, Some("alert"), false, Some("alert")),
+            (HudPassive, None, false, None),
+        ] {
+            let focus = FocusState::from_mode(mode, surface);
+            let mut events = Vec::new();
+            for _ in 0..2 {
+                host.collect_events(sample_state(), focus).publish(|topic, raw| {
+                    assert_eq!(topic, TOPIC_FOCUS_CHANGED);
+                    events.push(serde_json::from_str::<FocusChangedEvent>(raw).unwrap());
+                });
+            }
+            assert_eq!(events, [FocusChangedEvent {
+                schema: STATE_SCHEMA_VERSION,
+                cursor_captured: captured,
+                focus_owner: owner.map(str::to_owned),
+            }]);
+            assert_eq!(host.revision, 0);
+        }
+    }
+
+    fn query(id: usize) -> StateQueryRequest {
+        StateQueryRequest {
+            schema: STATE_SCHEMA_VERSION,
+            client_id: "test".into(),
+            request_id: id.to_string(),
+        }
+    }
+
+    #[test]
+    fn query_limit_resets_on_drain_and_each_reply_refreshes_focus() {
+        let mut host = PluginHostState::default();
+        let focus = FocusState::from_mode(InputMode::ModalCursor, Some("editor"));
+        host.last_focus = Some(focus);
+        for id in 0..70 {
+            assert_eq!(host.enqueue_query(query(id)), id < 64);
+        }
+        let batch = host.collect_events(sample_state(), focus);
+        assert!(host.enqueue_query(query(70)));
+        let (mut refreshes, mut replies) = (0, 0);
+        assert!(!batch.publish(|topic, raw| match topic {
+            TOPIC_FOCUS_CHANGED => {
+                assert_eq!(raw, focus.payload());
+                refreshes += 1;
+            }
+            TOPIC_STATE_REPLY => {
+                let reply: StateReplyEvent = serde_json::from_str(raw).unwrap();
+                assert_eq!(reply.request_id, replies.to_string());
+                replies += 1;
+            }
+            _ => panic!("unexpected topic {topic}"),
+        }));
+        assert_eq!((refreshes, replies), (64, 64));
+    }
+
+    #[test]
+    fn oversized_state_reply_reports_drop_without_losing_focus() {
+        let mut host = PluginHostState::default();
+        let mut state = sample_state();
+        state.theme.pack_name = "x".repeat(MAX_EVENT_PAYLOAD_BYTES);
+        assert!(host.enqueue_query(query(1)));
+        let mut topics = Vec::new();
+        assert!(host.collect_events(state, FocusState::default()).publish(|topic, _| {
+            topics.push(topic.to_owned());
+        }));
+        assert_eq!(topics, [TOPIC_FOCUS_CHANGED]);
+    }
+
+    #[test]
+    fn registrations_reject_invalid_fields_and_oversized_valid_json() {
+        fn check<T: serde::de::DeserializeOwned>(
+            valid: fn(&T) -> bool, mut value: serde_json::Value, field: &str,
+        ) {
+            let accepts = |raw: &str| unsafe { registration(Utf8::new(raw), valid).is_some() };
+            let mut raw = value.to_string();
+            raw.push_str(&" ".repeat(MAX_EVENT_PAYLOAD_BYTES - raw.len()));
+            assert!(accepts(&raw));
+            raw.push(' ');
+            assert!(!accepts(&raw));
+            value[field] = " ".into();
+            assert!(!accepts(&value.to_string()));
+        }
+        check(PluginRegistration::is_valid, serde_json::json!({
+            "protocol": viui_sdk::VIUI_PROTOCOL_VERSION, "id": "test", "name": "Test", "version": "1"
+        }), "id");
+        check(PackDirRegistration::is_valid, serde_json::json!({
+            "plugin_id": "test", "dir": "packs"
+        }), "dir");
+        check(PanelSpec::is_valid, serde_json::json!({
+            "plugin_id": "test", "panel_id": "quick", "visible": true,
+            "title": "Quick", "input_mode": "modal_cursor", "buttons": []
+        }), "panel_id");
+    }
+
+    #[test]
     fn disabled_host_replies_once_per_query_and_coalesces_revisions() {
         let mut host = PluginHostState::default();
         let mut state = sample_state();
@@ -7196,7 +7432,11 @@ mod tests {
             });
         }
         let mut ids = Vec::new();
-        host.collect_events(state.clone()).publish(|topic, raw| {
+        host.collect_events(state.clone(), FocusState::default()).publish(|topic, raw| {
+            if topic == TOPIC_FOCUS_CHANGED {
+                assert_eq!(raw, FocusState::default().payload());
+                return;
+            }
             assert_eq!(topic, TOPIC_STATE_REPLY);
             let reply: StateReplyEvent = serde_json::from_str(raw).unwrap();
             assert_eq!(reply.schema, STATE_SCHEMA_VERSION);
@@ -7206,7 +7446,7 @@ mod tests {
             ids.push(reply.request_id);
         });
         assert_eq!(ids, ["one", "two"]);
-        host.collect_events(state.clone())
+        host.collect_events(state.clone(), FocusState::default())
             .publish(|_, _| panic!("unchanged"));
         state.enabled = true;
         state.theme.corner_radius += 1.0;
@@ -7215,20 +7455,43 @@ mod tests {
         state.layout[1].scale += 0.1;
         let mut changes = Vec::new();
         for revision in 1..=2 {
-            host.collect_events(state.clone()).publish(|topic, raw| {
+            host.collect_events(state.clone(), FocusState::default()).publish(|topic, raw| {
                 assert_eq!(topic, TOPIC_STATE_CHANGED);
                 let event: StateChangedEvent = serde_json::from_str(raw).unwrap();
                 assert_eq!(event.schema, STATE_SCHEMA_VERSION);
                 assert_eq!(event.revision, revision);
                 changes.push(event.changed);
             });
-            host.collect_events(state.clone())
+            host.collect_events(state.clone(), FocusState::default())
                 .publish(|_, _| panic!("unchanged"));
             state.hud.show_armor = true;
         }
         assert_eq!(changes.len(), 2);
         assert_eq!(changes[0], ["enabled", "theme", "hud", "layout"]);
         assert_eq!(changes[1], ["hud"]);
+    }
+
+    #[test]
+    fn panel_upserts_refresh_arbitration_on_visibility_and_mode_changes() {
+        let mut host = PluginHostState::default();
+        let mut panel = PanelSpec {
+            plugin_id: "sample".into(),
+            panel_id: "main".into(),
+            title: "Test".into(),
+            input_mode: InputMode::HoldWheel,
+            visible: true,
+            buttons: vec![],
+        };
+        assert!(host.upsert_panel(panel.clone()));
+        panel.title = "Updated".into();
+        assert!(!host.upsert_panel(panel.clone()));
+        assert_eq!(host.panels[0].title, "Updated");
+        panel.input_mode = InputMode::ModalCursor;
+        assert!(host.upsert_panel(panel.clone()));
+        assert_eq!(host.input_mode(InputMode::HudPassive), InputMode::ModalCursor);
+        panel.visible = false;
+        assert!(host.upsert_panel(panel));
+        assert_eq!(host.input_mode(InputMode::HudPassive), InputMode::HudPassive);
     }
 
     #[test]
@@ -7290,7 +7553,7 @@ mod tests {
             emit,
         });
         let handles = Mutex::new(Vec::new());
-        assert!(init_plugin_bus(events, 0, &handles));
+        assert!(init_plugin_bus(events, 0, &handles, FocusState::default));
         assert_eq!(handles.into_inner().unwrap(), [1, 2, 3, 4, 5]);
         assert_eq!(
             topics,
@@ -7300,7 +7563,8 @@ mod tests {
                 TOPIC_REGISTER_PANEL,
                 TOPIC_STATE_QUERY,
                 TOPIC_UNREGISTER_PANEL,
-                TOPIC_READY
+                TOPIC_READY,
+                TOPIC_FOCUS_CHANGED
             ]
         );
     }

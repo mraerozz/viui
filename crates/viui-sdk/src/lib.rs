@@ -1,6 +1,6 @@
 //! Cross-mod plugin SDK and event-bus bridge for the `VIUI` host mod (`libviui.so`).
 //!
-//! Mirrors `vise-bridge`'s event-bus pattern over PengVIn's `host.events()` bus so native `.so`
+//! Uses PengVIn's `host.events()` bus so native `.so`
 //! plugins can register panels, declarative pack directories, theme tokens, and action handlers
 //! regardless of mod load order (declaring `requires = ["viui"]` in `mod.toml`).
 
@@ -50,11 +50,23 @@ pub struct PluginRegistration {
     pub packs_dir: Option<String>,
 }
 
+impl PluginRegistration {
+    pub fn is_valid(&self) -> bool {
+        self.protocol == VIUI_PROTOCOL_VERSION && valid_identifier(&self.id)
+    }
+}
+
 /// Optional standalone pack directory registration payload.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackDirRegistration {
     pub plugin_id: String,
     pub dir: String,
+}
+
+impl PackDirRegistration {
+    pub fn is_valid(&self) -> bool {
+        valid_identifier(&self.plugin_id) && !self.dir.trim().is_empty()
+    }
 }
 
 /// Declarative widget item inside a plugin-provided quick panel.
@@ -75,6 +87,12 @@ pub struct PanelSpec {
     pub input_mode: InputMode,
     pub visible: bool,
     pub buttons: Vec<PanelButtonSpec>,
+}
+
+impl PanelSpec {
+    pub fn is_valid(&self) -> bool {
+        valid_identifier(&self.plugin_id) && valid_identifier(&self.panel_id)
+    }
 }
 
 /// Payload emitted by VIUI on `viui:panel_action` when the player activates a plugin button.
@@ -101,7 +119,17 @@ pub const MAX_EVENT_PAYLOAD_BYTES: usize = 32_768;
 pub const TOPIC_STATE_QUERY: &str = "viui:state_query";
 pub const TOPIC_STATE_REPLY: &str = "viui:state_reply";
 pub const TOPIC_STATE_CHANGED: &str = "viui:state_changed";
+/// Broadcast at startup, on focus transitions and alongside state replies.
+pub const TOPIC_FOCUS_CHANGED: &str = "viui:focus_changed";
 pub const TOPIC_UNREGISTER_PANEL: &str = "viui:unregister_panel";
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusChangedEvent {
+    pub schema: u32,
+    /// Exclusive mouse capture. A passive surface may show the cursor without capturing it.
+    pub cursor_captured: bool,
+    pub focus_owner: Option<String>,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StateQueryRequest {
@@ -211,7 +239,9 @@ struct ClientInner {
 
 impl ClientInner {
     fn emit_registration(&self) {
-        if let Ok(payload) = serde_json::to_string(&self.reg) {
+        if self.reg.is_valid()
+            && let Some(payload) = event_payload(&self.reg)
+        {
             let _ = self
                 .events
                 .emit(TOPIC_REGISTER_PLUGIN, &payload, EVENT_EXCLUDE_SELF);
@@ -221,7 +251,9 @@ impl ClientInner {
                 plugin_id: self.reg.id.clone(),
                 dir: dir.clone(),
             };
-            if let Ok(payload) = serde_json::to_string(&pack_reg) {
+            if pack_reg.is_valid()
+                && let Some(payload) = event_payload(&pack_reg)
+            {
                 let _ = self
                     .events
                     .emit(TOPIC_REGISTER_PACK_DIR, &payload, EVENT_EXCLUDE_SELF);
@@ -274,7 +306,7 @@ impl ViuiClient {
 
     /// Pushes or updates a declarative panel owned by this plugin.
     pub fn upsert_panel(&self, panel: &PanelSpec) -> bool {
-        let Ok(payload) = serde_json::to_string(panel) else {
+        let Some(payload) = event_payload(panel).filter(|_| panel.is_valid()) else {
             return false;
         };
         self.inner
@@ -345,6 +377,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn focus_round_trips_with_and_without_owner() {
+        for owner in [Some("settings"), None] {
+            let event = FocusChangedEvent {
+                schema: STATE_SCHEMA_VERSION,
+                cursor_captured: owner.is_some(),
+                focus_owner: owner.map(String::from),
+            };
+            let raw = event_payload(&event).unwrap();
+            assert_eq!(
+                serde_json::from_str::<FocusChangedEvent>(&raw).unwrap(),
+                event
+            );
+        }
+    }
+
+    #[test]
+    fn registrations_validate_protocol_identifiers_and_directory() {
+        let mut plugin = PluginRegistration {
+            protocol: VIUI_PROTOCOL_VERSION,
+            id: "sample".into(),
+            name: "Sample".into(),
+            version: "1".into(),
+            packs_dir: None,
+        };
+        assert!(plugin.is_valid());
+        plugin.protocol += 1;
+        assert!(!plugin.is_valid());
+        plugin.protocol = VIUI_PROTOCOL_VERSION;
+        plugin.id.clear();
+        assert!(!plugin.is_valid());
+        let mut pack = PackDirRegistration {
+            plugin_id: "sample".into(),
+            dir: "packs".into(),
+        };
+        assert!(pack.is_valid());
+        pack.dir = "  ".into();
+        assert!(!pack.is_valid());
+        pack.dir = "packs".into();
+        pack.plugin_id = "x".repeat(129);
+        assert!(!pack.is_valid());
+    }
+
+    #[test]
+    fn event_limit_includes_json_quotes_and_utf8_bytes() {
+        let mut value = "é".repeat((MAX_EVENT_PAYLOAD_BYTES - 2) / 2);
+        assert_eq!(
+            event_payload(&value).unwrap().len(),
+            MAX_EVENT_PAYLOAD_BYTES
+        );
+        value.push('x');
+        assert!(event_payload(&value).is_none());
+    }
+
+    #[test]
     fn request_validation_checks_wire_size_before_decoding() {
         let q = StateQueryRequest {
             schema: STATE_SCHEMA_VERSION,
@@ -394,5 +480,20 @@ mod tests {
         let raw = serde_json::to_string(&spec).expect("serialize");
         let back: PanelSpec = serde_json::from_str(&raw).expect("deserialize");
         assert_eq!(back, spec);
+        assert!(spec.is_valid());
+        assert!(
+            !PanelSpec {
+                plugin_id: " ".into(),
+                ..spec.clone()
+            }
+            .is_valid()
+        );
+        assert!(
+            !PanelSpec {
+                panel_id: "bad\n".into(),
+                ..spec
+            }
+            .is_valid()
+        );
     }
 }
