@@ -7,20 +7,13 @@ authors.workspace = true
 description = "Pack-driven UI framework host mod for PengVIn."
 
 [lib]
+path = "src/pengvin/lib.rs"
 name = "viui"
 crate-type = ["cdylib"]
 
 [dependencies]
-ab_glyph = "0.2"
-mlua = { version = "0.10", features = ["luau", "vendored", "send"] }
 pengvin-mod = { path = "../../vendor/pengvin-mod" }
-png = "0.18"
-resvg = { version = "0.49", default-features = false }
-roxmltree = "0.21"
-serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
-toml = "1.2"
-viui-sdk = { path = "../viui-sdk" }
+viui-core = { path = "../viui-core" }
 
 [lints]
 workspace = true

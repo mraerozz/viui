@@ -710,9 +710,16 @@ dependencies = [
 name = "viui"
 version = "0.3.0"
 dependencies = [
+ "pengvin-mod",
+ "viui-core",
+]
+
+[[package]]
+name = "viui-core"
+version = "0.3.0"
+dependencies = [
  "ab_glyph",
  "mlua",
- "pengvin-mod",
  "png",
  "resvg",
  "roxmltree",

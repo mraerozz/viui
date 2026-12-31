@@ -21,13 +21,67 @@ python3 scripts/check_native_abis.py
 
 echo "[preflight 3/5] Current git status & diff summary..."
 git status --short
-git diff --stat
+git diff HEAD -M --stat
 
 echo "[preflight 4/5] Running throttled offline tests & release build (RUSTFLAGS=-D warnings)..."
 REMAP_RUSTFLAGS="-D warnings --remap-path-prefix=${HOME}=/build --remap-path-prefix=${REPO_ROOT}=/src"
 REMAP_CFLAGS="-ffile-prefix-map=${HOME}=/build -ffile-prefix-map=${REPO_ROOT}=/src"
-RUSTFLAGS="${REMAP_RUSTFLAGS}" CFLAGS="${REMAP_CFLAGS}" CXXFLAGS="${REMAP_CFLAGS}" nice -n 19 ionice -c 3 cargo test --offline --locked -j 4
-RUSTFLAGS="${REMAP_RUSTFLAGS}" CFLAGS="${REMAP_CFLAGS}" CXXFLAGS="${REMAP_CFLAGS}" nice -n 19 ionice -c 3 cargo build --release --offline --locked -j 4
+export RUSTFLAGS="${REMAP_RUSTFLAGS}" CFLAGS="${REMAP_CFLAGS}" CXXFLAGS="${REMAP_CFLAGS}"
+run_offline_cargo() {
+  nice -n 19 ionice -c 3 cargo "$@" --offline --locked
+}
+
+run_offline_cargo test -j 4
+run_offline_cargo test -j 4 -p viui-sdk --no-default-features
+run_offline_cargo test -j 4 -p viui-core
+
+check_portable_tree() {
+  local tree
+  tree="$(run_offline_cargo tree "$@")"
+  if [[ "$tree" == *pengvin-mod* ]]; then
+    echo "ERROR: unexpected host dependency in $*" >&2
+    exit 1
+  fi
+  echo "Portable dependency check passed for $*"
+}
+check_portable_tree -p viui-sdk --no-default-features
+check_portable_tree -p viui-core
+python3 - <<'PYTHON'
+from pathlib import Path
+
+for source in Path("crates/viui-core/src").rglob("*.rs"):
+    if "pengvin_mod" in source.read_text(encoding="utf-8"):
+        raise SystemExit(f"ERROR: direct host reference in {source}")
+PYTHON
+
+run_offline_cargo build --release -j 4
+library="$(run_offline_cargo build --release -p viui --lib --message-format=json-render-diagnostics | python3 -c '
+import json, sys
+found = None
+for line in sys.stdin:
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "viui":
+        for fn in msg.get("filenames", []):
+            if fn.endswith("libviui.so"):
+                found = fn
+if not found:
+    sys.exit("ERROR: could not resolve libviui.so from Cargo artifact output")
+print(found)
+')"
+if [[ ! -f "$library" ]]; then
+  echo "ERROR: missing $library" >&2
+  exit 1
+fi
+exports="$(nm -D --defined-only "$library" | awk '{print $NF}')"
+if [[ "$exports" != pengvin_mod_entry ]]; then
+  echo "ERROR: unexpected exports in $library: $exports" >&2
+  exit 1
+fi
+echo "Verified sole export: $exports"
+run_offline_cargo check --workspace -j 4
 
 echo "[preflight 5/5] Writing .git/viui-preflight.stamp..."
 python3 - <<'PY'
@@ -40,8 +94,9 @@ head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root)
 h.update(b"HEAD\0")
 h.update(head)
 
+paths = ["crates", "Cargo.toml", "Cargo.lock", "mod.toml"]
 diff = subprocess.check_output(
-    ["git", "diff", "HEAD", "--", "crates", "Cargo.toml", "Cargo.lock", "mod.toml"],
+    ["git", "diff", "HEAD", "--", *paths],
     cwd=root,
 )
 h.update(b"\0DIFF\0")

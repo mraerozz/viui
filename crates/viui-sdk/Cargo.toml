@@ -6,8 +6,12 @@ license.workspace = true
 authors.workspace = true
 description = "Cross-mod plugin SDK and event-bus bridge for the VIUI host mod."
 
+[features]
+default = ["pengvin"]
+pengvin = ["dep:pengvin-mod"]
+
 [dependencies]
-pengvin-mod = { path = "../../vendor/pengvin-mod" }
+pengvin-mod = { path = "../../vendor/pengvin-mod", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static native catalog & ABI annotation checker for VIUI.
 
-Check 1: Every `const H_*: u64 = 0x...;` hash in `crates/viui/src/*.rs` must exist in
+Check 1: Every `const H_*: u64 = 0x...;` hash in `crates/*/src/**/*.rs` must exist in
 pengvin-local's `native_catalog.rs` (unless annotated with `// catalog-skip:`).
 
 Check 2: Every newly added/modified line in `git diff` (staged + unstaged) or untracked
@@ -20,9 +20,15 @@ import subprocess
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
+CATALOG_REL = pathlib.Path("pengvin-local/crates/pengvin-runtime/src/native_catalog.rs")
+# A linked worktree may not live next to the reference checkout.
 CATALOG_PATH = pathlib.Path(
     os.environ.get("VIUI_NATIVE_CATALOG")
-    or REPO_ROOT.parent / "pengvin-local/crates/pengvin-runtime/src/native_catalog.rs"
+    or next(
+        (base / CATALOG_REL for base in (REPO_ROOT.parent, pathlib.Path.home() / "Repos")
+         if (base / CATALOG_REL).is_file()),
+        REPO_ROOT.parent / CATALOG_REL,
+    )
 )
 IMAGE_BASE = 0x140000000
 
@@ -54,8 +60,8 @@ def check_catalog(catalog: dict[int, tuple[str, int]]) -> list[str]:
     if not catalog:
         return []
     errors: list[str] = []
-    src_dir = REPO_ROOT / "crates" / "viui" / "src"
-    for path in sorted(src_dir.glob("*.rs")):
+    src_dir = REPO_ROOT / "crates"
+    for path in sorted(src_dir.glob("*/src/**/*.rs")):
         lines = path.read_text(encoding="utf-8").splitlines()
         for idx, line in enumerate(lines):
             m = CONST_H_RE.search(line)
@@ -78,11 +84,11 @@ def git_changed_lines() -> dict[pathlib.Path, set[int]]:
     """Return mapping of repo-relative file -> set of 1-indexed added/modified line numbers."""
     changed: dict[pathlib.Path, set[int]] = {}
     proc = subprocess.run(
-        ["git", "diff", "HEAD", "-U0", "--", "crates/"],
+        ["git", "diff", "HEAD", "-M", "-U0", "--", "crates/"],
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
-        check=False,
+        check=True,
     )
     cur_file: pathlib.Path | None = None
     cur_line = 0
@@ -103,7 +109,7 @@ def git_changed_lines() -> dict[pathlib.Path, set[int]]:
         cwd=REPO_ROOT,
         text=True,
         capture_output=True,
-        check=False,
+        check=True,
     )
     for rel_str in untracked.stdout.splitlines():
         rel = pathlib.Path(rel_str)
@@ -141,7 +147,7 @@ def print_objdump_summary(name: str, val: int, cat_name: str, rva: int) -> None:
         ],
         text=True,
         capture_output=True,
-        check=False,
+        check=True,
     )
     print(f"  audit {name} -> {cat_name} ({val:#018x} @ RVA {rva:#x}):")
     for line in proc.stdout.splitlines():
