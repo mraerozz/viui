@@ -26,6 +26,7 @@ mod fwui_hooks;
 mod help_markup;
 mod hud_widgets;
 mod input;
+mod keypad_input;
 mod keypad_trace;
 mod layout;
 mod luau_runtime;
@@ -514,6 +515,11 @@ impl Request<WheelActivation> {
 
 // Console-only hold diagnostics. Explicit edges bypass the single-tap release queue.
 fn diagnostic_hold(name: &str) -> Option<(u8, bool)> {
+    if let Some((key, edge @ ("down" | "up"))) = name.rsplit_once('_')
+        && let Some(vk) = keypad_input::diagnostic_vk(key)
+    {
+        return Some((vk, edge == "down"));
+    }
     let vk = match name {
         "tab_down" | "tab_up" => VK_TAB,
         "w_down" | "w_up" => 0x57,
@@ -524,7 +530,6 @@ fn diagnostic_hold(name: &str) -> Option<(u8, bool)> {
         "x_down" | "x_up" => 0x58,
         "esc_down" | "esc_up" => VK_ESCAPE,
         "enter_down" | "enter_up" => VK_RETURN,
-        "backspace_down" | "backspace_up" => VK_BACK,
         "e_down" | "e_up" => VK_E,
         "up_down" | "up_up" => VK_UP,
         "down_down" | "down_up" => VK_DOWN,
@@ -806,6 +811,7 @@ impl PackPrewarmer {
 }
 
 struct RuntimeState {
+    keypad: keypad_input::KeypadInput,
     pending_keys: PendingKeys,
     prewarm: PackPrewarmer,
     packs: PackManager,
@@ -1873,6 +1879,31 @@ impl ViuiMod {
         }
     }
 
+    // The host filters console keys before mod dispatch. Also exclude passive
+    // pages that handle keyboard input without claiming a modal cursor.
+    fn keypad_free(&self, rt: &RuntimeState) -> bool {
+        self.enabled.load(Ordering::Relaxed)
+            && rt.settings_input.owner.is_none()
+            && !rt.editor.open && !rt.alert.active && !self.hooks.is_alert_active()
+            && !self.hooks.is_any_pause_menu_open() && !self.hooks.is_map_open()
+            && !rt.pause_dashboard.force_preview && !transitions::curtain_active()
+            && !rt.quick_select.open && rt.vehicle_menu.is_none()
+            && !rt.weapon_panel.open && !rt.radio_panel.open && !rt.vehicle_panel.open
+            && rt.input.keypad_available(
+                self.host.input().window_focused(),
+                self.host.input_ext().focus_held(),
+                rt.plugins.input_mode(InputMode::HudPassive),
+            )
+    }
+
+    fn keypad_key(&self, rt: &mut RuntimeState, vk: u8, down: bool, repeats: u16, diagnostic: bool) -> bool {
+        if !keypad_input::mapped(vk) {
+            return false;
+        }
+        let free = self.keypad_free(rt);
+        rt.keypad.key(vk, down, repeats, free, diagnostic)
+    }
+
     fn current_input_mode(&self, rt: &RuntimeState) -> InputMode {
         if rt.editor.open {
             return InputMode::ModalCursor;
@@ -2159,6 +2190,7 @@ impl NativeMod for ViuiMod {
             pad_back_held: AtomicUsize::new(0),
             hooks,
             rt: Mutex::new(RuntimeState {
+                keypad: keypad_input::KeypadInput::default(),
                 pending_keys: PendingKeys::default(),
                 prewarm: PackPrewarmer::default(),
                 packs,
@@ -2561,6 +2593,7 @@ impl NativeMod for ViuiMod {
         }
         self.release_input(&mut rt);
         if !enabled {
+            rt.keypad.tick(self.host, false);
             rt.interrupt_settings(self.host);
             rt.custom_settings.end_session();
             rt.custom_pengvin.end_session();
@@ -3245,6 +3278,8 @@ impl NativeMod for ViuiMod {
         let mode = self.current_input_mode(&rt);
         rt.input
             .sync_arbitration(self.host.input(), mode, any_passive_ui);
+        let free = self.keypad_free(&rt);
+        rt.keypad.tick(self.host, free);
         // Host listeners can synchronously re-enter the mod.
         self.publish_state(rt, mode);
         if let Some(payload) = theme_event {
@@ -4665,7 +4700,7 @@ impl NativeMod for ViuiMod {
     fn on_key(&self, vk: u8, down: bool, repeats: u16, modifiers: u8) -> bool {
         if !self.enabled.load(Ordering::Relaxed) {
             if !down && let Ok(mut rt) = self.rt.lock() {
-                return rt.settings_input.consume(vk, false);
+                return rt.keypad.key(vk, false, repeats, false, false) || rt.settings_input.consume(vk, false);
             }
             return false;
         }
@@ -4673,6 +4708,7 @@ impl NativeMod for ViuiMod {
             return false;
         };
 
+        if self.keypad_key(&mut rt, vk, down, repeats, false) { return true; }
         if self.settings_key(&mut rt, vk, down, repeats, modifiers) { return true; }
         let edge = down && repeats == 0;
         if vk == 0x58 && rt.game_state.vehicle.in_vehicle && !rt.editor.open && !rt.alert.active {
@@ -6715,20 +6751,25 @@ fn register_console_commands(host: Host) {
 
     let _ = host.register_command(
         "key",
-        "Tap esc/enter/backspace/arrows/q/e/f/g/space/lshift/w/r or send _down/_up for tab/w/a/s/d/f/x/esc/enter/backspace/e/up/down/left/right.",
+        "Tap 0-9/numpad0-9/backspace/esc/enter/arrows/q/e/f/g/space/lshift/w/r. Digits, numpad digits, backspace, tab/w/a/s/d/f/x/esc/enter/e/arrows also support _down/_up.",
         "[{\"name\":\"key\",\"type\":\"string\"}]",
         |args| {
             with_live(|m| {
                 let name = args.first().copied().unwrap_or("");
+                // Host injection runs *after* mod capture. Offer keypad taps and
+                // holds to the physical edge handler before falling back to the title.
                 if let Some((vk, down)) = diagnostic_hold(name) {
-                    let ok = m.host.input_ext().inject_key(vk, down);
+                    let taken = if keypad_input::mapped(vk) {
+                        let mut rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
+                        m.keypad_key(&mut rt, vk, down, 0, true)
+                    } else { false };
+                    let ok = taken || m.host.input_ext().inject_key(vk, down);
                     return Ok(format!("injected {name} ok={ok}"));
                 }
                 let vk = match name {
                     // Console-only diagnostic test-harness aliases (dev.console_socket=true).
                     "esc" | "escape" => VK_ESCAPE,
                     "enter" | "return" => VK_RETURN,
-                    "backspace" | "back" => VK_BACK,
                     "up" => VK_UP,
                     "down" => VK_DOWN,
                     "left" => VK_LEFT,
@@ -6741,9 +6782,19 @@ fn register_console_commands(host: Host) {
                     "lshift" => VK_LSHIFT,
                     "w" => 0x57,
                     "r" => VK_R,
-                    other => return Err(format!("unsupported key '{other}'")),
+                    other => keypad_input::diagnostic_vk(other)
+                        .ok_or_else(|| format!("unsupported key '{other}'"))?,
                 };
                 let mut rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
+                let free = m.keypad_free(&rt);
+                let (consumed, enqueued) = rt.keypad.key_with_result(vk, true, 0, free, true);
+                if consumed {
+                    rt.keypad.key(vk, false, 0, free, true);
+                    if enqueued {
+                        return Ok(format!("injected vk={vk:#04x} ok=true"));
+                    }
+                    return Err(format!("keypad queue full for vk={vk:#04x}"));
+                }
                 let send = |m: &ViuiMod, key, down| m.host.input_ext().inject_key(key, down);
                 let ok = press_key(&mut rt.pending_key_release, vk, |key, down| send(m, key, down));
                 if ok { rt.diagnostic_key = Some(send); }
@@ -7008,6 +7059,19 @@ fn register_console_commands(host: Host) {
         |args| with_live(|m| fwui_hooks::trace::command(m.host, args)),
     ) {
         host.log(LogLevel::Warn, "viui: failed to register trace");
+    }
+
+    if !host.register_command(
+        "keypad_input",
+        "Direct keypad input (status, enable, disable, send <digits/bs>).",
+        r#"[{"name":"action","type":"string","optional":true},{"name":"sequence","type":"string","optional":true}]"#,
+        |args| with_live(|m| {
+            let mut rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
+            let free = m.keypad_free(&rt);
+            rt.keypad.command(args, free)
+        }),
+    ) {
+        host.log(LogLevel::Warn, "viui: failed to register keypad_input");
     }
 
     if !host.register_command(

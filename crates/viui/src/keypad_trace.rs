@@ -1098,6 +1098,8 @@ impl<F: Fn(usize, &mut [u8]) -> bool> Probe<F> {
 
 // ABI verified 0x0d6422: Story000 keypad controller entry, preferred over other handlers.
 const KEYPAD_ENTRY: u32 = 0x0d6422;
+const STORY: u32 = 0x5b5e_effe;
+pub(crate) const MINIGAME_ACTION: u32 = 0xaabd_b7de;
 
 struct Inspection {
     selected: Option<(u32, Delegate)>,
@@ -1119,7 +1121,7 @@ impl Inspection {
         read_delegate: impl FnOnce() -> Option<Delegate>,
     ) {
         self.remaining = self.remaining.saturating_sub(1);
-        if name == Some(0x5b5e_effe)
+        if name == Some(STORY)
             && let Some(d) = read_delegate()
             && (self.selected.is_none() || d.entry() == KEYPAD_ENTRY)
         {
@@ -1166,30 +1168,52 @@ struct WatchedAction {
     row: usize,
 }
 
-struct SubContext {
+struct ScriptRegistry {
     base: usize,
-    image_size: usize,
     runtime: usize,
+}
+
+impl ScriptRegistry {
+    // ABI verified 0x223195d..0x2231974/0x2231aee: delegate handle, execution context, thread ID.
+    fn delegate(&self, record: &[u8; 12]) -> Option<Delegate> {
+        let d = aligned(managed(self.runtime, word_at(record, 0))?)?;
+        read(d.checked_add(0x10)?).map(Delegate)
+    }
+
+    // ABI verified 0x2231602/0x2231930..0x2231974: embedded native +8, array at O+0x18, stride 12.
+    fn subscriber_array(&self, handle: u32, action: usize) -> Option<(usize, usize, u32)> {
+        let object = aligned(managed(self.runtime, handle)?)?;
+        let data = read::<0x44>(object)?;
+        if addr_at(&data, 8) != self.base + RVA_SCRIPT_ACTION_VTABLE
+            || addr_at(&data, 0x38) != action
+        {
+            return None;
+        }
+        Some((
+            addr_at(&data, 0x18),
+            word_at(&data, 0x14) as usize,
+            word_at(&data, 0x40),
+        ))
+    }
+}
+
+struct SubContext {
+    registry: ScriptRegistry,
+    image_size: usize,
     names: HashMap<u32, u32>,
 }
 
 impl SubContext {
     fn receiver(&self, delegate: Option<Delegate>) -> Value {
-        let (summary, _) =
-            Probe(safe_read_bytes).controller(delegate, Some((self.base, self.image_size)));
+        let (summary, _) = Probe(safe_read_bytes)
+            .controller(delegate, Some((self.registry.base, self.image_size)));
         summary
-    }
-
-    // ABI verified 0x223195d..0x2231974/0x2231aee: delegate handle, execution context, thread ID.
-    fn delegate(&self, record: &[u8; 12]) -> Option<Delegate> {
-        let d = managed(self.runtime, word_at(record, 0))?;
-        read(d.checked_add(0x10)?).map(Delegate)
     }
 
     fn subscriber(&self, record: &[u8; 12], owner: u32) -> Value {
         let thread_id = word_at(record, 8);
         let name = self.names.get(&thread_id).copied();
-        let delegate = self.delegate(record);
+        let delegate = self.registry.delegate(record);
         let module = delegate.and_then(Delegate::module);
         let code = module.and_then(Module::read);
         if let (Some(hash), Some(m)) = (name, code) {
@@ -1211,23 +1235,13 @@ impl SubContext {
         row
     }
 
-    // ABI verified 0x2231602/0x2231930..0x2231974: embedded native +8, array at O+0x18, stride 12.
     fn subscribers(
         &self,
         handle: u32,
         action: &WatchedAction,
         output: &mut SubOutput,
     ) -> Option<()> {
-        let object = managed(self.runtime, handle)?;
-        let data = read::<0x44>(object)?;
-        if addr_at(&data, 8) != self.base + RVA_SCRIPT_ACTION_VTABLE
-            || addr_at(&data, 0x38) != action.address
-        {
-            return None;
-        }
-        let count = word_at(&data, 0x14) as usize;
-        let records = addr_at(&data, 0x18);
-        let owner = word_at(&data, 0x40);
+        let (records, count, owner) = self.registry.subscriber_array(handle, action.address)?;
         for i in 0..count {
             let record = array_record(records, i)?;
             match output {
@@ -1241,7 +1255,7 @@ impl SubContext {
                 }
                 SubOutput::Inspect(scan) => {
                     let name = self.names.get(&word_at(&record, 8)).copied();
-                    scan.consider(action.hash, name, || self.delegate(&record));
+                    scan.consider(action.hash, name, || self.registry.delegate(&record));
                 }
             }
             if output.done() {
@@ -1283,6 +1297,210 @@ fn array_record<const N: usize>(array: usize, index: usize) -> Option<[u8; N]> {
         return None;
     }
     read(array.checked_add(index.checked_mul(N)?)?)
+}
+
+// The live path starts with occupied registry slots to avoid scanning the whole
+// ActionTable each frame. Share the guarded ScriptAction and delegate reads with inspect.
+const KEYPAD_HANDLERS: [(u32, u32); 9] = [
+    (MINIGAME_ACTION, KEYPAD_ENTRY),
+    (0xe909_4ba0, 0x0d6570),
+    (0xb291_5fe0, 0x632ab1),
+    (0x597c_337f, 0x632ab1),
+    (0x914f_6edd, 0x632b89),
+    (0x0a1e_5701, 0x632b89),
+    (0xa5fb_9dc0, 0x632b89),
+    (0x3909_37fc, 0x632b89),
+    (0x5329_6b75, 0x632c64),
+];
+
+fn aligned(p: usize) -> Option<usize> {
+    (is_canonical_ptr(p) && p.is_multiple_of(8)).then_some(p)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+struct Receiver {
+    thread: u32,
+    module: usize,
+    object: usize,
+}
+
+impl Delegate {
+    fn direct(self, entry: u32, thread: u32, owner: u32) -> Option<Receiver> {
+        if self.entry() != entry
+            || self.descriptor() != 0
+            || addr_at(&self.0, 0) != 0
+            || thread == 0
+            || thread != owner
+        {
+            return None;
+        }
+        Some(Receiver {
+            thread,
+            module: aligned(self.module()?)?,
+            object: aligned(self.receiver()?)?,
+        })
+    }
+}
+
+fn live_receiver(base: usize, runtime: usize) -> Option<Receiver> {
+    let groups = word(base + RVA_SCRIPT_SUB_GROUPS)?;
+    let count = word(base + RVA_ACTION_COUNT)?;
+    if !(1..=8192).contains(&groups) || !(1..=65536).contains(&count) {
+        return None;
+    }
+    let registry = aligned(ptr(base + RVA_SCRIPT_SUB_ARRAY)?)?;
+    let actions = aligned(ptr(base + RVA_ACTION_ARRAY)?)?;
+    let ctx = ScriptRegistry { base, runtime };
+    let mut found = [false; KEYPAD_HANDLERS.len()];
+    let mut receiver = None;
+    for i in 0..groups as usize {
+        let group = array_record(registry, i)?;
+        for ((index, generation), objects, handles) in registry_entries(&group) {
+            if objects == 0 || u32::from(index) >= count {
+                continue;
+            }
+            // ABI verified 0x010e68f2/0x0501bc50: indexed action, generation and active bit.
+            let action = actions + usize::from(index) * 0x160;
+            let data = read::<0x160>(action)?;
+            if data[0x158] & 2 == 0
+                || data[0x12c..0x12e] != index.to_le_bytes()
+                || data[0x12e] != generation
+            {
+                continue;
+            }
+            let hash = word_at(&data, 0x128);
+            let Some(slot) = KEYPAD_HANDLERS.iter().position(|&(h, _)| hash == h) else {
+                continue;
+            };
+            // Only the unambiguous single subscriber signature from the live capture.
+            let callbacks = word_at(&data, 0x84);
+            if found[slot]
+                || objects != 1
+                || callbacks > 65536
+                || !(0..callbacks as usize).any(|j| {
+                    array_record(addr_at(&data, 0x88), j).is_some_and(|r| script_callback(base, &r))
+                })
+            {
+                return None;
+            }
+            // ABI verified 0x041c6a80: a press requires a writable action sample.
+            if hash == MINIGAME_ACTION
+                && (word_at(&data, 0xd4) == 0
+                    || read::<8>(aligned(addr_at(&data, 0xd8))?).is_none())
+            {
+                return None;
+            }
+            let (records, len, owner) =
+                ctx.subscriber_array(u32::from_le_bytes(array_record(handles, 0)?), action)?;
+            if len != 1 {
+                return None;
+            }
+            let record = array_record(records, 0)?;
+            let current = ctx.delegate(&record)?.direct(
+                KEYPAD_HANDLERS[slot].1,
+                word_at(&record, 8),
+                owner,
+            )?;
+            if receiver.is_some_and(|previous| previous != current) {
+                return None;
+            }
+            receiver = Some(current);
+            found[slot] = true;
+        }
+    }
+    if !found.iter().all(|&v| v) {
+        return None;
+    }
+    let r = receiver?;
+    let module = Module::read(r.module)?;
+    read::<1>(module.code.checked_add(KEYPAD_ENTRY as usize)?)?;
+    active_scripts(base)
+        .ok()?
+        .iter()
+        .any(|s| s.thread_id == r.thread && s.name_hash == STORY)
+        .then_some(r)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct KeypadOwner {
+    receiver: Receiver,
+    pub k: usize,
+    queue: usize,
+    limit: usize,
+}
+
+#[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Default))]
+pub(crate) struct KeypadSnapshot {
+    pub owner: KeypadOwner,
+    pub col: u32,
+    pub row: u32,
+    pub selected: u32,
+    pub mut_cnt: u32,
+    pub last_button_d8: i32,
+    pub limit_len: u32,
+}
+
+impl<F: Fn(usize, &mut [u8]) -> bool> Probe<F> {
+    // ABI verified 0x0d6422/0x0d6a78/0x1ea535: controller, selection and queue layout.
+    fn snapshot(&self, receiver: Receiver) -> Option<KeypadSnapshot> {
+        let data = self.bytes::<0x1f0>(Some(aligned(receiver.object)?), 0)?;
+        let k = aligned(addr_at(&data, 0x1e8))?;
+        let queue = aligned(addr_at(&data, 0xd0))?;
+        let limit = aligned(addr_at(&data, 0xf0))?;
+        let vm = self.bytes::<0x7c>(Some(k), 0)?;
+        let meta = aligned(addr_at(&vm, 0))?;
+        let table = self.pointer(Some(meta), 0x58)?;
+        self.bytes::<8>(Some(table), 0)?;
+        let q = self.bytes::<0x20>(Some(queue), 0)?;
+        let backing = aligned(addr_at(&q, 8))?;
+        let capacity = u32::from_le_bytes(self.bytes(Some(backing), 8)?);
+        let limit_len = u32::from_le_bytes(self.bytes(Some(limit), 8)?);
+        let col = word_at(&vm, 0x10);
+        let row = word_at(&vm, 0x14);
+        let selected = word_at(&vm, 0x78);
+        // K+8 was 1 throughout the capture. Use it as a signature only, not a decoded getter.
+        // An empty queue may have a zero-length backing array until the first enqueue.
+        if word_at(&vm, 8) != 1
+            || col > 2
+            || row > 3
+            || selected > 11
+            || selected != row * 3 + col
+            || !(1..=u16::MAX as u32).contains(&limit_len)
+            || capacity > i32::MAX as u32
+            || word_at(&q, 0x18) > capacity
+            || word_at(&q, 0x10) >= capacity.max(1)
+            || word_at(&q, 0x14) >= capacity.max(1)
+        {
+            return None;
+        }
+        Some(KeypadSnapshot {
+            owner: KeypadOwner {
+                receiver,
+                k,
+                queue,
+                limit,
+            },
+            col,
+            row,
+            selected,
+            mut_cnt: word_at(&q, 0x1c),
+            last_button_d8: word_at(&data, 0xd8) as i32,
+            limit_len,
+        })
+    }
+}
+
+pub(crate) fn live_keypad(host: Host) -> Option<KeypadSnapshot> {
+    if !fwui_hooks::is_supported_title_build(host) {
+        return None;
+    }
+    let base = aligned(GAME_BASE.load(Ordering::Acquire))?;
+    // Never use the console's cached TLS fallback for writes.
+    let runtime = aligned(ptr(title_tls()? + 0x1470)?)?;
+    Probe(safe_read_bytes).snapshot(live_receiver(base, runtime)?)
 }
 
 fn subs(base: usize, image_size: usize, inspect: bool) -> Result<String, String> {
@@ -1376,9 +1594,8 @@ fn subs(base: usize, image_size: usize, inspect: bool) -> Result<String, String>
         Vec::new()
     };
     let ctx = SubContext {
-        base,
+        registry: ScriptRegistry { base, runtime },
         image_size,
-        runtime,
         names: scripts
             .into_iter()
             .map(|s| (s.thread_id, s.name_hash))
@@ -1631,6 +1848,90 @@ mod tests {
         bytes[16..24].copy_from_slice(&module.to_le_bytes());
         bytes[24..].copy_from_slice(&raw.to_le_bytes());
         Delegate(bytes)
+    }
+
+    #[test]
+    fn live_delegate_requires_single_cast_direct_aligned_and_matching_owner() {
+        let direct = test_delegate(KEYPAD_ENTRY, 0, 0x20000, 0x30000);
+        assert_eq!(direct.direct(KEYPAD_ENTRY, 7, 7).unwrap().object, 0x30000);
+        assert!(direct.direct(KEYPAD_ENTRY, 6, 7).is_none());
+        assert!(direct.direct(KEYPAD_ENTRY, 0, 0).is_none());
+        assert!(direct.direct(0x0d6570, 7, 7).is_none());
+        for offset in [0, 12, 16, 24] {
+            let mut bad = direct;
+            bad.0[offset] = 1;
+            assert!(bad.direct(KEYPAD_ENTRY, 7, 7).is_none());
+        }
+        let null = test_delegate(KEYPAD_ENTRY, 0, 0x20000, 0);
+        assert!(null.direct(KEYPAD_ENTRY, 7, 7).is_none());
+    }
+
+    #[test]
+    fn live_snapshot_checks_every_pointer_selection_and_queue_bounds() {
+        let mut bytes = [0u8; 0x900];
+        let receiver = Receiver {
+            object: 0x10000,
+            ..Default::default()
+        };
+        for (off, ptr) in [
+            (0xd0, 0x10200usize),
+            (0xf0, 0x10300),
+            (0x1e8, 0x10400),
+            (0x208, 0x10500),
+            (0x400, 0x10600),
+            (0x658, 0x10707),
+        ] {
+            bytes[off..off + 8].copy_from_slice(&ptr.to_le_bytes());
+        }
+        bytes[0x308] = 4;
+        bytes[0x408] = 1;
+        bytes[0x410] = 2;
+        bytes[0x414] = 3;
+        bytes[0x478] = 11;
+        let snapshot = |data: &[u8]| {
+            Probe(|addr: usize, out: &mut [u8]| {
+                let Some(start) = addr.checked_sub(0x10000) else {
+                    return false;
+                };
+                let Some(src) = data.get(start..start + out.len()) else {
+                    return false;
+                };
+                out.copy_from_slice(src);
+                true
+            })
+            .snapshot(receiver)
+        };
+        let empty = snapshot(&bytes).unwrap();
+        assert_eq!((empty.col, empty.row, empty.selected), (2, 3, 11));
+        assert_eq!(empty.limit_len, 4);
+        assert!(snapshot(&bytes[..0x70e]).is_none());
+        for (off, v) in [
+            (0xd0, 1),
+            (0xf0, 1),
+            (0x1e8, 1),
+            (0x208, 1),
+            (0x400, 1),
+            (0x408, 0),
+            (0x410, 3),
+            (0x414, 4),
+            (0x478, 12),
+            (0x478, 10),
+            (0x308, 0),
+            (0x210, 1),
+            (0x214, 1),
+            (0x218, 1),
+        ] {
+            let mut bad = bytes;
+            bad[off] = v;
+            assert!(snapshot(&bad).is_none(), "accepted invalid offset {off:x}");
+        }
+        bytes[0x508] = 4;
+        bytes[0x210] = 1;
+        bytes[0x214] = 1;
+        bytes[0x21c] = 3;
+        bytes[0xd8] = 4;
+        let live = snapshot(&bytes).unwrap();
+        assert_eq!((live.mut_cnt, live.last_button_d8), (3, 4));
     }
 
     #[test]

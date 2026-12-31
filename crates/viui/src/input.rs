@@ -44,6 +44,15 @@ pub struct InputRouter {
 }
 
 impl InputRouter {
+    /// Check both the last arbitration and any panel that opened between ticks.
+    pub fn keypad_available(&self, focused: bool, exclusive: bool, mode: InputMode) -> bool {
+        focused
+            && !exclusive
+            && !self.focus_held
+            && self.active_mode == InputMode::HudPassive
+            && mode == InputMode::HudPassive
+    }
+
     pub fn clear_edges(&mut self) {
         self.pending_left_pressed = false;
         self.pending_left_released = false;
@@ -263,6 +272,24 @@ impl InputRouter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keypad_requires_window_focus_and_no_interactive_or_exclusive_owner() {
+        let mut router = InputRouter::default();
+        let passive = InputMode::HudPassive;
+        assert!(router.keypad_available(true, false, passive));
+        assert!(!router.keypad_available(false, false, passive));
+        assert!(!router.keypad_available(true, true, passive));
+        router.focus_held = true;
+        assert!(!router.keypad_available(true, false, passive));
+        router.focus_held = false;
+        for mode in [InputMode::ModalCursor, InputMode::HoldWheel] {
+            router.active_mode = passive;
+            assert!(!router.keypad_available(true, false, mode));
+            router.active_mode = mode;
+            assert!(!router.keypad_available(true, false, passive));
+        }
+    }
 
     #[test]
     fn mouse_edges_trigger_once_and_consume_when_interactive() {
