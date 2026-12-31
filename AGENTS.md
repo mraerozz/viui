@@ -55,6 +55,13 @@ Use the global `codex-cli` skill (`~/.gemini/config/skills/codex-cli/SKILL.md` a
   - Run `pengvin console` inside the sandbox; use `BypassSandbox: true` only for `pengvin run`, `gdbus` KWin positioning, `spectacle`, or reading the external title binary.
   - Always exit cleanly with `pengvin console quit` and delete temporary full-desktop screenshots (`*_full.png`).
 
+### Session Discipline & Verification Guardrails
+- **One Milestone Per Session:** Never run unbounded `/goal` across multiple milestones or the entire `TRACKER.md`. Stop for explicit user sign-off at each milestone boundary.
+- **Hard Verification Gate (Zero False Pass Claims):** Any test run with `fail > 0`, required `skip > 0`, title/cutscene/loading-screen capture, or port menu collision is an automatic **FAIL**. Never mark `TRACKER.md` items `[x]` while live verification is still pending.
+- **Snapshot & Restore User Config:** Automated harnesses must snapshot and restore `~/.local/share/PengVIn/mods/.pengvin/state.toml` in a `finally:` block so user mod preferences (e.g., `menu-mouse = false`) are never left altered.
+- **1-Shot Proton Visual Pre-Flight:** On Windows/Proton ports (LMB), always verify bare port stability first (Gate 1), take 1 low-res pre-flight screenshot confirming true windowed `1280×720` on lower `DP-2` and real gameplay loaded before sending inputs, and abort after 1 boot/flashing/fullscreen anomaly instead of thrashing launches.
+- **Disk & Quota Discipline:** Keep Cargo targets off the root NVMe (`/mnt/mp600/cargo-targets/...`), recycle/delete Codex scratch immediately rather than filling Trash, and pause Codex delegation to check with the user if either account drops below 25% 5h headroom.
+
 ## 5. Git & Catalog Hygiene
 - Review the Pull request and the code that was just created for bugs — run a line-by-line `git diff` review before committing.
 - Always commit in `~/Repos/viui` as `mraerozz <mraerozz@users.noreply.github.com>`.
