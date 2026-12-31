@@ -3,8 +3,10 @@
 use crate::keypad_trace::{self, KeypadSnapshot, MINIGAME_ACTION};
 use crate::host::{
     Host,
-    input::{VK_0, VK_9, VK_BACK, VK_NUMPAD0, VK_NUMPAD9},
+    draw::Overlay,
+    input::{VK_0, VK_9, VK_BACK, VK_C, VK_NUMPAD0, VK_NUMPAD9},
 };
+use crate::render::Rect;
 use serde_json::json;
 use std::{
     collections::VecDeque,
@@ -16,11 +18,13 @@ const H_SET_CONTROL_VALUE_NEXT_FRAME: u64 = 0x045C_4FA1_175D_A798;
 const CAPACITY: usize = 32;
 const TIMEOUT: u8 = 15;
 const BUTTON_BACKSPACE: u32 = 9;
+const BUTTON_CLEAR: u32 = 11;
 
 pub(crate) fn diagnostic_vk(name: &str) -> Option<u8> {
     match name.as_bytes() {
         [d @ b'0'..=b'9'] => Some(*d),
         b"backspace" | b"back" => Some(VK_BACK),
+        b"c" | b"clear" => Some(VK_C),
         _ => match name.strip_prefix("numpad")?.as_bytes() {
             [d @ b'0'..=b'9'] => Some(VK_NUMPAD0 + (d - b'0')),
             _ => None,
@@ -34,7 +38,8 @@ pub(crate) fn mapped(vk: u8) -> bool {
 
 fn button(vk: u8) -> Option<u32> {
     let digit = match vk {
-        VK_BACK => return Some(9),
+        VK_BACK => return Some(BUTTON_BACKSPACE),
+        VK_C => return Some(BUTTON_CLEAR),
         VK_0..=VK_9 => vk - VK_0,
         VK_NUMPAD0..=VK_NUMPAD9 => vk - VK_NUMPAD0,
         _ => return None,
@@ -88,6 +93,10 @@ impl Default for KeypadInput {
 }
 
 impl KeypadInput {
+    pub(crate) fn is_active(&self) -> bool {
+        self.enabled && self.active.load(Ordering::Acquire)
+    }
+
     fn accepting(&self, free: bool) -> bool {
         self.enabled && free && self.active.load(Ordering::Acquire)
     }
@@ -213,8 +222,8 @@ impl KeypadInput {
                     self.state = State::ReleaseTick;
                 } else if *ticks_waited >= TIMEOUT {
                     self.timeout_count += 1;
-                    if *selected == BUTTON_BACKSPACE {
-                        self.last_error = Some("commit timeout (backspace no-op)");
+                    if matches!(*selected, BUTTON_BACKSPACE | BUTTON_CLEAR) {
+                        self.last_error = Some("commit timeout (edit key no-op)");
                     } else {
                         self.last_error = Some("commit timeout (queue cancelled)");
                         self.queue.clear();
@@ -232,19 +241,22 @@ impl KeypadInput {
             return Err("keypad inactive or keyboard focus unavailable".into());
         }
         if seq.is_empty() {
-            return Err("expected digits or bs".into());
+            return Err("expected digits, bs or c".into());
         }
         let mut values = Vec::new();
         while !seq.is_empty() {
             let vk = if let Some(rest) = seq.strip_prefix("bs") {
                 seq = rest;
                 VK_BACK
+            } else if let Some(rest) = seq.strip_prefix("clr").or_else(|| seq.strip_prefix('c')) {
+                seq = rest;
+                VK_C
             } else if seq.as_bytes()[0].is_ascii_digit() {
                 let digit = seq.as_bytes()[0];
                 seq = &seq[1..];
                 digit
             } else {
-                return Err("expected digits or bs".into());
+                return Err("expected digits, bs or c".into());
             };
             if self.queue.len() + values.len() == CAPACITY {
                 self.last_error = Some("queue full");
@@ -267,7 +279,7 @@ impl KeypadInput {
                 self.reset();
             }
             ["send", seq] => self.send(seq, free)?,
-            _ => return Err("expected status, enable, disable or send <digits/bs>".into()),
+            _ => return Err("expected status, enable, disable or send <digits/bs/c>".into()),
         }
         let state = match self.state {
             State::Idle => "Idle",
@@ -368,6 +380,107 @@ fn inject(host: &Host, snapshot: KeypadSnapshot, selected: u32) -> Result<(), &'
     )
 }
 
+/// Renders an unobtrusive, borderless native-style keypad hint beside the centered 3D keypad.
+pub(crate) fn render_hint(surface: &Overlay) {
+    let s = (surface.height / 720.0).clamp(0.75, 2.5);
+    let x = (surface.width * 0.5 + surface.height * 0.175)
+        .clamp(16.0 * s, (surface.width - 190.0 * s).max(16.0 * s));
+    let mut y = surface.height * 0.24;
+
+    let fg = [0.96_f32, 0.96, 0.96, 0.96];
+    let shadow = [0.0_f32, 0.0, 0.0, 0.85];
+    let cap_bg = [0.04_f32, 0.04, 0.04, 0.72];
+    let cap_outline = [1.0_f32, 1.0, 1.0, 0.90];
+    let row_h = 26.0 * s;
+    let gap = 9.0 * s;
+    let key_w = 50.0 * s;
+    let label_x = x + key_w + 12.0 * s;
+    let key_scale = 0.78 * s;
+    let lbl_scale = 0.88 * s;
+
+    let draw_cap = |r: Rect| {
+        surface.rect(r.x, r.y, r.w, r.h, cap_bg, 2.0 * s);
+        surface.outline(r.x, r.y, r.w, r.h, cap_outline, 2.0 * s, 1.2 * s);
+    };
+    let draw_cap_text = |r: Rect, label: &str, scale: f32| {
+        draw_cap(r);
+        let (_, lh) = surface.measure(label, scale);
+        surface.text(
+            r.x + r.w * 0.5,
+            r.y + (r.h - lh.max(10.0 * s)) * 0.5,
+            label,
+            scale,
+            fg,
+            1,
+        );
+    };
+    let draw_label = |row_y: f32, row_height: f32, label: &str| {
+        let (_, lh) = surface.measure(label, lbl_scale);
+        let ty = row_y + (row_height - lh.max(11.0 * s)) * 0.5;
+        surface.text(label_x + 1.2 * s, ty + 1.2 * s, label, lbl_scale, shadow, 0);
+        surface.text(label_x, ty, label, lbl_scale, fg, 0);
+    };
+
+    // Row 1: C — Clear
+    draw_cap_text(Rect::new(x, y, row_h, row_h), "C", key_scale);
+    draw_label(y, row_h, "Clear");
+    y += row_h + gap;
+
+    // Row 2: Backspace arrow — Delete
+    let bs_rect = Rect::new(x, y, 42.0 * s, row_h);
+    draw_cap(bs_rect);
+    let cy = bs_rect.y + bs_rect.h * 0.5;
+    let left_x = bs_rect.x + 11.0 * s;
+    let right_x = bs_rect.x + bs_rect.w - 11.0 * s;
+    let head = 5.0 * s;
+    let thick = 1.6 * s;
+    surface.line(left_x, cy, right_x, cy, fg, thick);
+    surface.line(left_x, cy, left_x + head, cy - head, fg, thick);
+    surface.line(left_x, cy, left_x + head, cy + head, fg, thick);
+    draw_label(y, row_h, "Delete");
+    y += row_h + gap;
+
+    // Row 3: 0-9 — Input
+    draw_cap_text(Rect::new(x, y, 44.0 * s, row_h), "0-9", key_scale * 0.92);
+    draw_label(y, row_h, "Input");
+    y += row_h + gap + 2.0 * s;
+
+    // Row 4: Mini WASD cluster — 4-way arrow cross
+    let k = 15.0 * s;
+    let kg = 2.0 * s;
+    let ks = 0.56 * s;
+    draw_cap_text(Rect::new(x + k + kg, y, k, k), "W", ks);
+    draw_cap_text(Rect::new(x, y + k + kg, k, k), "A", ks);
+    draw_cap_text(Rect::new(x + k + kg, y + k + kg, k, k), "S", ks);
+    draw_cap_text(Rect::new(x + (k + kg) * 2.0, y + k + kg, k, k), "D", ks);
+
+    // Vector 4-way navigation arrows (matching native prompt contrast with subtle drop shadow)
+    let ax = label_x + 14.0 * s;
+    let ay = y + k + kg * 0.5;
+    let arm = 10.5 * s;
+    let ah = 3.5 * s;
+    let draw_cross = |dx_off: f32, dy_off: f32, col: [f32; 4]| {
+        let cx = ax + dx_off;
+        let cy = ay + dy_off;
+        surface.line(cx, cy - arm, cx, cy + arm, col, 1.4 * s);
+        surface.line(cx - arm, cy, cx + arm, cy, col, 1.4 * s);
+        // Up
+        surface.line(cx, cy - arm, cx - ah, cy - arm + ah, col, 1.3 * s);
+        surface.line(cx, cy - arm, cx + ah, cy - arm + ah, col, 1.3 * s);
+        // Down
+        surface.line(cx, cy + arm, cx - ah, cy + arm - ah, col, 1.3 * s);
+        surface.line(cx, cy + arm, cx + ah, cy + arm - ah, col, 1.3 * s);
+        // Left
+        surface.line(cx - arm, cy, cx - arm + ah, cy - ah, col, 1.3 * s);
+        surface.line(cx - arm, cy, cx - arm + ah, cy + ah, col, 1.3 * s);
+        // Right
+        surface.line(cx + arm, cy, cx + arm - ah, cy - ah, col, 1.3 * s);
+        surface.line(cx + arm, cy, cx + arm - ah, cy + ah, col, 1.3 * s);
+    };
+    draw_cross(1.2 * s, 1.2 * s, shadow);
+    draw_cross(0.0, 0.0, fg);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,7 +542,10 @@ mod tests {
         }
         assert_eq!(diagnostic_vk("backspace"), Some(VK_BACK));
         assert_eq!(button(VK_BACK), Some(9));
-        for value in 0..=10 {
+        assert_eq!(diagnostic_vk("c"), Some(VK_C));
+        assert_eq!(diagnostic_vk("clear"), Some(VK_C));
+        assert_eq!(button(VK_C), Some(11));
+        for value in 0..=11 {
             let mut writes = Vec::new();
             let mut s = sample(0);
             s.owner.k = 0x20000;
@@ -449,19 +565,38 @@ mod tests {
     }
 
     #[test]
-    fn captures_only_owned_edges_and_never_uses_button_eleven() {
+    fn captures_only_owned_edges_including_clear_button_eleven() {
         let mut input = active();
         for vk in 0..=u8::MAX {
-            let mapped = matches!(vk, 0x08 | 0x30..=0x39 | 0x60..=0x69);
+            let mapped = matches!(vk, 0x08 | 0x43 | 0x30..=0x39 | 0x60..=0x69);
             assert_eq!(input.key(vk, true, 0, true, false), mapped);
             assert_eq!(input.key(vk, true, 1, true, false), mapped);
             assert_eq!(input.key(vk, false, 0, true, false), mapped);
         }
-        assert_eq!(input.enqueued_count, 21);
-        assert!(input.queue.iter().all(|&b| b < 11));
+        assert_eq!(input.enqueued_count, 22);
+        assert!(input.queue.iter().all(|&b| b <= 11));
+        assert_eq!(input.queue.iter().filter(|&&b| b == 11).count(), 1);
         for vk in [VK_ESCAPE, VK_RETURN] {
             assert!(!input.key(vk, true, 0, true, true));
         }
+    }
+
+    #[test]
+    fn clear_key_inactive_is_not_consumed_and_empty_timeout_preserves_queue() {
+        let mut inactive = KeypadInput::default();
+        assert!(!inactive.key(VK_C, true, 0, true, false));
+        let mut input = active();
+        input.command(&["send", "c1234"], true).unwrap();
+        press(&mut input, 0, BUTTON_CLEAR);
+        for _ in 0..TIMEOUT {
+            observe(&mut input, Some(sample(0)));
+        }
+        assert_eq!(input.timeout_count, 1);
+        assert_eq!(input.last_error, Some("commit timeout (edit key no-op)"));
+        assert_eq!(input.queue.len(), 4);
+        assert_eq!(input.state, State::ReleaseTick);
+        observe(&mut input, Some(sample(0)));
+        press(&mut input, 0, 0);
     }
 
     #[test]

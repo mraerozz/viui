@@ -25,6 +25,7 @@ pub const VK_DOWN: u8 = 0x28;
 pub const VK_DELETE: u8 = 0x2E;
 pub const VK_0: u8 = 0x30;
 pub const VK_9: u8 = 0x39;
+pub const VK_C: u8 = 0x43;
 pub const VK_E: u8 = 0x45;
 pub const VK_F: u8 = 0x46;
 pub const VK_Q: u8 = 0x51;

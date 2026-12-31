@@ -517,76 +517,116 @@ fn draw_money_widget(
     hud: &HudTelemetrySnapshot,
     show_bg: bool,
 ) {
-    let editorial = theme.corner_radius <= 2.0;
-    let r = (theme.corner_radius * 0.7).min(12.0);
-    if show_bg {
-        surface.rect(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            theme.surface_bg.with_alpha(0.88).to_array(),
-            r,
-        );
-        surface.outline(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            theme.surface_border.with_alpha(0.85).to_array(),
-            r,
-            1.0,
-        );
-        surface.rect(
-            rect.x,
-            rect.y + 8.0,
-            3.0,
-            (rect.h - 16.0).max(8.0),
-            if editorial { theme.success.to_array() } else { [0.18, 0.88, 0.54, 0.96] },
-            0.0,
-        );
+    if rect.w <= 2.0 || rect.h <= 2.0 {
+        return;
     }
-
-    let cash_str = format!("CASH  {}", format_dollars(hud.cash));
-    let shadow = ColorRgba::new(0.0, 0.0, 0.0, 0.84);
-    let draw_title = |ov: &Overlay, fonts: &mut CustomFontCache, x: f32, y: f32, text: &str, h_sz: f32, c: ColorRgba| {
-        if editorial {
-            crate::ui_kit::display(ov, fonts, Rect::new(x, y, rect.w - 24.0, h_sz + 4.0), text, h_sz + 3.0, c, 0);
-        } else {
-            fonts.draw_heading(ov, x, y, text, h_sz, c);
-        }
+    let editorial = theme.corner_radius <= 2.0;
+    let r = if editorial { 1.5 } else { (theme.corner_radius * 0.55).min(10.0) };
+    let accent_emerald = if editorial {
+        theme.success
+    } else {
+        ColorRgba::new(0.18, 0.88, 0.54, 0.96)
     };
-    if hud.bank > 0 {
-        let bank_str = format!("BUCKME  {}", format_dollars(hud.bank));
-        let h_sz = (rect.h * 0.30).clamp(12.0, 18.0);
-        if !show_bg {
-            draw_title(surface, fonts, rect.x + 13.5, rect.y + rect.h * 0.14 + 1.5, &bank_str, h_sz, shadow);
-        }
-        draw_title(surface, fonts, rect.x + 12.0, rect.y + rect.h * 0.14, &bank_str, h_sz, theme.text_primary);
-        if !show_bg {
-            surface.text(rect.x + 13.5, rect.y + rect.h * 0.58 + 1.5, &cash_str, 0.64, shadow.to_array(), 0);
-        }
-        surface.text(
-            rect.x + 12.0,
-            rect.y + rect.h * 0.58,
-            &cash_str,
-            0.64,
-            if show_bg {
-                theme.text_muted.to_array()
-            } else if editorial {
-                crate::ui_kit::BONE.to_array()
-            } else {
-                [0.86, 0.96, 0.90, 0.96]
-            },
+    let bar_w = if show_bg { 3.0 } else { 2.5 };
+    surface.push_clip(rect.x, rect.y, rect.w, rect.h);
+    surface.rect(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        theme.surface_bg.with_alpha(if show_bg { 0.90 } else { 0.72 }).to_array(),
+        r,
+    );
+    surface.outline(
+        rect.x,
+        rect.y,
+        rect.w,
+        rect.h,
+        theme.surface_border.with_alpha(if show_bg { 0.85 } else { 0.42 }).to_array(),
+        r,
+        1.0,
+    );
+    surface.rect(
+        rect.x,
+        rect.y,
+        bar_w,
+        rect.h,
+        accent_emerald.to_array(),
+        0.0,
+    );
+
+    let pad_l = bar_w + 10.0;
+    let pad_r = 11.0;
+    let inner_w = (rect.w - pad_l - pad_r).max(0.0);
+    let draw_row = |ov: &Overlay,
+                    fonts: &mut CustomFontCache,
+                    row_y: f32,
+                    row_h: f32,
+                    pip: ColorRgba,
+                    label: &str,
+                    amount: i64,
+                    amount_col: ColorRgba| {
+        let pip_sz = (row_h * 0.19).clamp(4.0, 6.0);
+        let pip_x = rect.x + pad_l;
+        let pip_y = row_y + (row_h - pip_sz) * 0.5;
+        ov.rect(pip_x, pip_y, pip_sz, pip_sz, pip.to_array(), if editorial { 0.0 } else { 1.0 });
+
+        let lbl_scale = (row_h * 0.022).clamp(0.48, 0.72);
+        let (_, lh) = ov.measure(label, lbl_scale);
+        ov.text(
+            pip_x + pip_sz + 7.0,
+            row_y + (row_h - lh.max(10.0)) * 0.5,
+            label,
+            lbl_scale,
+            theme.text_muted.to_array(),
             0,
         );
-    } else {
-        let h_sz = (rect.h * 0.34).clamp(13.0, 20.0);
-        if !show_bg {
-            draw_title(surface, fonts, rect.x + 13.5, rect.y + (rect.h - 18.0) * 0.5 + 1.5, &cash_str, h_sz, shadow);
+
+        let val_str = format_dollars(amount);
+        let val_px = (row_h * 0.60).clamp(13.0, 22.0);
+        let val_rect = Rect::new(rect.x + pad_l, row_y, inner_w, row_h);
+        if editorial {
+            crate::ui_kit::display(ov, fonts, val_rect, &val_str, val_px, amount_col, 2);
+        } else {
+            let val_scale = (val_px / 18.0).clamp(0.60, 1.25);
+            let (_, vh) = ov.measure(&val_str, val_scale);
+            ov.text(
+                val_rect.x + val_rect.w,
+                val_rect.y + (val_rect.h - vh.max(12.0)) * 0.5,
+                &val_str,
+                val_scale,
+                amount_col.to_array(),
+                2,
+            );
         }
-        draw_title(surface, fonts, rect.x + 12.0, rect.y + (rect.h - 18.0) * 0.5, &cash_str, h_sz, theme.text_primary);
+    };
+
+    if hud.bank > 0 {
+        let row_h = rect.h * 0.5;
+        let bank_col = if editorial {
+            crate::ui_kit::BONE
+        } else {
+            theme.text_primary
+        };
+        let cash_col = if hud.cash > 0 {
+            accent_emerald
+        } else {
+            theme.text_primary.with_alpha(0.82)
+        };
+        draw_row(surface, fonts, rect.y, row_h, theme.accent, "BUCKME", hud.bank, bank_col);
+        surface.rect(
+            rect.x + pad_l,
+            rect.y + row_h - 0.5,
+            inner_w,
+            1.0,
+            theme.surface_border.with_alpha(0.32).to_array(),
+            0.0,
+        );
+        draw_row(surface, fonts, rect.y + row_h, row_h, accent_emerald, "CASH", hud.cash, cash_col);
+    } else {
+        draw_row(surface, fonts, rect.y, rect.h, accent_emerald, "CASH", hud.cash, theme.text_primary);
     }
+    surface.pop_clip();
 }
 
 fn draw_weapon_widget(

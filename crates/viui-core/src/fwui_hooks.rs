@@ -159,6 +159,10 @@ const RVA_UI_HUD_MGR: usize = 0x0999_ABD8;
 const RVA_FWUI_TEXT_VT: usize = 0x061A_2C90;
 const RVA_FWUI_IMAGE_VT: usize = 0x0619_DBA0;
 const RVA_FWUI_LIST_VT: usize = 0x0631_B060;
+// ABI verified 0x142a31e30 (callers 0x142a31d3b, 0x142a42343, 0x142a3bfe7):
+// fwuiList::ShiftCarousel(RCX=fwuiList*, EDX=signed_delta) -> void; calls Viewport->vtable[+0x3b0]
+// (0x142a40ec0) and publishes ListShiftMessage (0x63171c0) or rotates children via 0x142a32230.
+const FN_FWUI_LIST_SHIFT_CAROUSEL_RVA: usize = 0x02A3_1E30;
 // ABI verified 0x1422cb600: prompt icon widget in scene 0xE8EA_183F carries C-string key token at +0x160.
 const RVA_FWUI_PROMPT_ICON_VT: usize = 0x0619_D8F0;
 // ABI verified 0x142434720: (entry: usize) -> (); 17B clean prologue; *(u8*)(entry + 0x08) is channel priority (0x0A/0x0B = HUD_QUICK_SELECT slow-mo & blur).
@@ -10172,31 +10176,112 @@ impl HookBridge {
         })
     }
 
+fn carousel_click_delta(
+    cells: &[vehicle_menu::CarouselCell],
+    target_id: usize,
+    center_id: Option<usize>,
+) -> i32 {
+    let Some(center_id) = center_id else {
+        return 0;
+    };
+    if center_id == target_id {
+        return 0;
+    }
+    let mut visible: Vec<(usize, f32)> = cells
+        .iter()
+        .filter(|c| c.intersects_viewport)
+        .map(|c| (c.id, c.effective_rect.x + c.effective_rect.w * 0.5))
+        .collect();
+    visible.sort_by(|a, b| a.1.total_cmp(&b.1));
+    let Some(center_pos) = visible.iter().position(|&(id, _)| id == center_id) else {
+        return 0;
+    };
+    let Some(target_pos) = visible.iter().position(|&(id, _)| id == target_id) else {
+        return 0;
+    };
+    target_pos as i32 - center_pos as i32
+}
+
+fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option<usize> {
+    if base == 0 {
+        return None;
+    }
+    with_fwui_manager(mem, base, |mgr| {
+        let count = unsafe { mem.read_val::<u32>(mgr + FWUI_MGR_SCENE_COUNT_OFF) }?.min(32) as usize;
+        let scenes = diagnostic_ptr(mem, mgr + FWUI_MGR_SCENES_ARR_OFF)?;
+        for i in 0..count {
+            let Some(scene) = diagnostic_ptr(mem, scenes + i * 8) else { continue };
+            let Some(nodes) = diagnostic_ptr(mem, scene + FWUI_SCENE_NODES_ARR_OFF) else { continue };
+            let Some(root) = diagnostic_ptr(mem, nodes) else { continue };
+            if unsafe { mem.read_val::<u32>(root + 0x80) } != Some(HUD_QUICK_SELECT_HASH) {
+                continue;
+            }
+            let len = unsafe { mem.read_val::<u32>(scene + FWUI_SCENE_NODE_COUNT_OFF) }? as usize;
+            if !(1..=4096).contains(&len) {
+                return None;
+            }
+            for idx in 0..len {
+                let Some(node) = diagnostic_ptr(mem, nodes + idx * 8) else { continue };
+                if unsafe { mem.read_val::<u32>(node + 0x80) } == Some(HUD_QUICK_SELECT_HASH)
+                    && unsafe { mem.read_val::<u32>(node + 0x134) } == Some(tab_hash)
+                    && visible_in_scene(mem, node, scene, root)
+                {
+                    return Some(node);
+                }
+            }
+        }
+        None
+    })
+}
+
     pub fn vehicle_event(&self, mem: Memory, menu: &VehicleMenuSnapshot, action: vehicle_menu::MenuAction) -> bool {
         use vehicle_menu::MenuAction::*;
         if !menu.allows(action) || self.read_quick_select_header(mem) != Some(vehicle_menu::MAIN_PAGE) {
             return false;
         }
+        let base = GAME_BASE.load(Ordering::Acquire);
         let event = match action {
-            Tab(i) => ScriptUiEvent::tab(i),
+            Tab(i) => {
+                if let Some(&tab_hash) = vehicle_menu::TAB_NODES.get(i as usize)
+                    && let Some(tab_node) = Self::find_quick_select_tab_node(mem, base, tab_hash)
+                {
+                    let _ = self.focus_quick_select_slot(mem, tab_node);
+                }
+                ScriptUiEvent::tab(i)
+            }
             Primary => ScriptUiEvent::PRIMARY,
             Select(id, _) => {
                 let cell = &menu.cells[id - 1];
                 // Resolve the live list item, never use scene enumeration as a data index.
                 let Some(parent) = diagnostic_ptr(mem, cell.node_ptr + 0x70) else { return false };
                 let Some(item) = diagnostic_ptr(mem, parent + 0x70) else { return false };
-                let base = GAME_BASE.load(Ordering::Acquire);
                 let Some(list) = diagnostic_ptr(mem, item + 0x70) else { return false };
                 if base == 0 || diagnostic_ptr(mem, list) != Some(base + RVA_FWUI_LIST_VT)
                     || unsafe { mem.read_val::<u32>(item + 0x134) } != Some(cell.widget_hash)
                 {
                     return false;
                 }
-                let focused = self.focus_quick_select_slot(mem, item);
+                let view = diagnostic_ptr(mem, list + 0x70)
+                    .filter(|&v| diagnostic_ptr(mem, v) == Some(base + RVA_RADIO_VIEWPORT_VT));
+                let delta = Self::carousel_click_delta(&menu.cells, id, menu.centered_cell);
                 let data_idx = resolve_quick_select_child(mem, base, list, item)
                     .map(|res| res.data_idx as u32)
                     .or_else(|| read_typed_data_index(mem, base, item).filter(|&i| i >= 0).map(|i| i as u32))
                     .or_else(|| quick_select_position(mem, item).map(|i| i as u32));
+                let focused = self.focus_quick_select_slot(mem, item);
+                // ABI verified 0x142a3b6bf: viewport animating flag at +0x4e8 (0 = idle).
+                if delta != 0
+                    && let Some(view) = view
+                    && unsafe { mem.read_val::<u8>(view + 0x4e8) } == Some(0)
+                {
+                    // ABI verified 0x142a31e30: (RCX=fwuiList*, EDX=signed_delta) -> void.
+                    let _ = unsafe {
+                        mem.call_win64(
+                            base + FN_FWUI_LIST_SHIFT_CAROUSEL_RVA,
+                            &[list as u64, (delta as u32) as u64],
+                        )
+                    };
+                }
                 let Some(idx) = data_idx else { return focused };
                 ScriptUiEvent::carousel(idx)
             }
@@ -10379,6 +10464,9 @@ impl HookBridge {
         }
         let action = with_fwui_manager(mem, base, |_| {
             if let Some((id, event)) = direct_game_nav_event(target) {
+                if !PAUSE_SUBDRAWER_ACTIVE.load(Ordering::Acquire) {
+                    return None;
+                }
                 self.resolve_pause_game_flow_ctx(mem, base, id).map(|ctx| (event, ctx))
             } else {
                 self.resolve_pause_target_node(mem, target)
@@ -14306,5 +14394,35 @@ mod tests {
         assert_eq!(known_core_pause_label(EXIT_ITEM_ID), Some("Exit"));
         assert_eq!(known_core_pause_label(0xEB64_30A1_770F_1A11), None);
         assert_eq!(known_core_pause_label(0), None);
+    }
+
+    #[test]
+    fn carousel_click_delta_follows_visual_horizontal_order() {
+        let cell = |id: usize, x: f32, visible: bool| vehicle_menu::CarouselCell {
+            id,
+            widget_hash: id as u32,
+            node_ptr: 0x10000 + id * 0x100,
+            texture_key: 1,
+            raw_rect: Rect::new(x, 0.0, 100.0, 100.0),
+            effective_rect: Rect::new(x, 0.0, 100.0, 100.0),
+            intersects_viewport: visible,
+            centered: false,
+        };
+        // Deliberately wrapped order in the backing slice.
+        let cells = [
+            cell(1, 500.0, true),
+            cell(2, 620.0, true),
+            cell(3, 140.0, true),
+            cell(4, 260.0, true),
+            cell(5, 380.0, true),
+            cell(6, -120.0, false),
+        ];
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 5, Some(5)), 0);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 1, Some(5)), 1);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 2, Some(5)), 2);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 4, Some(5)), -1);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 3, Some(5)), -2);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 6, Some(5)), 0);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 1, None), 0);
     }
 }

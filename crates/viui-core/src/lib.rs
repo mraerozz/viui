@@ -888,6 +888,7 @@ struct RuntimeState {
     pending_key_release: Option<u8>,
     diagnostic_key: Option<fn(&ViuiMod, u8, bool) -> bool>,
     pending_pause: Option<Request<PauseAction>>,
+    pending_game_target: Option<Request<PauseNavTarget>>,
     drawer: PauseDrawer,
     pause_generation: u64,
     live_pause_rows: Vec<PauseRowInfo>,
@@ -1595,6 +1596,7 @@ impl ViuiMod {
     fn sync_pause_mode(&self, rt: &mut RuntimeState) {
         rt.pending_replace_esc_sync = false;
         rt.pending_pause = None;
+        rt.pending_game_target = None;
         let replace = rt.drawer.switch_mode(&rt.pause_dashboard, &mut rt.luau, &mut rt.input);
         self.hooks.set_pause_yielding(true);
         HookBridge::set_pause_subdrawer_active(false);
@@ -1607,6 +1609,7 @@ impl ViuiMod {
     fn request_drawer_cancel(&self, rt: &mut RuntimeState) {
         rt.drawer.cancel(Instant::now());
         rt.pending_pause = None;
+        rt.pending_game_target = None;
         rt.clear_game_capture();
         self.hooks.set_pause_yielding(true);
     }
@@ -1721,7 +1724,11 @@ impl ViuiMod {
             rt.pause_dashboard.provider = None;
             rt.pause_dashboard.reset_focus();
             rt.pending_pause = None;
+            rt.pending_game_target = None;
             return;
+        }
+        if rt.editor.open || rt.alert.active {
+            rt.pending_game_target = None;
         }
         // Never dispatch from the display cache. Reconcile idle rows periodically.
         if rt.pause_generation != generation
@@ -1736,6 +1743,21 @@ impl ViuiMod {
                 rt.pause_dashboard.remember_parent(&rt.live_pause_rows);
             }
             rt.last_pause_rows_poll = Instant::now();
+        }
+        if game && rt.pending_pause.is_none()
+            && let Some(pending) = rt.pending_game_target.take()
+            && Instant::now() < pending.deadline
+        {
+            if let Some(row) = resolve_pending_game_row(&rt.live_pause_rows, pending.action) {
+                if row.actionable() {
+                    rt.pending_pause = Some(Request::new(generation, PauseAction::Row {
+                        row,
+                        from_game: true,
+                    }));
+                }
+            } else {
+                rt.pending_game_target = Some(pending);
+            }
         }
         let Some(mut req) = rt.pending_pause.take() else {
             return;
@@ -1788,22 +1810,25 @@ impl ViuiMod {
                 if rt.pause_dashboard.provider.and_then(|p| p.available(*t)) == Some(false) {
                     return;
                 }
-                let game_action = match *t {
-                    PauseNavTarget::SaveGame => Some("save"),
-                    PauseNavTarget::LoadGame => Some("load"),
-                    PauseNavTarget::NewGame => Some("new"),
-                    _ => None,
-                };
-                if let Some(action) = game_action
-                    && let Some(live) = rt
-                        .live_pause_rows
-                        .iter()
-                        .find(|r| r.kind == PauseRowKind::GameSubdrawer && r.game_action == Some(action))
-                    && !live.actionable()
-                {
-                    return;
+                if root && !game && is_game_subdrawer_target(*t) {
+                    // Never fire Save/Load/New directly from Pause Root; enter native Game first.
+                    let mut pending = Request::new(generation, *t);
+                    pending.deadline = Instant::now() + Duration::from_millis(2500);
+                    rt.pending_game_target = Some(pending);
+                    req.action = PauseAction::Navigate(PauseNavTarget::Game);
+                    Some(PauseNavTarget::Game)
+                } else {
+                    if let Some(action) = game_subdrawer_action(*t)
+                        && let Some(live) = rt
+                            .live_pause_rows
+                            .iter()
+                            .find(|r| r.kind == PauseRowKind::GameSubdrawer && r.game_action == Some(action))
+                        && !live.actionable()
+                    {
+                        return;
+                    }
+                    Some(*t)
                 }
-                Some(*t)
             }
             PauseAction::Row { row, .. } if row.kind == PauseRowKind::Core => {
                 fwui_hooks::core_pause_target(row.id)
@@ -1879,6 +1904,7 @@ impl ViuiMod {
         }
         let (ok, rc, sent) = match &req.action {
             PauseAction::Resume => {
+                rt.pending_game_target = None;
                 transitions::clear_curtain();
                 transitions::close_handoff();
                 let rc = self.hooks.resume_pause_menu_diag(mem);
@@ -2275,6 +2301,7 @@ impl ViuiMod {
                 pending_key_release: None,
                 diagnostic_key: None,
                 pending_pause: None,
+                pending_game_target: None,
                 drawer: PauseDrawer::default(),
                 pause_generation: 0,
                 live_pause_rows: Vec::new(),
@@ -3629,6 +3656,7 @@ impl ViuiMod {
         let hud_snap = rt.game_state.hud.clone();
 
         let RuntimeState {
+            keypad,
             packs,
             input,
             editor,
@@ -4417,6 +4445,19 @@ impl ViuiMod {
             }
         }
 
+        // 4c. Unobtrusive borderless native-style keypad controls hint beside the 3D keypad.
+        if keypad.is_active()
+            && !editor.open
+            && !pause_open
+            && !game_active
+            && !alert_active
+            && !radio_panel.open
+            && !weapon_panel.open
+            && !vehicle_panel.open
+        {
+            keypad_input::render_hint(surface);
+        }
+
         // Drain validated actions queued by Luau render hooks.
         for act in luau_actions_queue {
             match act {
@@ -4424,13 +4465,6 @@ impl ViuiMod {
                     if owner == QuickSelectOwner::Vehicle && let Some(menu) = vehicle_menu
                         && menu.allows(action)
                     {
-                        if let vehicle_menu::MenuAction::Tab(i) = action {
-                            menu.tab = match i {
-                                0 => vehicle_menu::VehicleMenuTab::Vehicle,
-                                1 => vehicle_menu::VehicleMenuTab::Radio,
-                                _ => vehicle_menu::VehicleMenuTab::OnDemand,
-                            };
-                        }
                         *pending_vehicle = Some((menu.generation, action));
                     }
                 }
@@ -8428,6 +8462,53 @@ mod tests {
             true,
         ));
     }
+
+    #[test]
+    fn game_subdrawer_target_chaining_resolves_only_matching_live_row() {
+        assert!(is_game_subdrawer_target(PauseNavTarget::SaveGame));
+        assert!(is_game_subdrawer_target(PauseNavTarget::LoadGame));
+        assert!(is_game_subdrawer_target(PauseNavTarget::NewGame));
+        assert!(!is_game_subdrawer_target(PauseNavTarget::Settings));
+        assert!(!is_game_subdrawer_target(PauseNavTarget::Game));
+
+        let mut save = fwui_hooks::test_pause_core(0xEB64_30A1_770F_1A11);
+        save.kind = PauseRowKind::GameSubdrawer;
+        save.game_action = Some("save");
+        let mut load = fwui_hooks::test_pause_core(0x42CB_BD79_770F_1A11);
+        load.kind = PauseRowKind::GameSubdrawer;
+        load.game_action = Some("load");
+        assert!(resolve_pending_game_row(&[load.clone()], PauseNavTarget::SaveGame).is_none());
+        assert_eq!(
+            resolve_pending_game_row(&[load, save.clone()], PauseNavTarget::SaveGame)
+                .as_ref()
+                .map(|r| r.id),
+            Some(save.id)
+        );
+    }
+}
+
+fn game_subdrawer_action(target: PauseNavTarget) -> Option<&'static str> {
+    match target {
+        PauseNavTarget::SaveGame => Some("save"),
+        PauseNavTarget::LoadGame => Some("load"),
+        PauseNavTarget::NewGame => Some("new"),
+        _ => None,
+    }
+}
+
+fn is_game_subdrawer_target(target: PauseNavTarget) -> bool {
+    game_subdrawer_action(target).is_some()
+}
+
+fn resolve_pending_game_row(
+    live_rows: &[PauseRowInfo],
+    target: PauseNavTarget,
+) -> Option<PauseRowInfo> {
+    let action = game_subdrawer_action(target)?;
+    live_rows
+        .iter()
+        .find(|r| r.kind == PauseRowKind::GameSubdrawer && r.game_action == Some(action))
+        .cloned()
 }
 
 fn should_hold_qs_closing(

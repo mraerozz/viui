@@ -28,7 +28,6 @@ const GAME_ACTIONS: [(&str, PauseNavTarget); 3] = [
 pub struct PauseDashboardOutput {
     pub resume_game: bool,
     pub drawer_back: bool,
-    open_game: bool,
     open_customize: bool,
     pub open_hotbar: bool,
     pub activate_native: Option<PauseNavTarget>,
@@ -88,10 +87,6 @@ impl TopBtn<'_> {
         match self {
             Self::Customize => out.open_customize = true,
             Self::Resume => out.resume_game = true,
-            Self::Native(PauseNavTarget::Game) => out.open_game = true,
-            Self::Live(row) if crate::fwui_hooks::core_pause_target(row.id) == Some(PauseNavTarget::Game) => {
-                out.open_game = true
-            }
             Self::Native(target) => out.activate_native = Some(*target),
             Self::Live(row) => out.activate_row = Some((*row).clone()),
         }
@@ -217,7 +212,6 @@ pub struct PauseDashboard {
     pub provider: Option<PauseProviderSnapshot>,
     focus: TopFocus,
     parent_labels: Vec<ParentLabel>,
-    local_game: bool,
     customize: bool,
     pack_page: usize,
     row: Option<usize>,
@@ -263,7 +257,6 @@ impl PauseDashboard {
             provider: None,
             focus: TopFocus::default(),
             parent_labels: Vec::new(),
-            local_game: false,
             customize: false,
             pack_page: 0,
             row: None,
@@ -276,16 +269,14 @@ impl PauseDashboard {
         self.focus = TopFocus::default();
         self.customize = false;
         self.activity_scroll = 0.;
-        self.local_game = false;
         self.row = None;
     }
 
     pub fn leave_game(&mut self) -> bool {
-        if !self.local_game && !self.customize {
+        if !self.customize {
             return false;
         }
         self.customize = false;
-        self.local_game = false;
         self.row = None;
         true
     }
@@ -304,13 +295,6 @@ impl PauseDashboard {
                 })
                 .collect();
         }
-    }
-
-    fn open_local_game(&mut self, rows: &[PauseRowInfo]) {
-        self.remember_parent(rows);
-        self.local_game = true;
-        self.row = None;
-        self.game_keys(MenuKeys::default(), rows, &mut PauseDashboardOutput::default());
     }
 
     fn game_keys(&mut self, keys: MenuKeys, rows: &[PauseRowInfo], out: &mut PauseDashboardOutput) {
@@ -450,7 +434,7 @@ impl PauseDashboard {
     ) {
         let g = PauseLayout::new(surface.width, surface.height);
         let s = g.s;
-        let game = native_game || self.local_game;
+        let game = native_game;
         let root = !game && !self.customize;
         let edge = if self.customize {
             g.tools
@@ -691,9 +675,6 @@ impl PauseDashboard {
                     out,
                 );
             }
-        }
-        if out.open_game {
-            self.open_local_game(live_rows);
         }
         if out.open_customize {
             self.customize = true;
@@ -1126,7 +1107,7 @@ fn game_drawer_retains_only_parent_labels_and_marks_new_game_at_rest() {
         0x8065_6909_770F_1A11,
     ]
     .map(crate::fwui_hooks::test_pause_core);
-    pause.open_local_game(&rows);
+    pause.remember_parent(&rows);
     rows[0].label.clear();
     pause.remember_parent(&[]);
     let labels = pause
@@ -1218,12 +1199,12 @@ fn pause_routes_game_and_paginated_pack_clicks_without_replaying_enter() {
         left_pressed: true,
         ..Default::default()
     };
-    let mut draw = |p: &mut PauseDashboard, keys, pointer| {
+    let mut draw = |p: &mut PauseDashboard, native_game, keys, pointer| {
         let mut out = PauseDashboardOutput::default();
         let theme = packs.active_pack().theme.resolve();
         p.render_navigation(
             keys,
-            false,
+            native_game,
             &ov,
             &mut fonts,
             pointer,
@@ -1241,23 +1222,21 @@ fn pause_routes_game_and_paginated_pack_clicks_without_replaying_enter() {
         );
         out
     };
-    let result = draw(&mut pause, MenuKeys::default(), click(g.rail.row(2)));
-    assert!(pause.local_game && result.activate_native.is_none());
-    let result = draw(&mut pause, MenuKeys::default(), click(g.game_row(1)));
+    let result = draw(&mut pause, false, MenuKeys::default(), click(g.rail.row(2)));
+    assert_eq!(result.activate_native, Some(PauseNavTarget::Game));
+    let result = draw(&mut pause, true, MenuKeys::default(), click(g.game_row(1)));
     assert_eq!(result.activate_native, Some(PauseNavTarget::LoadGame));
-    draw(&mut pause, MenuKeys::default(), click(g.footer));
-    assert!(pause.local_game);
-    draw(&mut pause, MenuKeys::default(), click(g.dismissal));
-    assert!(!pause.local_game);
-    draw(&mut pause, MenuKeys::default(), click(g.footer));
+    let result = draw(&mut pause, true, MenuKeys::default(), click(g.dismissal));
+    assert!(result.drawer_back);
+    draw(&mut pause, false, MenuKeys::default(), click(g.footer));
     assert!(pause.customize);
     let next = MenuKeys {
         tab_next: true,
         ..Default::default()
     };
-    draw(&mut pause, next, PointerFrame::default());
+    draw(&mut pause, false, next, PointerFrame::default());
     assert_eq!(pause.pack_page, 1);
-    let result = draw(&mut pause, MenuKeys::default(), click(g.tool_row(8, 8, 9)));
+    let result = draw(&mut pause, false, MenuKeys::default(), click(g.tool_row(8, 8, 9)));
     assert!(result.pack_changed && !pause.customize);
     assert_eq!(packs.active_pack().manifest.id, "z-extra");
 }
@@ -1378,16 +1357,17 @@ fn activity_only_appears_with_live_actions() {
 }
 
 #[test]
-fn game_top_button_stays_local_and_keyboard_activates_each_card() {
+fn game_top_button_requests_native_drawer_and_keyboard_activates_each_card() {
     let rows = [crate::fwui_hooks::test_pause_core(0x2455_B2A6_770F_1A11)];
     let mut dashboard = PauseDashboard::default();
     let mut out = PauseDashboardOutput::default();
     let items = top_items(&rows, false);
     dashboard.focus.cycle(&items, false);
     items[dashboard.focus.index].1.activate(&mut out);
-    assert!(out.open_game && out.activate_native.is_none() && out.activate_row.is_none());
-    dashboard.open_local_game(&rows);
-    assert!(dashboard.local_game);
+    assert_eq!(out.activate_row.as_ref().map(|r| r.id), Some(0x2455_B2A6_770F_1A11));
+    assert_eq!(out.activate_native, None);
+    dashboard.row = None;
+    dashboard.game_keys(MenuKeys::default(), &rows, &mut PauseDashboardOutput::default());
     for (_, target) in GAME_ACTIONS {
         let mut out = PauseDashboardOutput::default();
         dashboard.game_keys(
@@ -1409,6 +1389,7 @@ fn game_top_button_stays_local_and_keyboard_activates_each_card() {
         );
     }
     assert_eq!(dashboard.row, Some(0));
+    dashboard.customize = true;
     assert!(dashboard.leave_game());
     assert!(!dashboard.leave_game());
     assert_eq!(dashboard.row, None);
@@ -1426,7 +1407,8 @@ fn game_focus_skips_disabled_cards_and_can_activate_a_live_mission() {
     disabled.kind = PauseRowKind::GameSubdrawer;
     disabled.game_action = Some("save");
     let rows = [disabled];
-    dashboard.open_local_game(&rows);
+    dashboard.row = None;
+    dashboard.game_keys(MenuKeys::default(), &rows, &mut PauseDashboardOutput::default());
     assert_eq!(dashboard.row, Some(1));
     let mut out = PauseDashboardOutput::default();
     dashboard.game_keys(
