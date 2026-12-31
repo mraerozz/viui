@@ -913,6 +913,259 @@ impl SubsJson {
     }
 }
 
+// ABI verified 0xb7b740..0xb7b805: D+0x1c selects direct D+0x28, adjusted, or metadata.
+fn effective_self(raw: usize, descriptor: u32) -> Option<usize> {
+    match descriptor {
+        0..=0x3fff_ffff => Some(raw),
+        0x4000_0000..=0x7fff_ffff => raw.checked_add(8),
+        _ => None,
+    }
+}
+
+// ABI verified 0x3de5857..0x3de5862: module+0x148 points to 24-byte reference records.
+fn modref_entry_addr(refs: usize, index: usize) -> Option<usize> {
+    refs.checked_add(index.checked_mul(0x18)?)
+}
+
+// ABI verified 0xb7b740..0xb7b805: snapshot starts at D+0x10, before the entry at D+0x18.
+#[derive(Clone, Copy)]
+struct Delegate([u8; 32]);
+
+impl Delegate {
+    fn entry(self) -> u32 {
+        word_at(&self.0, 8)
+    }
+
+    fn descriptor(self) -> u32 {
+        word_at(&self.0, 12)
+    }
+
+    fn module(self) -> Option<usize> {
+        let p = addr_at(&self.0, 16);
+        is_canonical_ptr(p).then_some(p)
+    }
+
+    fn raw(self) -> usize {
+        addr_at(&self.0, 24)
+    }
+
+    fn receiver(self) -> Option<usize> {
+        let raw = self.raw();
+        if !is_canonical_ptr(raw) {
+            return None;
+        }
+        effective_self(raw, self.descriptor()).filter(|&p| is_canonical_ptr(p))
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let digits = b"0123456789abcdef";
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        hex.push(digits[(b >> 4) as usize] as char);
+        hex.push(digits[(b & 15) as usize] as char);
+    }
+    hex
+}
+
+// Keep indices relative to the object so omitted pointer cells leave gaps.
+fn scalar_cells(bytes: &[u8]) -> Vec<(usize, i64)> {
+    (1..bytes.len() / 8)
+        .filter_map(|i| scalar(addr_at(bytes, i * 8) as u64).map(|v| (i, v)))
+        .collect()
+}
+
+// The same range checks apply to live reads and to offline snapshot tests.
+struct Probe<F>(F);
+
+impl<F: Fn(usize, &mut [u8]) -> bool> Probe<F> {
+    fn bytes<const N: usize>(&self, base: Option<usize>, offset: usize) -> Option<[u8; N]> {
+        let addr = base.filter(|&p| is_canonical_ptr(p))?.checked_add(offset)?;
+        let end = addr.checked_add(N.checked_sub(1)?)?;
+        let mut bytes = [0; N];
+        (is_canonical_ptr(end) && (self.0)(addr, &mut bytes)).then_some(bytes)
+    }
+
+    fn pointer(&self, base: Option<usize>, offset: usize) -> Option<usize> {
+        let p = usize::from_le_bytes(self.bytes(base, offset)?);
+        is_canonical_ptr(p).then_some(p)
+    }
+
+    // ABI verified 0x0d6422/0x0d66ad: physical controller offsets include the managed header.
+    fn controller(
+        &self,
+        delegate: Option<Delegate>,
+        listing: Option<(usize, usize)>,
+    ) -> (Value, Value) {
+        let object = delegate.and_then(Delegate::receiver);
+        let data = self.bytes::<0x1f0>(object, 0);
+        let field = |off| data.as_ref().map(|d| word_at(d, off));
+        let address = |off| data.as_ref().map(|d| addr_at(d, off));
+        // ABI verified 0x1ea535: backing array, read index, count and mutation count.
+        let queue = self.bytes::<0x20>(address(0xd0), 0);
+        let queue_field = |off| queue.as_ref().map(|q| word_at(q, off));
+        let limit_len = self.bytes(address(0xf0), 8).map(u32::from_le_bytes);
+        let k = address(0x1e8);
+        let meta = self.pointer(k, 0);
+        let mut summary = json!({
+            "receiver_descriptor":delegate.map(Delegate::descriptor),"self_ptr_ok":data.is_some(),
+            "flags_c0":field(0xc0),"horiz_c4":field(0xc4).map(|v| v as i32),
+            "vert_c8":field(0xc8).map(|v| v as i32),"last_button_d8":field(0xd8).map(|v| v as i32),
+            "queue_count":queue_field(0x18),"limit_len":limit_len,"k_ok":meta.is_some()
+        });
+        if let Some((base, size)) = listing {
+            // Preserve the original 32-cell listing after the header.
+            summary["receiver_scalars"] = json!(
+                data.as_ref()
+                    .map(|d| scalar_cells(&d[..8 + 32 * 8]))
+                    .unwrap_or_default()
+            );
+            summary["receiver_vtbl_rva"] = json!(
+                address(8)
+                    .and_then(|v| v.checked_sub(base))
+                    .filter(|&rva| rva < size)
+            );
+            return (summary, Value::Null);
+        }
+        summary["self_ptr"] = json!(object);
+        summary["queue_d0"] = json!(address(0xd0));
+        summary["queue"] = json!({
+            "backing_array":queue.as_ref().map(|q| addr_at(q, 8)),
+            "read_idx":queue_field(0x10),"count":queue_field(0x18),"mut_cnt":queue_field(0x1c)
+        });
+        summary["limit_f0"] = json!(address(0xf0));
+        summary["feedback_150"] = json!(address(0x150));
+        summary["continuation_158"] = json!(address(0x158));
+        summary["k_1e8"] = json!(k);
+        summary["scalars"] = json!(data.as_ref().map(|d| scalar_cells(d)));
+
+        // ABI verified 0x3de41e7..0x3de4207: K[0] is type metadata, +0x58 is a qword table.
+        // Capture a bounded prefix without guessing the interface resolver's slot mapping.
+        let table = self.pointer(meta, 0x58);
+        let vm = json!({
+            "type_meta":meta,"scalars":self.bytes::<256>(k,0).map(|d| scalar_cells(&d)),
+            "interface_table":table,
+            "interface_table_hex":self.bytes::<256>(table,0).map(|d| hex_bytes(&d))
+        });
+        (summary, vm)
+    }
+
+    // ABI verified 0x53f357e/0x3de5857..0x3de5878: count, refs, target module and code.
+    fn modref_code(&self, module: Option<usize>, index: usize) -> Option<usize> {
+        let count = u32::from_le_bytes(self.bytes(module, 0x144)?) as usize;
+        if index >= count {
+            return None;
+        }
+        let refs = self.pointer(module, 0x148)?;
+        let target = self.pointer(modref_entry_addr(refs, index), 0);
+        self.pointer(target, 0xe8)
+    }
+
+    fn slice<const N: usize>(&self, code: Option<usize>, offset: usize) -> Value {
+        let data = self.bytes::<N>(code, offset);
+        json!({"ok":data.is_some(),"offset":offset,"len":N,"hex":data.map(|d| hex_bytes(&d))})
+    }
+
+    fn inspect_json(
+        &self,
+        selected: Option<(u32, Delegate)>,
+        truncated: bool,
+    ) -> Result<String, String> {
+        let delegate = selected.map(|(_, d)| d);
+        let module = delegate.and_then(Delegate::module);
+        let (summary, vm) = self.controller(delegate, None);
+        // ABI verified 0x3de58d7..0x3de5901: switch offsets are relative to *(module+0xf0).
+        let switch = self.bytes::<24>(self.pointer(module, 0xf0), 0xf1713);
+        let out = json!({
+            "version":2,"found":selected.is_some(),"truncated":truncated,
+            "action_hash":selected.map(|(hash,_)| format!("{hash:#010x}")),
+            "entry_offset":delegate.map(Delegate::entry),
+            "delegate_raw_hex":delegate.map(|d| hex_bytes(&d.0[8..])),
+            "self_summary":summary,"keypad_vm":vm,"switch_table_hex":switch.map(|d| hex_bytes(&d)),
+            "bytecodes":{
+                "modref0_0xd6a78":self.slice::<512>(self.modref_code(module,0),0xd6a78),
+                "modref2_0x1ea535":self.slice::<384>(self.modref_code(module,2),0x1ea535),
+                "primary_0xd66ad":self.slice::<512>(self.pointer(module,0xe8),0xd66ad)
+            }
+        })
+        .to_string();
+        if out.len() >= LIMIT {
+            return Err("keypad inspection exceeded output limit".into());
+        }
+        Ok(out)
+    }
+}
+
+// ABI verified 0x0d6422: Story000 keypad controller entry, preferred over other handlers.
+const KEYPAD_ENTRY: u32 = 0x0d6422;
+
+struct Inspection {
+    selected: Option<(u32, Delegate)>,
+    remaining: usize,
+}
+
+impl Inspection {
+    fn new() -> Self {
+        Self {
+            selected: None,
+            remaining: 65536,
+        }
+    }
+
+    fn consider(
+        &mut self,
+        hash: u32,
+        name: Option<u32>,
+        read_delegate: impl FnOnce() -> Option<Delegate>,
+    ) {
+        self.remaining = self.remaining.saturating_sub(1);
+        if name == Some(0x5b5e_effe)
+            && let Some(d) = read_delegate()
+            && (self.selected.is_none() || d.entry() == KEYPAD_ENTRY)
+        {
+            self.selected = Some((hash, d));
+        }
+    }
+
+    fn exact(&self) -> bool {
+        self.selected
+            .is_some_and(|(_, d)| d.entry() == KEYPAD_ENTRY)
+    }
+}
+
+enum SubOutput {
+    List(SubsJson),
+    Inspect(Inspection),
+}
+
+impl SubOutput {
+    fn done(&self) -> bool {
+        match self {
+            Self::List(report) => report.remaining == 0,
+            Self::Inspect(scan) => scan.exact() || scan.remaining == 0,
+        }
+    }
+
+    fn finish(self, active: u32, watched: u32, truncated: bool) -> Result<String, String> {
+        match self {
+            Self::List(mut report) => {
+                report.truncated |= truncated;
+                Ok(report.finish(active, watched))
+            }
+            Self::Inspect(scan) => Probe(safe_read_bytes).inspect_json(
+                scan.selected,
+                truncated || (scan.remaining == 0 && !scan.exact()),
+            ),
+        }
+    }
+}
+
+struct WatchedAction {
+    address: usize,
+    hash: u32,
+    row: usize,
+}
+
 struct SubContext {
     base: usize,
     image_size: usize,
@@ -921,79 +1174,77 @@ struct SubContext {
 }
 
 impl SubContext {
-    fn receiver(&self, raw: usize) -> (Option<usize>, Vec<(usize, i64)>) {
-        let Some(object) = u32::try_from(raw)
-            .ok()
-            .and_then(|h| managed(self.runtime, h))
-        else {
-            return (None, Vec::new());
-        };
-        let vtable = ptr(object + 8)
-            .and_then(|v| v.checked_sub(self.base))
-            .filter(|&rva| rva < self.image_size);
-        // Keep cell indices relative to the object so omitted pointer cells leave gaps.
-        let mut cells = Vec::new();
-        if let Some(data) = read::<256>(object + 8) {
-            for i in 0..32 {
-                if let Some(value) = scalar(addr_at(&data, i * 8) as u64) {
-                    cells.push((i + 1, value));
-                }
-            }
-        }
-        (vtable, cells)
+    fn receiver(&self, delegate: Option<Delegate>) -> Value {
+        let (summary, _) =
+            Probe(safe_read_bytes).controller(delegate, Some((self.base, self.image_size)));
+        summary
     }
 
     // ABI verified 0x223195d..0x2231974/0x2231aee: delegate handle, execution context, thread ID.
+    fn delegate(&self, record: &[u8; 12]) -> Option<Delegate> {
+        let d = managed(self.runtime, word_at(record, 0))?;
+        read(d.checked_add(0x10)?).map(Delegate)
+    }
+
     fn subscriber(&self, record: &[u8; 12], owner: u32) -> Value {
         let thread_id = word_at(record, 8);
         let name = self.names.get(&thread_id).copied();
-        let descriptor =
-            managed(self.runtime, word_at(record, 0)).and_then(|d| read::<32>(d + 0x10));
-        let module = descriptor
-            .as_ref()
-            .map(|d| addr_at(d, 16))
-            .filter(|&p| is_canonical_ptr(p));
+        let delegate = self.delegate(record);
+        let module = delegate.and_then(Delegate::module);
         let code = module.and_then(Module::read);
         if let (Some(hash), Some(m)) = (name, code) {
             m.remember(hash);
         }
-        let receiver = descriptor.as_ref().map(|d| addr_at(d, 24));
-        let (vtbl, cells) = receiver.map(|r| self.receiver(r)).unwrap_or_default();
-        json!({
-            "owner_thread_id":owner,"thread_id":thread_id,"name_hash":name.map(|h| format!("{h:#010x}")),
-            "exec_ctx":word_at(record,4),
-            "is_multicast":descriptor.as_ref().map(|d| addr_at(d,0) != 0),
-            "entry_offset":descriptor.as_ref().map(|d| word_at(d,8) as i32),
-            "module_id":code.map(|m| m.id).or_else(|| module.and_then(|m| word(m+0x10))),
-            "bytecode_base_ok":code.is_some(),"receiver_raw":receiver,
-            "receiver_vtbl_rva":vtbl,"receiver_scalars":cells
-        })
+        let mut row = self.receiver(delegate);
+        row["owner_thread_id"] = json!(owner);
+        row["thread_id"] = json!(thread_id);
+        row["name_hash"] = json!(name.map(|h| format!("{h:#010x}")));
+        row["exec_ctx"] = json!(word_at(record, 4));
+        row["is_multicast"] = json!(delegate.map(|d| addr_at(&d.0, 0) != 0));
+        row["entry_offset"] = json!(delegate.map(|d| d.entry() as i32));
+        row["module_id"] = json!(
+            code.map(|m| m.id)
+                .or_else(|| module.and_then(|m| word(m + 0x10)))
+        );
+        row["bytecode_base_ok"] = json!(code.is_some());
+        row["receiver_raw"] = json!(delegate.map(Delegate::raw));
+        row
     }
 
     // ABI verified 0x2231602/0x2231930..0x2231974: embedded native +8, array at O+0x18, stride 12.
     fn subscribers(
         &self,
         handle: u32,
-        action: usize,
-        row: usize,
-        report: &mut SubsJson,
+        action: &WatchedAction,
+        output: &mut SubOutput,
     ) -> Option<()> {
         let object = managed(self.runtime, handle)?;
         let data = read::<0x44>(object)?;
         if addr_at(&data, 8) != self.base + RVA_SCRIPT_ACTION_VTABLE
-            || addr_at(&data, 0x38) != action
+            || addr_at(&data, 0x38) != action.address
         {
             return None;
         }
         let count = word_at(&data, 0x14) as usize;
         let records = addr_at(&data, 0x18);
         let owner = word_at(&data, 0x40);
-        // Each successful record consumes the shared JSON budget. Stop on the first failed read.
         for i in 0..count {
             let record = array_record(records, i)?;
-            let sub = self.subscriber(&record, owner);
-            if report.push(Some(row), sub).is_none() {
-                report.remaining = 0;
+            match output {
+                SubOutput::List(report) => {
+                    if report
+                        .push(Some(action.row), self.subscriber(&record, owner))
+                        .is_none()
+                    {
+                        report.remaining = 0;
+                    }
+                }
+                SubOutput::Inspect(scan) => {
+                    let name = self.names.get(&word_at(&record, 8)).copied();
+                    scan.consider(action.hash, name, || self.delegate(&record));
+                }
+            }
+            if output.done() {
                 break;
             }
         }
@@ -1007,9 +1258,9 @@ fn script_callback(base: usize, record: &[u8; 32]) -> bool {
 }
 
 // Bound total reads even if a mutable table or several nested counts are inconsistent.
-fn bounded_count(count: u32, budget: &mut usize, report: &mut SubsJson) -> usize {
+fn bounded_count(count: u32, budget: &mut usize, truncated: &mut bool) -> usize {
     let n = (count as usize).min(*budget);
-    report.truncated |= n != count as usize;
+    *truncated |= n != count as usize;
     *budget -= n;
     n
 }
@@ -1034,25 +1285,30 @@ fn array_record<const N: usize>(array: usize, index: usize) -> Option<[u8; N]> {
     read(array.checked_add(index.checked_mul(N)?)?)
 }
 
-fn subs(base: usize, image_size: usize) -> Result<String, String> {
+fn subs(base: usize, image_size: usize, inspect: bool) -> Result<String, String> {
     let runtime = title_tls()
         .and_then(cache_runtime)
         .unwrap_or_else(|| SCRIPT_RUNTIME_PTR.load(Ordering::Acquire));
     let runtime_ok = is_canonical_ptr(runtime) && read::<8>(runtime + 0x1590).is_some();
-    let mut report = SubsJson::new(runtime_ok);
+    let mut output = if inspect {
+        SubOutput::Inspect(Inspection::new())
+    } else {
+        SubOutput::List(SubsJson::new(runtime_ok))
+    };
+    let mut truncated = inspect && !runtime_ok;
     let count = word(base + RVA_ACTION_COUNT).ok_or("action count unavailable")?;
     if count == 0 {
-        return Ok(report.finish(0, 0));
+        return output.finish(0, 0, truncated);
     }
     let array = ptr(base + RVA_ACTION_ARRAY).ok_or("action array unavailable")?;
     let mut matches = HashMap::new();
     let (mut active, mut watched) = (0, 0);
     let mut callbacks = 65536;
     // ABI verified 0x10e68f2/0x501bc50: 0x160-byte actions, active bit at +0x158.
-    for i in 0..bounded_count(count, &mut 65536, &mut report) {
+    for i in 0..bounded_count(count, &mut 65536, &mut truncated) {
         let action = array + i * 0x160;
         let Some(data) = read::<0x160>(action) else {
-            report.truncated = true;
+            truncated = true;
             continue;
         };
         if data[0x158] & 2 == 0 {
@@ -1066,12 +1322,24 @@ fn subs(base: usize, image_size: usize) -> Result<String, String> {
         watched += 1;
         let index = u16::from_le_bytes([data[0x12c], data[0x12d]]);
         let generation = data[0x12e];
+        // Inspection must search beyond the point where a subscriber listing would fill up.
+        let SubOutput::List(report) = &mut output else {
+            matches.insert(
+                (index, generation),
+                WatchedAction {
+                    address: action,
+                    hash,
+                    row: 0,
+                },
+            );
+            continue;
+        };
         let count = word_at(&data, 0x84);
         let records = addr_at(&data, 0x88);
         let mut has_script_cb = false;
-        for j in 0..bounded_count(count, &mut callbacks, &mut report) {
+        for j in 0..bounded_count(count, &mut callbacks, &mut truncated) {
             let Some(record) = array_record(records, j) else {
-                report.truncated = true;
+                truncated = true;
                 break;
             };
             if script_callback(base, &record) {
@@ -1083,18 +1351,25 @@ fn subs(base: usize, image_size: usize) -> Result<String, String> {
             "generation":generation,"active":true,"callback_count":count,"has_script_cb":has_script_cb,
             "secondary_count":word_at(&data,0x14c),"object_count":null,"subscribers":[]});
         if let Some(row) = report.push(None, entry) {
-            matches.insert((index, generation), (action, row));
+            matches.insert(
+                (index, generation),
+                WatchedAction {
+                    address: action,
+                    hash,
+                    row,
+                },
+            );
         }
     }
 
     let groups = word(base + RVA_SCRIPT_SUB_GROUPS).ok_or("registry count unavailable")?;
     if groups == 0 || matches.is_empty() {
-        return Ok(report.finish(active, watched));
+        return output.finish(active, watched, truncated);
     }
     let array = ptr(base + RVA_SCRIPT_SUB_ARRAY).ok_or("registry unavailable")?;
     let scripts = if runtime_ok {
         active_scripts(base).unwrap_or_else(|_| {
-            report.truncated = true;
+            truncated = true;
             Vec::new()
         })
     } else {
@@ -1110,39 +1385,46 @@ fn subs(base: usize, image_size: usize) -> Result<String, String> {
             .collect(),
     };
     let mut handles = 65536;
-    for i in 0..bounded_count(groups, &mut 8192, &mut report) {
+    for i in 0..bounded_count(groups, &mut 8192, &mut truncated) {
         let Some(group) = array_record(array, i) else {
-            report.truncated = true;
+            truncated = true;
             continue;
         };
         for (key, count, objects) in registry_entries(&group) {
-            let Some((action, row)) = matches.remove(&key) else {
+            let Some(action) = matches.remove(&key) else {
                 continue;
             };
-            // Replacing null by a u32 can cost up to six additional bytes.
-            let extra = count.to_string().len().saturating_sub(4);
-            if extra > report.remaining {
-                report.truncated = true;
+            if let SubOutput::List(report) = &mut output {
+                let row = action.row;
+                // Replacing null by a u32 can cost up to six additional bytes.
+                let extra = count.to_string().len().saturating_sub(4);
+                if extra > report.remaining {
+                    truncated = true;
+                    continue;
+                }
+                report.remaining -= extra;
+                report.out["script_subs"][row]["object_count"] = json!(count);
+            }
+            if !runtime_ok || output.done() {
+                truncated |= count > 0;
                 continue;
             }
-            report.remaining -= extra;
-            report.out["script_subs"][row]["object_count"] = json!(count);
-            if !runtime_ok || report.remaining == 0 {
-                report.truncated |= count > 0;
-                continue;
-            }
-            for k in 0..bounded_count(count, &mut handles, &mut report) {
+            for k in 0..bounded_count(count, &mut handles, &mut truncated) {
                 let Some(raw) = array_record(objects, k) else {
-                    report.truncated = true;
+                    truncated = true;
                     break;
                 };
                 if ctx
-                    .subscribers(u32::from_le_bytes(raw), action, row, &mut report)
+                    .subscribers(u32::from_le_bytes(raw), &action, &mut output)
                     .is_none()
                 {
-                    report.truncated = true;
+                    truncated = true;
                 }
-                if report.remaining == 0 {
+                if output.done() {
+                    if inspect {
+                        return output.finish(active, watched, truncated);
+                    }
+                    // Continue recording object counts even after the listing fills.
                     break;
                 }
             }
@@ -1151,7 +1433,7 @@ fn subs(base: usize, image_size: usize) -> Result<String, String> {
             break;
         }
     }
-    Ok(report.finish(active, watched))
+    output.finish(active, watched, truncated)
 }
 
 fn bytecode_args(hash: &str, offset: &str, len: Option<&str>) -> Result<(u32, u32, usize), String> {
@@ -1182,7 +1464,6 @@ fn bytecode_args(hash: &str, offset: &str, len: Option<&str>) -> Result<(u32, u3
 }
 
 fn bytecode(hash: &str, offset: &str, len: Option<&str>) -> Result<String, String> {
-    use std::fmt::Write;
     let (hash, offset, len) = bytecode_args(hash, offset, len)?;
     let module = MODULES
         .lock()
@@ -1204,10 +1485,7 @@ fn bytecode(hash: &str, offset: &str, len: Option<&str>) -> Result<String, Strin
     {
         return Err("bytecode range unavailable".into());
     }
-    let mut hex = String::with_capacity(len * 2);
-    for b in &bytes[..len] {
-        write!(hex, "{b:02x}").unwrap();
-    }
+    let hex = hex_bytes(&bytes[..len]);
     Ok(
         json!({"name_hash":format!("{hash:#010x}"),"offset":offset,"len":len,"hex":hex})
             .to_string(),
@@ -1221,7 +1499,7 @@ pub(crate) fn command(host: Host, args: &[&str]) -> Result<String, String> {
     let base = GAME_BASE.load(Ordering::Acquire);
     if matches!(
         args,
-        ["on" | "scripts" | "dump" | "subs"] | ["bytecode", ..]
+        ["on" | "scripts" | "dump" | "subs" | "inspect"] | ["bytecode", ..]
     ) {
         if !fwui_hooks::is_supported_title_build(host) {
             return Err("unsupported title build".into());
@@ -1231,9 +1509,9 @@ pub(crate) fn command(host: Host, args: &[&str]) -> Result<String, String> {
         }
     }
     match args {
-        ["subs"] => {
+        ["subs" | "inspect"] => {
             MEMORY.get_or_init(|| host.memory());
-            return subs(base, host.title_image_size() as usize);
+            return subs(base, host.title_image_size() as usize, args == ["inspect"]);
         }
         ["bytecode", hash, offset, tail @ ..] if tail.len() <= 1 => {
             return bytecode(hash, offset, tail.first().copied());
@@ -1251,7 +1529,7 @@ pub(crate) fn command(host: Host, args: &[&str]) -> Result<String, String> {
         ["status" | "clear" | "dump"] => {}
         _ => {
             return Err(
-                "usage: mod.viui.keypad_trace on | off | clear | status | dump | scripts | subs | bytecode <hash_hex> <offset> [len]".into(),
+                "usage: mod.viui.keypad_trace on | off | clear | status | dump | scripts | subs | inspect | bytecode <hash_hex> <offset> [len]".into(),
             );
         }
     }
@@ -1321,6 +1599,171 @@ mod tests {
             action_hash: ACTIONS[0],
             source: Source::ActionState,
         }
+    }
+
+    #[test]
+    fn effective_self_handles_descriptor_ranges() {
+        let raw = 0x1_1234_5678;
+        for descriptor in [0, 0x3fff_ffff] {
+            assert_eq!(effective_self(raw, descriptor), Some(raw));
+        }
+        for descriptor in [0x4000_0000, 0x7fff_ffff] {
+            assert_eq!(effective_self(raw, descriptor), Some(raw + 8));
+            assert_eq!(effective_self(usize::MAX - 7, descriptor), None);
+        }
+        for descriptor in [0x8000_0000, u32::MAX] {
+            assert_eq!(effective_self(raw, descriptor), None);
+        }
+    }
+
+    #[test]
+    fn modref_entry_addr_math() {
+        assert_eq!(modref_entry_addr(0x1_0000_0000, 0), Some(0x1_0000_0000));
+        assert_eq!(modref_entry_addr(0x1_0000_0000, 2), Some(0x1_0000_0030));
+        assert_eq!(modref_entry_addr(usize::MAX - 23, 1), None);
+        assert_eq!(modref_entry_addr(0, usize::MAX / 24 + 1), None);
+    }
+
+    fn test_delegate(entry: u32, descriptor: u32, module: usize, raw: usize) -> Delegate {
+        let mut bytes = [0; 32];
+        bytes[8..12].copy_from_slice(&entry.to_le_bytes());
+        bytes[12..16].copy_from_slice(&descriptor.to_le_bytes());
+        bytes[16..24].copy_from_slice(&module.to_le_bytes());
+        bytes[24..].copy_from_slice(&raw.to_le_bytes());
+        Delegate(bytes)
+    }
+
+    #[test]
+    fn inspect_prefers_exact_story_entry_over_fallback() {
+        let mut scan = Inspection::new();
+        let fallback = test_delegate(1, 0, 0, 0);
+        let exact = test_delegate(KEYPAD_ENTRY, 0, 0, 0);
+        scan.consider(ACTIONS[0], Some(123), || Some(exact));
+        scan.consider(ACTIONS[0], None, || Some(exact));
+        scan.consider(ACTIONS[0], Some(0x5b5e_effe), || None);
+        assert!(scan.selected.is_none());
+        scan.consider(ACTIONS[1], Some(0x5b5e_effe), || Some(fallback));
+        assert_eq!(scan.selected.unwrap().0, ACTIONS[1]);
+        assert!(!scan.exact());
+        scan.consider(ACTIONS[2], Some(0x5b5e_effe), || Some(exact));
+        assert!(scan.exact());
+        assert_eq!(scan.selected.unwrap().0, ACTIONS[2]);
+    }
+
+    #[test]
+    fn inspect_json_stays_under_56k() {
+        let delegate = test_delegate(KEYPAD_ENTRY, 0x4000_0000, 0x20000, 0x1_0000_0000);
+        let mut controller = [0xff; 0x1f0];
+        controller[0xc8..0xcc].copy_from_slice(&(-2i32).to_le_bytes());
+        controller[0xd0..0xd8].copy_from_slice(&0x30000usize.to_le_bytes());
+        controller[0xf0..0xf8].copy_from_slice(&0x40000usize.to_le_bytes());
+        controller[0x1e8..].copy_from_slice(&0x50000usize.to_le_bytes());
+        let mut queue = [0; 32];
+        queue[8..16].copy_from_slice(&0x80000usize.to_le_bytes());
+        queue[0x10] = 4;
+        queue[0x18] = 3;
+        queue[0x1c] = 8;
+        let probe = Probe(|addr: usize, out: &mut [u8]| {
+            match addr {
+                0x1_0000_0008 => out.copy_from_slice(&controller),
+                0x30000 => out.copy_from_slice(&queue),
+                0x40008 => out.copy_from_slice(&9u32.to_le_bytes()),
+                0x50000 => {
+                    out.fill(0xff);
+                    out[..8].copy_from_slice(&0x60000usize.to_le_bytes());
+                }
+                0x60058 => out.copy_from_slice(&0x70000usize.to_le_bytes()),
+                0x70000 => out.fill(0xab),
+                0x20144 => out.copy_from_slice(&3u32.to_le_bytes()),
+                0x20148 => out.copy_from_slice(&0x90000usize.to_le_bytes()),
+                0x90000 => out.copy_from_slice(&0xa0000usize.to_le_bytes()),
+                0x90030 => out.copy_from_slice(&0xb0000usize.to_le_bytes()),
+                0xa00e8 => out.copy_from_slice(&0x100000usize.to_le_bytes()),
+                0xb00e8 => out.copy_from_slice(&0x200000usize.to_le_bytes()),
+                0x200e8 => out.copy_from_slice(&0x400000usize.to_le_bytes()),
+                0x200f0 => out.copy_from_slice(&0x500000usize.to_le_bytes()),
+                0x1d6a78 => out.fill(0x11),
+                0x3ea535 => out.fill(0x22),
+                0x4d66ad => out.fill(0x33),
+                0x5f1713 => out.fill(0x44),
+                _ => return false,
+            }
+            true
+        });
+        let (compact, _) = probe.controller(Some(delegate), Some((0x10000, 0x10000)));
+        assert_eq!(compact["receiver_descriptor"], 0x4000_0000);
+        assert_eq!(compact["self_ptr_ok"], true);
+        assert_eq!(compact["flags_c0"], u32::MAX);
+        assert_eq!(compact["horiz_c4"], -1);
+        assert_eq!(compact["vert_c8"], -2);
+        assert_eq!(compact["last_button_d8"], -1);
+        assert_eq!(compact["queue_count"], 3);
+        assert_eq!(compact["limit_len"], 9);
+        assert_eq!(compact["k_ok"], true);
+
+        let out = probe
+            .inspect_json(Some((ACTIONS[0], delegate)), false)
+            .unwrap();
+        assert!(out.len() < 56 * 1024);
+        let dump: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(dump["version"], 2);
+        assert_eq!(dump["found"], true);
+        assert_eq!(dump["action_hash"], format!("{:#010x}", ACTIONS[0]));
+        assert_eq!(dump["entry_offset"], KEYPAD_ENTRY);
+        assert_eq!(dump["delegate_raw_hex"], hex_bytes(&delegate.0[8..]));
+        assert_eq!(
+            dump["self_summary"]["queue"],
+            json!({
+                "backing_array":0x80000,"read_idx":4,"count":3,"mut_cnt":8
+            })
+        );
+        assert_eq!(dump["self_summary"]["self_ptr"], 0x1_0000_0008usize);
+        assert_eq!(dump["self_summary"]["scalars"][0], json!([1, -1]));
+        assert_eq!(dump["keypad_vm"]["scalars"][30], json!([31, -1]));
+        assert_eq!(dump["keypad_vm"]["type_meta"], 0x60000);
+        assert_eq!(dump["keypad_vm"]["interface_table_hex"], "ab".repeat(256));
+        assert_eq!(dump["switch_table_hex"], "44".repeat(24));
+        for (key, offset, len, byte) in [
+            ("modref0_0xd6a78", 0xd6a78, 512, "11"),
+            ("modref2_0x1ea535", 0x1ea535, 384, "22"),
+            ("primary_0xd66ad", 0xd66ad, 512, "33"),
+        ] {
+            assert_eq!(
+                dump["bytecodes"][key],
+                json!({
+                    "ok":true,"offset":offset,"len":len,"hex":byte.repeat(len)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn inspect_rejects_metadata_and_unreadable_ranges() {
+        let probe = Probe(|_: usize, _: &mut [u8]| -> bool { panic!("unexpected read") });
+        let missing: Value =
+            serde_json::from_str(&probe.inspect_json(None, false).unwrap()).unwrap();
+        assert_eq!(missing["found"], false);
+        for (descriptor, raw) in [
+            (0x8000_0000, 0x20000),
+            (0, usize::MAX),
+            (0, 0x7fff_ffff_fff8),
+        ] {
+            let d = test_delegate(KEYPAD_ENTRY, descriptor, usize::MAX, raw);
+            let out = probe.inspect_json(Some((ACTIONS[0], d)), false).unwrap();
+            let dump: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(dump["self_summary"]["self_ptr_ok"], false);
+            assert!(dump["self_summary"]["flags_c0"].is_null());
+            assert!(dump["switch_table_hex"].is_null());
+            assert_eq!(dump["bytecodes"]["modref2_0x1ea535"]["ok"], false);
+        }
+        let unavailable = Probe(|_: usize, _: &mut [u8]| false);
+        let d = test_delegate(KEYPAD_ENTRY, 0, 0x10000, 0x20000);
+        let out = unavailable
+            .inspect_json(Some((ACTIONS[1], d)), false)
+            .unwrap();
+        let dump: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(dump["self_summary"]["self_ptr_ok"], false);
+        assert_eq!(dump["bytecodes"]["primary_0xd66ad"]["ok"], false);
     }
 
     #[test]

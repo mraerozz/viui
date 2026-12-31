@@ -7012,7 +7012,7 @@ fn register_console_commands(host: Host) {
 
     if !host.register_command(
         "keypad_trace",
-        "Read-only keypad tracing v2 (on, off, clear, status, dump, scripts, subs, bytecode <hash_hex> <offset> [len]).",
+        "Read-only keypad tracing v2 (on, off, clear, status, dump, scripts, subs, inspect, bytecode <hash_hex> <offset> [len]).",
         r#"[{"name":"action","type":"string"},{"name":"hash_hex","type":"string","optional":true},{"name":"offset","type":"string","optional":true},{"name":"len","type":"string","optional":true}]"#,
         |args| with_live(|m| keypad_trace::command(m.host, args)),
     ) {
