@@ -2404,6 +2404,9 @@ impl NativeMod for ViuiMod {
     fn tick(&self, _frame: u32, _dt: f64, player_ready: bool) {
         let enabled = self.enabled.load(Ordering::Relaxed);
         install_hooks_if_enabled(enabled, || self.hooks.ensure_installed(self.host));
+        if enabled {
+            keypad_trace::cache_tick_runtime(self.host);
+        }
         let Ok(mut rt) = self.rt.lock() else {
             return;
         };
@@ -6874,8 +6877,8 @@ fn register_console_commands(host: Host) {
 
     if !host.register_command(
         "keypad_trace",
-        "Read-only keypad tracing v2 (on, off, clear, status, dump, scripts).",
-        r#"[{"name":"action","type":"string"}]"#,
+        "Read-only keypad tracing v2 (on, off, clear, status, dump, scripts, subs, bytecode <hash_hex> <offset> [len]).",
+        r#"[{"name":"action","type":"string"},{"name":"hash_hex","type":"string","optional":true},{"name":"offset","type":"string","optional":true},{"name":"len","type":"string","optional":true}]"#,
         |args| with_live(|m| keypad_trace::command(m.host, args)),
     ) {
         host.log(LogLevel::Warn, "viui: failed to register keypad_trace");

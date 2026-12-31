@@ -3,7 +3,7 @@ use crate::fwui_hooks::{self, GAME_BASE, is_canonical_ptr, monotonic_ms, safe_re
 use pengvin_mod::{Host, LogLevel, detours::HOOK_OK, hooks::Memory};
 use serde_json::{Value, json};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     panic::catch_unwind,
     sync::{
         Mutex, OnceLock,
@@ -25,6 +25,16 @@ const RVA_ACTION_ARRAY: usize = 0x0AB7_7BD8;
 const RVA_SCR_THREAD_ARRAY: usize = 0x09DF_7858;
 // ABI verified 0x008a781a: u16 thread count.
 const RVA_SCR_THREAD_COUNT: usize = 0x09DF_7860;
+// ABI verified 0x57d3809: u32 number of 16-slot groups.
+const RVA_SCRIPT_SUB_GROUPS: usize = 0x0745_3C08;
+// ABI verified 0x57d380f/0x57d382b: group array pointer, stride 0x210.
+const RVA_SCRIPT_SUB_ARRAY: usize = 0x0745_3C10;
+// ABI verified 0x57d3697: script callback function in record cell 0.
+const RVA_SCRIPT_CALLBACK: usize = 0x0223_14B0;
+// ABI verified 0x57d36c2/0x57d36ce: paired callback function at record +0x18.
+const RVA_SCRIPT_CALLBACK_PAIR: usize = 0x0223_16C0;
+// ABI verified 0x223132f/0x2231602: ScriptAction native subobject at managed object +8.
+const RVA_SCRIPT_ACTION_VTABLE: usize = 0x0619_4C10;
 const STATE_PREFIX: [u8; 12] = [
     0x48, 0x85, 0xc9, 0x74, 0x0d, 0xf6, 0x81, 0x58, 0x01, 0x00, 0x00, 0x02,
 ];
@@ -70,6 +80,8 @@ const FRAMES: usize = 16;
 const UNMATCHED: usize = 32;
 const LIMIT: usize = 56 * 1024;
 static MEMORY: OnceLock<Memory> = OnceLock::new();
+static SCRIPT_RUNTIME_PTR: AtomicUsize = AtomicUsize::new(0);
+static MODULES: Mutex<VecDeque<(u32, Module)>> = Mutex::new(VecDeque::new());
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static CONTROL: Mutex<()> = Mutex::new(());
 static TRACE: Mutex<Option<Trace>> = Mutex::new(None);
@@ -148,16 +160,17 @@ enum Source {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Key {
-    script: Option<(Script, usize)>,
+    script: Option<(Script, FrameChain)>,
     caller_rva: usize,
     action_hash: u32,
     source: Source,
 }
 impl Key {
     fn json(self) -> Value {
-        let script = self.script.map(|(script, offset)| {
+        let script = self.script.map(|(script, chain)| {
             let mut s = script.json();
-            s["callsite_offset"] = json!(offset);
+            s["callsite_offset"] = json!(chain.frames[0].callsite_offset);
+            s["frames"] = json!(&chain.frames[..chain.len]);
             s
         });
         let mut key = json!({
@@ -301,6 +314,15 @@ fn read<const N: usize>(addr: usize) -> Option<[u8; N]> {
     let mut buf = [0; N];
     (is_canonical_ptr(addr) && safe_read_bytes(addr, &mut buf)).then_some(buf)
 }
+fn word(addr: usize) -> Option<u32> {
+    read(addr).map(u32::from_le_bytes)
+}
+fn word_at(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+fn addr_at(bytes: &[u8], offset: usize) -> usize {
+    usize::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
 fn ptr(addr: usize) -> Option<usize> {
     let p = usize::from_le_bytes(read(addr)?);
     is_canonical_ptr(p).then_some(p)
@@ -313,7 +335,7 @@ fn script(instance: usize) -> Option<Script> {
     })
 }
 
-fn scripts(base: usize) -> Result<Vec<Value>, String> {
+fn active_scripts(base: usize) -> Result<Vec<Script>, String> {
     let count =
         u16::from_le_bytes(read(base + RVA_SCR_THREAD_COUNT).ok_or("thread count unavailable")?);
     if count == 0 {
@@ -323,34 +345,167 @@ fn scripts(base: usize) -> Result<Vec<Value>, String> {
     Ok((0..usize::from(count))
         .filter_map(|i| script(ptr(table + i * 8)?))
         .filter(Script::active)
+        .collect())
+}
+
+fn scripts(base: usize) -> Result<Vec<Value>, String> {
+    Ok(active_scripts(base)?
+        .into_iter()
         .map(Script::json)
         .collect())
 }
 
-fn scalar_locals(bytes: [u8; 384]) -> Locals {
-    std::array::from_fn(|i| {
-        let cell = u64::from_le_bytes(bytes[i * 8..i * 8 + 8].try_into().unwrap());
-        (cell < 0x1_0000_0000 || cell >= 0xffff_ffff_8000_0000).then_some(cell as i64)
-    })
+fn scalar(cell: u64) -> Option<i64> {
+    (cell < 0x1_0000_0000 || cell >= 0xffff_ffff_8000_0000).then_some(cell as i64)
 }
 
-fn attribution(c: &Counters) -> Result<(Script, usize, usize), &AtomicU64> {
-    let tls = MEMORY
-        .get()
-        .map(Memory::title_tls_block)
-        .filter(|&p| is_canonical_ptr(p))
-        .ok_or(&c.tls_unavailable)?;
+fn scalar_locals(bytes: [u8; 384]) -> Locals {
+    std::array::from_fn(|i| scalar(addr_at(&bytes, i * 8) as u64))
+}
+
+// ABI verified 0x223153a/0x3de0574: runtime and current VM thread at TLS +0x1470/+0x1478.
+fn title_tls() -> Option<usize> {
+    let tls = MEMORY.get()?.title_tls_block();
+    is_canonical_ptr(tls).then_some(tls)
+}
+
+fn cache_runtime(tls: usize) -> Option<usize> {
+    let runtime = ptr(tls + 0x1470)?;
+    SCRIPT_RUNTIME_PTR.store(runtime, Ordering::Release);
+    Some(runtime)
+}
+
+// The console may have no title TLS, even before the first capture.
+pub(crate) fn cache_tick_runtime(host: Host) {
+    if fwui_hooks::is_supported_title_build(host) {
+        MEMORY.get_or_init(|| host.memory());
+        title_tls().and_then(cache_runtime);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Module {
+    address: usize,
+    id: u32,
+    code: usize,
+}
+
+impl Module {
+    // ABI verified 0x3de24bd..0x3de24cf: module ID at +0x10, bytecode pointer at +0xe8.
+    fn read(address: usize) -> Option<Self> {
+        Some(Self {
+            address,
+            id: word(address + 0x10)?,
+            code: ptr(address + 0xe8)?,
+        })
+    }
+
+    fn remember(self, hash: u32) {
+        // Never block a title hook behind a console command.
+        let Ok(mut cache) = MODULES.try_lock() else {
+            return;
+        };
+        if let Some((_, entry)) = cache.iter_mut().find(|(h, _)| *h == hash) {
+            *entry = self;
+        } else {
+            if cache.len() == CALLSITES {
+                cache.pop_front();
+            }
+            cache.push_back((hash, self));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+struct VmFrame {
+    module_id: u32,
+    callsite_offset: u32,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct FrameChain {
+    frames: [VmFrame; 12],
+    len: usize,
+}
+
+// ABI verified 0x3de1da4/0x3de239a/0x3de5871: inclusive root and top, exclusive limit.
+fn frame_addresses(
+    base: usize,
+    top: usize,
+    root: usize,
+    limit: usize,
+) -> Option<impl Iterator<Item = usize>> {
+    // ABI verified 0x3de1e2b/0x3de23a8: adjacent VM frame records are 0x38 bytes apart.
+    const STRIDE: usize = 0x38;
+    if !is_canonical_ptr(base)
+        || !is_canonical_ptr(limit)
+        || !(base <= root && root <= top && top < limit)
+        || !(top - base).is_multiple_of(STRIDE)
+        || !(root - base).is_multiple_of(STRIDE)
+    {
+        return None;
+    }
+    Some(
+        (0..=((top - root) / STRIDE))
+            .take(12)
+            .map(move |i| top - i * STRIDE),
+    )
+}
+
+fn vm_frame(frame: usize, c: &Counters) -> Result<(Module, VmFrame), &AtomicU64> {
+    // ABI verified 0x3de23c2/0x3de24bd: saved IP and module pointer in the first two cells.
+    let ip = ptr(frame).ok_or(&c.ip_unavailable)?;
+    let address = ptr(frame + 8).ok_or(&c.module_unavailable)?;
+    let module = Module::read(address).ok_or(&c.code_unavailable)?;
+    let callsite_offset = ip
+        .checked_sub(module.code)
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or(&c.offset_invalid)?;
+    Ok((
+        module,
+        VmFrame {
+            module_id: module.id,
+            callsite_offset,
+        },
+    ))
+}
+
+fn attribution(c: &Counters) -> Result<(Script, FrameChain, usize), &AtomicU64> {
+    let tls = title_tls().ok_or(&c.tls_unavailable)?;
+    cache_runtime(tls);
     let thread = ptr(tls + 0x1478).ok_or(&c.thread_unavailable)?;
     let instance = ptr(thread + 8)
         .and_then(script)
         .filter(Script::active)
         .ok_or(&c.instance_unavailable)?;
-    let frame = ptr(thread + 0x48).ok_or(&c.frame_unavailable)?;
-    let ip = ptr(frame).ok_or(&c.ip_unavailable)?;
-    let module = ptr(frame + 8).ok_or(&c.module_unavailable)?;
-    let code = ptr(module + 0xe8).ok_or(&c.code_unavailable)?;
-    let offset = ip.checked_sub(code).ok_or(&c.offset_invalid)?;
-    Ok((instance, offset, frame))
+    let bounds = read::<32>(thread + 0x40).ok_or(&c.frame_unavailable)?;
+    let top = addr_at(&bounds, 8);
+    let frames = frame_addresses(
+        addr_at(&bounds, 0),
+        top,
+        addr_at(&bounds, 16),
+        addr_at(&bounds, 24),
+    )
+    .ok_or(&c.frame_unavailable)?;
+    let mut chain = FrameChain::default();
+    for frame in frames {
+        match vm_frame(frame, c) {
+            Ok((module, entry)) => {
+                // Callers can belong to other modules. Keep the name bound to the observed IP.
+                if frame == top {
+                    module.remember(instance.name_hash);
+                }
+                chain.frames[chain.len] = entry;
+                chain.len += 1;
+            }
+            Err(reason) if frame == top => return Err(reason),
+            Err(reason) => {
+                bump(reason);
+                break;
+            }
+        }
+    }
+    Ok((instance, chain, top))
 }
 
 fn action_from_state(state: usize, default: usize, array: usize, count: usize) -> Option<usize> {
@@ -439,8 +594,8 @@ fn observe(
 // Missing VM context leaves the native key intact. Locals are optional even for a valid script.
 fn attach_script(key: &mut Key, c: &Counters) -> Option<(usize, Locals)> {
     match attribution(c) {
-        Ok((script, offset, frame)) => {
-            key.script = Some((script, offset));
+        Ok((script, chain, frame)) => {
+            key.script = Some((script, chain));
             let locals = ptr(frame + 0x10).and_then(read).map(scalar_locals);
             if locals.is_none() {
                 bump(&c.locals_unavailable);
@@ -597,6 +752,8 @@ const HANDLERS: [&Handler; 2] = [&ACTION_STATE, &READ_VALUE];
 pub(crate) fn uninstall(host: Host) {
     let _control = CONTROL.lock().unwrap_or_else(|e| e.into_inner());
     ACTIVE.store(false, Ordering::Release);
+    SCRIPT_RUNTIME_PTR.store(0, Ordering::Release);
+    MODULES.lock().unwrap_or_else(|e| e.into_inner()).clear();
     let api = host.raw().detours;
     for h in HANDLERS {
         let handle = h.handle.load(Ordering::Acquire);
@@ -685,12 +842,387 @@ fn dump_json(
     out.to_string()
 }
 
+// ABI verified 0x2231565..0x223158c: signed handle, low-nibble pool, BEXTR 0x1004 index.
+fn handle_parts(handle: u32) -> Option<(usize, u32)> {
+    (handle & 0x8000_0000 != 0).then_some((((handle & 15) as usize) << 6, (handle >> 4) & 0xffff))
+}
+
+fn handle_slot(slots: usize, index: u32, stride: u32) -> Option<usize> {
+    if stride < 8 || !is_canonical_ptr(slots) {
+        return None;
+    }
+    slots
+        .checked_add(index.checked_mul(stride)? as usize)
+        .filter(|&p| is_canonical_ptr(p))
+}
+
+fn object_pointer(raw: usize) -> Option<usize> {
+    let object = raw & 0x00ff_ffff_ffff_ffff;
+    is_canonical_ptr(object).then_some(object)
+}
+
+fn managed(runtime: usize, handle: u32) -> Option<usize> {
+    let (offset, index) = handle_parts(handle)?;
+    let pool = runtime + offset;
+    let slot = handle_slot(ptr(pool + 0x1590)?, index, word(pool + 0x159c)?)?;
+    object_pointer(usize::from_le_bytes(read(slot)?))
+}
+
+// Keep the metadata for every watched action before spending space on subscribers.
+struct SubsJson {
+    out: Value,
+    remaining: usize,
+    truncated: bool,
+}
+
+impl SubsJson {
+    fn new(runtime_ok: bool) -> Self {
+        let out = json!({"version":2,"runtime_ok":runtime_ok,"active_actions_count":u32::MAX,
+            "watched_count":u32::MAX,"script_subs":[],"truncated":false});
+        let remaining = LIMIT - 1 - out.to_string().len();
+        Self {
+            out,
+            remaining,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, action: Option<usize>, row: Value) -> Option<usize> {
+        let cost = row.to_string().len() + 1;
+        if cost > self.remaining {
+            self.truncated = true;
+            return None;
+        }
+        self.remaining -= cost;
+        let rows = &mut self.out["script_subs"];
+        let dest = match action {
+            Some(i) => &mut rows[i]["subscribers"],
+            None => rows,
+        }
+        .as_array_mut()
+        .unwrap();
+        dest.push(row);
+        Some(dest.len() - 1)
+    }
+
+    fn finish(mut self, active: u32, watched: u32) -> String {
+        self.out["active_actions_count"] = json!(active);
+        self.out["watched_count"] = json!(watched);
+        self.out["truncated"] = json!(self.truncated);
+        self.out.to_string()
+    }
+}
+
+struct SubContext {
+    base: usize,
+    image_size: usize,
+    runtime: usize,
+    names: HashMap<u32, u32>,
+}
+
+impl SubContext {
+    fn receiver(&self, raw: usize) -> (Option<usize>, Vec<(usize, i64)>) {
+        let Some(object) = u32::try_from(raw)
+            .ok()
+            .and_then(|h| managed(self.runtime, h))
+        else {
+            return (None, Vec::new());
+        };
+        let vtable = ptr(object + 8)
+            .and_then(|v| v.checked_sub(self.base))
+            .filter(|&rva| rva < self.image_size);
+        // Keep cell indices relative to the object so omitted pointer cells leave gaps.
+        let mut cells = Vec::new();
+        if let Some(data) = read::<256>(object + 8) {
+            for i in 0..32 {
+                if let Some(value) = scalar(addr_at(&data, i * 8) as u64) {
+                    cells.push((i + 1, value));
+                }
+            }
+        }
+        (vtable, cells)
+    }
+
+    // ABI verified 0x223195d..0x2231974/0x2231aee: delegate handle, execution context, thread ID.
+    fn subscriber(&self, record: &[u8; 12], owner: u32) -> Value {
+        let thread_id = word_at(record, 8);
+        let name = self.names.get(&thread_id).copied();
+        let descriptor =
+            managed(self.runtime, word_at(record, 0)).and_then(|d| read::<32>(d + 0x10));
+        let module = descriptor
+            .as_ref()
+            .map(|d| addr_at(d, 16))
+            .filter(|&p| is_canonical_ptr(p));
+        let code = module.and_then(Module::read);
+        if let (Some(hash), Some(m)) = (name, code) {
+            m.remember(hash);
+        }
+        let receiver = descriptor.as_ref().map(|d| addr_at(d, 24));
+        let (vtbl, cells) = receiver.map(|r| self.receiver(r)).unwrap_or_default();
+        json!({
+            "owner_thread_id":owner,"thread_id":thread_id,"name_hash":name.map(|h| format!("{h:#010x}")),
+            "exec_ctx":word_at(record,4),
+            "is_multicast":descriptor.as_ref().map(|d| addr_at(d,0) != 0),
+            "entry_offset":descriptor.as_ref().map(|d| word_at(d,8) as i32),
+            "module_id":code.map(|m| m.id).or_else(|| module.and_then(|m| word(m+0x10))),
+            "bytecode_base_ok":code.is_some(),"receiver_raw":receiver,
+            "receiver_vtbl_rva":vtbl,"receiver_scalars":cells
+        })
+    }
+
+    // ABI verified 0x2231602/0x2231930..0x2231974: embedded native +8, array at O+0x18, stride 12.
+    fn subscribers(
+        &self,
+        handle: u32,
+        action: usize,
+        row: usize,
+        report: &mut SubsJson,
+    ) -> Option<()> {
+        let object = managed(self.runtime, handle)?;
+        let data = read::<0x44>(object)?;
+        if addr_at(&data, 8) != self.base + RVA_SCRIPT_ACTION_VTABLE
+            || addr_at(&data, 0x38) != action
+        {
+            return None;
+        }
+        let count = word_at(&data, 0x14) as usize;
+        let records = addr_at(&data, 0x18);
+        let owner = word_at(&data, 0x40);
+        // Each successful record consumes the shared JSON budget. Stop on the first failed read.
+        for i in 0..count {
+            let record = array_record(records, i)?;
+            let sub = self.subscriber(&record, owner);
+            if report.push(Some(row), sub).is_none() {
+                report.remaining = 0;
+                break;
+            }
+        }
+        Some(())
+    }
+}
+
+fn script_callback(base: usize, record: &[u8; 32]) -> bool {
+    addr_at(record, 0) == base + RVA_SCRIPT_CALLBACK
+        && addr_at(record, 0x18) == base + RVA_SCRIPT_CALLBACK_PAIR
+}
+
+// Bound total reads even if a mutable table or several nested counts are inconsistent.
+fn bounded_count(count: u32, budget: &mut usize, report: &mut SubsJson) -> usize {
+    let n = (count as usize).min(*budget);
+    report.truncated |= n != count as usize;
+    *budget -= n;
+    n
+}
+
+// ABI verified 0x57d3819..0x57d3876: occupied control bytes hold seven-bit tags.
+// ABI verified 0x22314f2..0x2231516: 16 tags then 16 entries, count +0xc, array +0x10.
+fn registry_entries(group: &[u8; 0x210]) -> impl Iterator<Item = ((u16, u8), u32, usize)> + '_ {
+    group[..16]
+        .iter()
+        .zip(group[16..].chunks_exact(32))
+        .filter(|(tag, _)| **tag & 0x80 == 0)
+        .map(|(_, entry)| {
+            let key = (u16::from_le_bytes([entry[0], entry[1]]), entry[2]);
+            (key, word_at(entry, 0xc), addr_at(entry, 0x10))
+        })
+}
+
+fn array_record<const N: usize>(array: usize, index: usize) -> Option<[u8; N]> {
+    if !is_canonical_ptr(array) {
+        return None;
+    }
+    read(array.checked_add(index.checked_mul(N)?)?)
+}
+
+fn subs(base: usize, image_size: usize) -> Result<String, String> {
+    let runtime = title_tls()
+        .and_then(cache_runtime)
+        .unwrap_or_else(|| SCRIPT_RUNTIME_PTR.load(Ordering::Acquire));
+    let runtime_ok = is_canonical_ptr(runtime) && read::<8>(runtime + 0x1590).is_some();
+    let mut report = SubsJson::new(runtime_ok);
+    let count = word(base + RVA_ACTION_COUNT).ok_or("action count unavailable")?;
+    if count == 0 {
+        return Ok(report.finish(0, 0));
+    }
+    let array = ptr(base + RVA_ACTION_ARRAY).ok_or("action array unavailable")?;
+    let mut matches = HashMap::new();
+    let (mut active, mut watched) = (0, 0);
+    let mut callbacks = 65536;
+    // ABI verified 0x10e68f2/0x501bc50: 0x160-byte actions, active bit at +0x158.
+    for i in 0..bounded_count(count, &mut 65536, &mut report) {
+        let action = array + i * 0x160;
+        let Some(data) = read::<0x160>(action) else {
+            report.truncated = true;
+            continue;
+        };
+        if data[0x158] & 2 == 0 {
+            continue;
+        }
+        active += 1;
+        let hash = word_at(&data, 0x128);
+        if !keypad_action(hash) {
+            continue;
+        }
+        watched += 1;
+        let index = u16::from_le_bytes([data[0x12c], data[0x12d]]);
+        let generation = data[0x12e];
+        let count = word_at(&data, 0x84);
+        let records = addr_at(&data, 0x88);
+        let mut has_script_cb = false;
+        for j in 0..bounded_count(count, &mut callbacks, &mut report) {
+            let Some(record) = array_record(records, j) else {
+                report.truncated = true;
+                break;
+            };
+            if script_callback(base, &record) {
+                has_script_cb = true;
+                break;
+            }
+        }
+        let entry = json!({"action_hash":format!("{hash:#010x}"),"action_index":index,
+            "generation":generation,"active":true,"callback_count":count,"has_script_cb":has_script_cb,
+            "secondary_count":word_at(&data,0x14c),"object_count":null,"subscribers":[]});
+        if let Some(row) = report.push(None, entry) {
+            matches.insert((index, generation), (action, row));
+        }
+    }
+
+    let groups = word(base + RVA_SCRIPT_SUB_GROUPS).ok_or("registry count unavailable")?;
+    if groups == 0 || matches.is_empty() {
+        return Ok(report.finish(active, watched));
+    }
+    let array = ptr(base + RVA_SCRIPT_SUB_ARRAY).ok_or("registry unavailable")?;
+    let scripts = if runtime_ok {
+        active_scripts(base).unwrap_or_else(|_| {
+            report.truncated = true;
+            Vec::new()
+        })
+    } else {
+        Vec::new()
+    };
+    let ctx = SubContext {
+        base,
+        image_size,
+        runtime,
+        names: scripts
+            .into_iter()
+            .map(|s| (s.thread_id, s.name_hash))
+            .collect(),
+    };
+    let mut handles = 65536;
+    for i in 0..bounded_count(groups, &mut 8192, &mut report) {
+        let Some(group) = array_record(array, i) else {
+            report.truncated = true;
+            continue;
+        };
+        for (key, count, objects) in registry_entries(&group) {
+            let Some((action, row)) = matches.remove(&key) else {
+                continue;
+            };
+            // Replacing null by a u32 can cost up to six additional bytes.
+            let extra = count.to_string().len().saturating_sub(4);
+            if extra > report.remaining {
+                report.truncated = true;
+                continue;
+            }
+            report.remaining -= extra;
+            report.out["script_subs"][row]["object_count"] = json!(count);
+            if !runtime_ok || report.remaining == 0 {
+                report.truncated |= count > 0;
+                continue;
+            }
+            for k in 0..bounded_count(count, &mut handles, &mut report) {
+                let Some(raw) = array_record(objects, k) else {
+                    report.truncated = true;
+                    break;
+                };
+                if ctx
+                    .subscribers(u32::from_le_bytes(raw), action, row, &mut report)
+                    .is_none()
+                {
+                    report.truncated = true;
+                }
+                if report.remaining == 0 {
+                    break;
+                }
+            }
+        }
+        if matches.is_empty() {
+            break;
+        }
+    }
+    Ok(report.finish(active, watched))
+}
+
+fn bytecode_args(hash: &str, offset: &str, len: Option<&str>) -> Result<(u32, u32, usize), String> {
+    fn hex(s: &str) -> Option<&str> {
+        s.strip_prefix("0x").or_else(|| s.strip_prefix("0X"))
+    }
+    fn number(s: &str) -> Result<u64, std::num::ParseIntError> {
+        match hex(s) {
+            Some(digits) => u64::from_str_radix(digits, 16),
+            None => s.parse(),
+        }
+    }
+    let hash = u32::from_str_radix(hex(hash).unwrap_or(hash), 16).map_err(|_| "invalid hash")?;
+    let offset = number(offset)
+        .ok()
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or("invalid offset")?;
+    let len = len
+        .map(number)
+        .transpose()
+        .map_err(|_| "invalid length")?
+        .unwrap_or(128)
+        .clamp(1, 512);
+    offset
+        .checked_add(len as u32 - 1)
+        .ok_or("bytecode range overflow")?;
+    Ok((hash, offset, len as usize))
+}
+
+fn bytecode(hash: &str, offset: &str, len: Option<&str>) -> Result<String, String> {
+    use std::fmt::Write;
+    let (hash, offset, len) = bytecode_args(hash, offset, len)?;
+    let module = MODULES
+        .lock()
+        .map_err(|_| "module cache unavailable")?
+        .iter()
+        .find(|(h, _)| *h == hash)
+        .map(|(_, m)| *m)
+        .ok_or("unknown script hash; run subs or capture a script observation first")?;
+    if Module::read(module.address) != Some(module) {
+        return Err("stale script module".into());
+    }
+    let start = module
+        .code
+        .checked_add(offset as usize)
+        .ok_or("bytecode address overflow")?;
+    let mut bytes = [0; 512];
+    if !start.checked_add(len - 1).is_some_and(is_canonical_ptr)
+        || !safe_read_bytes(start, &mut bytes[..len])
+    {
+        return Err("bytecode range unavailable".into());
+    }
+    let mut hex = String::with_capacity(len * 2);
+    for b in &bytes[..len] {
+        write!(hex, "{b:02x}").unwrap();
+    }
+    Ok(
+        json!({"name_hash":format!("{hash:#010x}"),"offset":offset,"len":len,"hex":hex})
+            .to_string(),
+    )
+}
+
 pub(crate) fn command(host: Host, args: &[&str]) -> Result<String, String> {
     let _control = CONTROL
         .lock()
         .map_err(|_| "keypad trace control unavailable")?;
     let base = GAME_BASE.load(Ordering::Acquire);
-    if matches!(args, ["on" | "scripts" | "dump"]) {
+    if matches!(
+        args,
+        ["on" | "scripts" | "dump" | "subs"] | ["bytecode", ..]
+    ) {
         if !fwui_hooks::is_supported_title_build(host) {
             return Err("unsupported title build".into());
         }
@@ -699,6 +1231,13 @@ pub(crate) fn command(host: Host, args: &[&str]) -> Result<String, String> {
         }
     }
     match args {
+        ["subs"] => {
+            MEMORY.get_or_init(|| host.memory());
+            return subs(base, host.title_image_size() as usize);
+        }
+        ["bytecode", hash, offset, tail @ ..] if tail.len() <= 1 => {
+            return bytecode(hash, offset, tail.first().copied());
+        }
         ["scripts"] => return Ok(json!(scripts(base)?).to_string()),
         ["on"] => {
             MEMORY.get_or_init(|| host.memory());
@@ -712,7 +1251,7 @@ pub(crate) fn command(host: Host, args: &[&str]) -> Result<String, String> {
         ["status" | "clear" | "dump"] => {}
         _ => {
             return Err(
-                "usage: mod.viui.keypad_trace on | off | clear | status | dump | scripts".into(),
+                "usage: mod.viui.keypad_trace on | off | clear | status | dump | scripts | subs | bytecode <hash_hex> <offset> [len]".into(),
             );
         }
     }
@@ -771,11 +1310,152 @@ mod tests {
                     name_hash: u32::MAX,
                     state: 3,
                 },
-                offset,
+                {
+                    let mut chain = FrameChain::default();
+                    chain.frames[0].callsite_offset = offset as u32;
+                    chain.len = 1;
+                    chain
+                },
             )),
             caller_rva: 0x223eaae,
             action_hash: ACTIONS[0],
             source: Source::ActionState,
+        }
+    }
+
+    #[test]
+    fn managed_handles_decode_pool_slot_and_tagged_pointer() {
+        assert_eq!(handle_parts(0x7fff_ffff), None);
+        let (pool, index) = handle_parts(0xfffa_bcde).unwrap();
+        assert_eq!((pool, index), (14 * 64, 0xabcd));
+        assert_eq!(handle_slot(0x10000, index, 24), Some(0x10000 + 0xabcd * 24));
+        assert_eq!(handle_slot(0x10000, index, 0), None);
+        assert_eq!(handle_slot(0x10000, index, u32::MAX), None);
+        assert_eq!(object_pointer(0xfe00_0001_2345_6789), Some(0x1_2345_6789));
+        assert_eq!(object_pointer(0xff00_0000_0000_0000), None);
+        assert_eq!(object_pointer(0xff01_0000_0001_0000), None);
+    }
+
+    #[test]
+    fn vm_walk_includes_root_and_caps_at_twelve() {
+        let slot = |i: usize| 0x10000 + i * 0x38;
+        let walk = |top, root| frame_addresses(slot(0), top, root, slot(20));
+        assert_eq!(
+            walk(slot(4), slot(2)).unwrap().collect::<Vec<_>>(),
+            [slot(4), slot(3), slot(2)]
+        );
+        assert_eq!(walk(slot(0), slot(0)).unwrap().count(), 1);
+        assert_eq!(
+            walk(slot(19), slot(0)).unwrap().collect::<Vec<_>>(),
+            (8..20).rev().map(slot).collect::<Vec<_>>()
+        );
+        for (top, root) in [
+            (slot(0), slot(1)),
+            (slot(20), slot(0)),
+            (slot(2), slot(0) - 0x38),
+            (slot(2) + 1, slot(1)),
+            (slot(2), slot(1) + 1),
+        ] {
+            assert!(walk(top, root).is_none());
+        }
+    }
+
+    #[test]
+    fn script_callers_distinguish_callsites_and_survive_event_dump() {
+        let mut trace = Trace::new();
+        let c = Counters::new();
+        for caller in [23, 24] {
+            let mut k = key(17);
+            let chain = &mut k.script.as_mut().unwrap().1;
+            chain.frames[1] = VmFrame {
+                module_id: 3,
+                callsite_offset: caller,
+            };
+            chain.len = 2;
+            trace.record(k, Some(1.0), None, &c);
+        }
+        let out = dump_json(json!({}), vec![], trace.calls.into(), trace.events, vec![]);
+        let dump: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(dump["callsites"].as_array().unwrap().len(), 2);
+        let script = &dump["events"][1][1]["script"];
+        assert_eq!(script["callsite_offset"], 17);
+        assert_eq!(
+            script["frames"],
+            json!([{"module_id":0,"callsite_offset":17},{"module_id":3,"callsite_offset":24}])
+        );
+    }
+
+    #[test]
+    fn registry_skips_vacant_slots_and_matches_both_handle_fields() {
+        let mut group = [0; 0x210];
+        group[..16].fill(0x80);
+        group[15] = 0x7f;
+        let last = &mut group[16 + 15 * 32..];
+        last[..3].copy_from_slice(&[0x34, 0x12, 3]);
+        last[0xc..0x10].copy_from_slice(&7u32.to_le_bytes());
+        last[0x10..0x18].copy_from_slice(&0x12345678usize.to_le_bytes());
+        let mut entries = registry_entries(&group);
+        assert_eq!(entries.next(), Some(((0x1234, 3), 7, 0x12345678)));
+        assert_eq!(entries.next(), None);
+        assert!(!registry_entries(&group).any(|(key, _, _)| key == (0x1234, 2)));
+    }
+
+    #[test]
+    fn script_callback_requires_both_entrypoints() {
+        let base = 0x140000000usize;
+        let mut data = [0; 32];
+        data[..8].copy_from_slice(&(base + RVA_SCRIPT_CALLBACK).to_le_bytes());
+        assert!(!script_callback(base, &data));
+        data[24..].copy_from_slice(&(base + RVA_SCRIPT_CALLBACK_PAIR).to_le_bytes());
+        assert!(script_callback(base, &data));
+        data[0] ^= 1;
+        assert!(!script_callback(base, &data));
+    }
+
+    #[test]
+    fn subs_json_truncates_individual_subscribers_under_load() {
+        let mut report = SubsJson::new(true);
+        let row = report
+            .push(None, json!({"action_index":42,"subscribers":[]}))
+            .unwrap();
+        let sub = json!({"thread_id":u32::MAX,"receiver_scalars":vec![(32,i32::MIN);32]});
+        for _ in 0..10_000 {
+            if report.push(Some(row), sub.clone()).is_none() {
+                break;
+            }
+        }
+        let out = report.finish(u32::MAX, 1);
+        assert!(out.len() < 56 * 1024);
+        let dump: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(dump["truncated"], true);
+        assert_eq!(dump["watched_count"], 1);
+        let rows = dump["script_subs"][0]["subscribers"].as_array().unwrap();
+        assert!(rows.len() > 1 && rows.len() < 10_000);
+        assert_eq!(rows.last(), Some(&sub));
+    }
+
+    #[test]
+    fn bytecode_ranges_validate_and_clamp() {
+        assert_eq!(
+            bytecode_args("5b5eeffe", "0x632B0D", None).unwrap(),
+            (0x5b5eeffe, 0x632b0d, 128)
+        );
+        assert_eq!(bytecode_args("0X10", "10", Some("0")).unwrap(), (16, 10, 1));
+        assert_eq!(
+            bytecode_args("10", "0", Some("9999")).unwrap(),
+            (16, 0, 512)
+        );
+        assert_eq!(bytecode_args("10", "0", Some("0x20")).unwrap(), (16, 0, 32));
+        for (hash, offset, len) in [
+            ("ff", "-1", "1"),
+            ("ff", "0", "-1"),
+            ("gg", "0", "1"),
+            ("1", "notanumber", "5"),
+            ("100000000", "0", "1"),
+            ("1", "0x100000000", "1"),
+            ("1", "0xffffffff", "2"),
+        ] {
+            assert!(bytecode_args(hash, offset, Some(len)).is_err());
         }
     }
 
