@@ -1,6 +1,6 @@
 # VIUI — PC-Native UI Framework & Luau Theme Engine
 
-[![Version](https://img.shields.io/badge/version-0.3.0-d6b06c?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.4.0-d6b06c?style=flat-square)](CHANGELOG.md)
 [![License](https://img.shields.io/badge/license-GPL--3.0--or--later-4ba3c7?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Linux%20x86__64%20(PengVIn)-2c2b28?style=flat-square)](#installation)
 

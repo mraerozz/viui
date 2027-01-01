@@ -1,5 +1,5 @@
 name = "VIUI"
-version = "0.3.0"
+version = "0.4.0"
 author = "mraerozz"
 description = "PC-native UI framework and hot-reloadable Luau theme engine for PengVIn. Live HUD editor, standalone menus, and addon pack SDK."
 library = "libviui.so"

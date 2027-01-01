@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VIUI_VERSION:-v0.3.0}"
+VERSION="${VIUI_VERSION:-v0.4.0}"
 OUT_DIR="${ROOT}/dist"
 PACK_ADDONS=false
 if [[ "${1:-}" == "--addons" ]]; then

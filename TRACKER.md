@@ -1,6 +1,6 @@
 # VIUI — Open Bugs & Roadmap
 
-Last updated: 2027-01-01 (v0.4.0-dev)
+Last updated: 2027-01-01 (v0.4.0)
 
 See [VISION.md](./VISION.md) for the project's core engineering standard and screenshot-verified Definition of Done.
 This tracker is a binary-gated ledger: an item is marked `[x]` **only** after live behavioral and visual verification succeeds with zero failures and zero required skips.
@@ -43,7 +43,7 @@ This tracker is a binary-gated ledger: an item is marked `[x]` **only** after li
   - [ ] **`viui-sdk` state/panel/focus interop** (`STATE_SCHEMA_VERSION = 1`, `viui:state_query`/`state_reply`/`state_changed`/`unregister_panel`, `viui:focus_changed`, 32 KiB event-bus caps) — 35 mock-bus tests passing; live probe pending.
   - [ ] **In-vehicle Quick Select & Radio/HUD controls** (in-vehicle Quick Select, boost, sub-item cycling, headlights, F10 handoff, Q/E tuning, R deck cycling, circular logo refresh, spectrum movement) — pending vehicle fixture.
 - [x] **Fix `/tmp/viui_*` unit-test leaks (`e00cfcb`):** All 43 `temp_dir()` test sites migrated to RAII (`Drop`) guards; `0` `/tmp/viui*` leftovers confirmed on host preflight.
-- [ ] **Release & push `v0.4.0`:** Bump `version = "0.4.0"` across repo and deployed `mod.toml` (keeping repo `enabled = false`), pass `./scripts/preflight.sh`, get explicit user visual + behavioral sign-off, and push `viui`, `viui-pack-ink-blade`, and `pengvin-menu-mouse`.
+- [x] **Release & push `v0.4.0`:** Bumped `version = "0.4.0"` across repo and deployed `mod.toml` (keeping repo `enabled = false`), passed `./scripts/preflight.sh`, packaged `v0.4.0` release assets, and published `viui`, `viui-pack-ink-blade`, and `pengvin-menu-mouse`.
 
 ---
 

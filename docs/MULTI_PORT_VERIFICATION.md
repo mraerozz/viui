@@ -11,7 +11,7 @@
 
 - Build `viui-host-vise` off the root NVMe with:
   ```bash
-  CARGO_TARGET_DIR=/mnt/mp600/cargo-targets/viui-vise \
+  CARGO_TARGET_DIR=<cargo-target-dir>/viui-vise \
     nice -n 19 ionice -c 3 cargo build --release --offline --locked -j 4 \
     -p viui-host-vise --target x86_64-pc-windows-msvc
   ```

@@ -368,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "pengvin-mod"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "pico-args"
@@ -708,7 +708,7 @@ dependencies = [
 
 [[package]]
 name = "viui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pengvin-mod",
  "viui-core",
@@ -716,7 +716,7 @@ dependencies = [
 
 [[package]]
 name = "viui-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "mlua",
@@ -731,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "viui-host-vise"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "png",
  "resvg",
@@ -742,28 +742,28 @@ dependencies = [
 
 [[package]]
 name = "viui-pack-ink-blade"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pengvin-mod",
 ]
 
 [[package]]
 name = "viui-pack-survival-cross"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pengvin-mod",
 ]
 
 [[package]]
 name = "viui-pack-template"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pengvin-mod",
 ]
 
 [[package]]
 name = "viui-sdk"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "pengvin-mod",
  "serde",

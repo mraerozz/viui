@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.4.0
+
+- **Portable Core & `viui-sdk` Interop:**
+  - Extracted `viui-core` behind the `HostBackend` trait with zero direct host-crate dependency, enabling portable addons and multi-port backend work.
+  - Hardened the `viui-sdk` event bus (`STATE_SCHEMA_VERSION = 1`, `viui:state_query`/`state_reply`/`state_changed`/`unregister_panel`, `viui:focus_changed` handoff for companion cursor mods, and 32 KiB payload caps).
+- **In-Vehicle X-Menu (`HUD_QUICK_SELECT`) ViewModel-First Fixes:**
+  - Resolved the owning `FocusController` on the carousel viewport (`0x36f95c45`) via validated ancestor traversal instead of assuming the list owns the controller.
+  - Switched carousel stepping to top-level `FocusController::Navigate` (`0x14232ffc0` / `0x142a29b60`) with logical publication-index tracking (`0x142a801e0`) across wrapped/recycled children, fixing outer-icon jumping and wrong-station selection.
+  - Removed the hard tab focus rejection gate, prevented duplicate publication on tab and center clicks, restored explicit Luau station selection, and added `mod.viui.vehicle_menu diag` with a bounded 16-event trace buffer.
+- **Radio Library & Custom Playlists:**
+  - Added `radio_library.toml`, `PlaylistController`, F10 favorites and playlists tabs, in-car Radio tab toggle, `favorite_radio_song`, and `IS_RADIO_RETUNING` guarding with auto power-on.
+- **Direct Keyboard Keypad Input:**
+  - Added direct keyboard input (`0`–`9`, numpad, `Backspace`, `C` clear, native `Enter`/`Esc`) with a borderless controls legend that remains visible through `overlay_idle` and centers beside the 3D keypad.
+- **UI, Menu & Stability Fixes:**
+  - Fixed `STREAM_RELEASE` ABI return handling (`-> u8`), eliminating the blank pause screen when exiting Save Game with `Esc`.
+  - Routed the `Game` subdrawer natively, redesigned the Money HUD widget, drove continuous Photo Studio sliders via `SET_CONTROL_VALUE_NEXT_FRAME`, and fixed PengVIn options scrolling.
+  - Migrated unit-test temp directories to RAII (`Drop`) cleanup guards (`0` leftover `/tmp/viui*` dirs).
+
 ## v0.3.0
 
 - **Framework-First Architecture + Standalone Addon Packs (`requires = ["viui"]`):**
