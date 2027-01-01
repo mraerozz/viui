@@ -1,4 +1,4 @@
-# VIUI · Community Mod Portal Submission (v0.3.0)
+# VIUI · Community Mod Portal Submission (v0.4.0)
 
 ## 1. Mod title (in English)
 
@@ -17,25 +17,28 @@ UI / HUD / Interface (or Scripts / Tools).
 ```text
 VIUI is a standalone PC-native UI framework and hot-reloadable Luau theme engine for PengVIn. It replaces controller-first screens with clean mouse-and-keyboard interfaces out of the box and lets creators redesign any HUD widget, wheel, radio deck, or full-screen menu in hot-reloadable Luau with zero C++ or reverse engineering.
 
-WHAT'S NEW IN v0.3.0
-• Lean Core Framework + Standalone Addon Packs (requires = ["viui"]): Core VIUI ships the redesigned Coastal Wayfinding (editorial) stock UI plus vice-midnight, vice-crimson, vice-amber, and stock presets. Luau theme packs now ship as separate standalone addon mods: VIUI Pack — Ink & Blade (https://github.com/mraerozz/viui-pack-ink-blade) and VIUI Pack — Survival Cross (https://github.com/mraerozz/viui-pack-survival-cross), plus addons/viui-pack-template for modders.
-• Per-Meter Dynamic Vitals: HP, ARM, FOC, and STM animate independently beside the minimap with bottom-up compaction — no empty 0% armor bars, no idle focus bars, and zero overlap with vehicle name banners.
-• Fixed Weapon Wheel Mouse Selection & Clicks: Authoritative focus tracking, motion-synced hover highlighting, reliable weapon/item/tab clicks, and stronger selection contrast.
-• Coastal Wayfinding Redesign: Unified PC-first Pause, Settings, PengVIn options, Save/Load, Help, Alert, Photo Studio, Radio, Vehicle Panel, Hotbar, and live Shift+F8 Studio Editor.
+WHAT'S NEW IN v0.4.0
+• In-Vehicle X-Menu (HUD_QUICK_SELECT) Fixes: Resolves the owning FocusController on the carousel viewport, switches to top-level navigation with logical publication-index tracking across wrapped icons, eliminates duplicate tab/center events, and adds mod.viui.vehicle_menu diag.
+• Radio Library & Custom Playlists: Adds radio_library.toml, PlaylistController, F10 favorites and playlists tabs, in-car Radio tab toggle, favorite_radio_song, and IS_RADIO_RETUNING guarding with auto power-on.
+• Direct Keyboard Keypad Input: Type 0-9, numpad digits, Backspace, and C to clear directly on in-world keypads with a borderless controls legend centered beside the 3D keypad.
+• Portable Core & viui-sdk Interop: Refactors viui-core behind HostBackend with hardened event-bus caps (32 KiB), STATE_SCHEMA_VERSION = 1, and viui:focus_changed handoff for companion cursor mods like Menu Mouse.
+• UI & Stability Fixes: Fixes STREAM_RELEASE ABI return handling (no blank pause screen on Save Game Esc exit), routes the Game subdrawer natively, redesigns the Money HUD widget, drives continuous Photo Studio sliders via SET_CONTROL_VALUE_NEXT_FRAME, fixes PengVIn options scrolling, and cleans up unit-test temp directories.
 
-5-MINUTE LUAU MODDING
-Copy addons/viui-pack-template to build and share your own standalone UI pack mod with hot-reload on save:
-https://github.com/mraerozz/viui/blob/main/docs/LUAU_COOKBOOK.md
+COMPANION ADDON PACKS (requires = ["viui"])
+• VIUI Pack — Ink & Blade (v0.4.0): https://github.com/mraerozz/viui-pack-ink-blade
+• VIUI Pack — Survival Cross (v0.3.0): https://github.com/mraerozz/viui-pack-survival-cross
+• Starter Template & Luau Cookbook: https://github.com/mraerozz/viui/blob/main/docs/LUAU_COOKBOOK.md
 
 CONTROLS
 • Shift+F8 — Open or close the live HUD Layout & Theme Editor.
 • Shift+F9 — Toggle the Vehicle Control Panel.
-• F10 — Toggle the PC Radio Interface.
+• F10 — Toggle the PC Radio Interface (Stations / Favorites / Playlists).
 • Shift+F10 — Toggle the PC Weapon Hotbar.
 • Tab — Tap to draw/holster; hold for the Weapon/Item Wheel (R switches tabs, mouse hover/click selects and activates, scroll cycles).
 • Esc — Open Pause, go back, or close active menu.
 • Q / E — Change tabs or radio stations.
-• X — Open in-vehicle Quick Select.
+• X — Open in-vehicle Quick Select (tabs, carousel clicks, wheel scroll, favorite song).
+• 0-9 / Numpad / Backspace / C — Direct keyboard input on in-world keypads.
 ```
 
 ## 5. Requires one of these mods to work?
@@ -46,7 +49,7 @@ Leave unchecked. VIUI is a standalone PengVIn mod.
 
 ```text
 1. Use Linux x86_64 with PengVIn installed.
-2. Open viui-v0.3.0-linux-x86_64.zip and extract the inner viui/ folder into ~/.local/share/PengVIn/mods/.
+2. Open viui-v0.4.0-linux-x86_64.zip and extract the inner viui/ folder into ~/.local/share/PengVIn/mods/.
 3. Confirm viui/mod.toml contains enabled = true beside viui/libviui.so.
 4. Optionally extract any viui-pack-*.zip addon mod into ~/.local/share/PengVIn/mods/ with enabled = true.
 5. Launch the game and press Shift+F8 to open the editor.
@@ -71,11 +74,11 @@ Leave unchecked. VIUI is a standalone PengVIn mod.
 
 ## 8. Version (optional)
 
-0.3.0
+0.4.0
 
 ## 9. Your mod
 
-Upload `dist/viui-v0.3.0-linux-x86_64.zip` built by `./scripts/package_release.sh --addons`.
+Upload `dist/viui-v0.4.0-linux-x86_64.zip` built by `VIUI_VERSION=v0.4.0 ./scripts/package_release.sh`.
 
 ## 10. GitHub repository
 
