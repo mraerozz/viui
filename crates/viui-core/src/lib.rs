@@ -732,8 +732,34 @@ impl BackIntent {
     }
 }
 
-fn overlay_idle(other_visible: bool, custom_pengvin_vis: bool, pengvin_pill_vis: bool) -> bool {
-    !other_visible && !custom_pengvin_vis && !pengvin_pill_vis
+fn overlay_idle(
+    other_visible: bool,
+    custom_pengvin_vis: bool,
+    pengvin_pill_vis: bool,
+    keypad_hint_vis: bool,
+) -> bool {
+    !other_visible && !custom_pengvin_vis && !pengvin_pill_vis && !keypad_hint_vis
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keypad_hint_visible(
+    keypad_active: bool,
+    editor_open: bool,
+    pause_open: bool,
+    game_active: bool,
+    alert_active: bool,
+    radio_open: bool,
+    weapon_open: bool,
+    vehicle_open: bool,
+) -> bool {
+    keypad_active
+        && !editor_open
+        && !pause_open
+        && !game_active
+        && !alert_active
+        && !radio_open
+        && !weapon_open
+        && !vehicle_open
 }
 
 fn guard_back(
@@ -3729,7 +3755,17 @@ impl ViuiMod {
             || weapon_vis || quick_select_vis || pause_vis || wants_submenu || needs_pack_load
             || custom_settings_vis || settings_pill_vis || settings_vis || hud_vis
             || curtain_active || minimap.is_some() || prompts_vis || any_plugin_visible;
-        if overlay_idle(other_visible, custom_pengvin_vis, pengvin_pill_vis) {
+        let keypad_hint_vis = keypad_hint_visible(
+            rt.keypad.is_active(),
+            rt.editor.open,
+            pause_open,
+            game_active,
+            alert_active,
+            rt.radio_panel.open,
+            rt.weapon_panel.open,
+            rt.vehicle_panel.open,
+        );
+        if overlay_idle(other_visible, custom_pengvin_vis, pengvin_pill_vis, keypad_hint_vis) {
             self.hooks.set_alert_custom_mode(false);
             rt.pending_alert_respond = None;
             self.hooks.set_help_custom_mode(false);
@@ -4620,15 +4656,16 @@ impl ViuiMod {
         }
 
         // 4c. Unobtrusive borderless native-style keypad controls hint beside the 3D keypad.
-        if keypad.is_active()
-            && !editor.open
-            && !pause_open
-            && !game_active
-            && !alert_active
-            && !radio_panel.open
-            && !weapon_panel.open
-            && !vehicle_panel.open
-        {
+        if keypad_hint_visible(
+            keypad.is_active(),
+            editor.open,
+            pause_open,
+            game_active,
+            alert_active,
+            radio_panel.open,
+            weapon_panel.open,
+            vehicle_panel.open,
+        ) {
             keypad_input::render_hint(surface);
         }
 
@@ -7962,18 +7999,37 @@ mod tests {
 
     #[test]
     fn pengvin_custom_only_frame_reaches_renderer() {
-        assert!(!overlay_idle(false, true, false));
+        assert!(!overlay_idle(false, true, false, false));
     }
 
     #[test]
     fn pengvin_stock_pill_only_frame_reaches_renderer() {
-        assert!(!overlay_idle(false, false, true));
+        assert!(!overlay_idle(false, false, true, false));
+    }
+
+    #[test]
+    fn keypad_hint_only_frame_reaches_renderer() {
+        assert!(!overlay_idle(false, false, false, true));
+        assert!(keypad_hint_visible(true, false, false, false, false, false, false, false));
+        assert!(!keypad_hint_visible(false, false, false, false, false, false, false, false));
+        for mask in 0..7 {
+            assert!(!keypad_hint_visible(
+                true,
+                mask == 0,
+                mask == 1,
+                mask == 2,
+                mask == 3,
+                mask == 4,
+                mask == 5,
+                mask == 6,
+            ));
+        }
     }
 
     #[test]
     fn idle_frame_without_visible_surfaces_still_returns() {
-        assert!(overlay_idle(false, false, false));
-        assert!(!overlay_idle(true, false, false));
+        assert!(overlay_idle(false, false, false, false));
+        assert!(!overlay_idle(true, false, false, false));
     }
 
     #[test]

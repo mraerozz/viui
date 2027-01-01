@@ -411,7 +411,6 @@ pub(crate) fn render_hint(surface: &Overlay) {
     let s = (surface.height / 720.0).clamp(0.75, 2.5);
     let x = (surface.width * 0.5 + surface.height * 0.175)
         .clamp(16.0 * s, (surface.width - 190.0 * s).max(16.0 * s));
-    let mut y = surface.height * 0.24;
 
     let fg = [0.96_f32, 0.96, 0.96, 0.96];
     let shadow = [0.0_f32, 0.0, 0.0, 0.85];
@@ -423,6 +422,11 @@ pub(crate) fn render_hint(surface: &Overlay) {
     let label_x = x + key_w + 12.0 * s;
     let key_scale = 0.78 * s;
     let lbl_scale = 0.88 * s;
+    let k = 15.0 * s;
+    let kg = 2.0 * s;
+    let total_h = (row_h + gap) * 3.0 + 2.0 * s + k * 2.0 + kg;
+    let mut y = (surface.height * 0.48 - total_h * 0.5)
+        .clamp(16.0 * s, (surface.height - total_h - 16.0 * s).max(16.0 * s));
 
     let draw_cap = |r: Rect| {
         surface.rect(r.x, r.y, r.w, r.h, cap_bg, 2.0 * s);
@@ -472,8 +476,6 @@ pub(crate) fn render_hint(surface: &Overlay) {
     y += row_h + gap + 2.0 * s;
 
     // Row 4: Mini WASD cluster — 4-way arrow cross
-    let k = 15.0 * s;
-    let kg = 2.0 * s;
     let ks = 0.56 * s;
     draw_cap_text(Rect::new(x + k + kg, y, k, k), "W", ks);
     draw_cap_text(Rect::new(x, y + k + kg, k, k), "A", ks);
