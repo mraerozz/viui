@@ -1,4 +1,4 @@
-# VIUI · PortWatch Submission (v0.3.0)
+# VIUI · PortWatch Submission (v0.4.0)
 
 ## Mod name
 
@@ -20,7 +20,17 @@ Stored in `.portwatch` at the repository root.
 
 ## Short summary
 
-PC-native UI framework & hot-reloadable Luau theme engine for PengVIn. Live HUD editor, standalone menus, and addon pack SDK.
+PC-native UI framework & hot-reloadable Luau theme engine for PengVIn. Live HUD editor, standalone menus, radio library, keypad input, and addon pack SDK.
+
+## Release changelog (for PortWatch `v0.4.0` release entry)
+
+```markdown
+- **Portable Core & `viui-sdk` Interop:** Extracted `viui-core` behind `HostBackend` with hardened event-bus caps (32 KiB), `STATE_SCHEMA_VERSION = 1`, and `viui:focus_changed` handoff for companion cursor mods.
+- **In-Vehicle X-Menu (`HUD_QUICK_SELECT`) Fixes:** Resolved the owning `FocusController` on the carousel viewport, switched to top-level navigation with logical publication-index tracking across wrapped icons, eliminated duplicate tab/center events, and added `mod.viui.vehicle_menu diag`.
+- **Radio Library & Custom Playlists:** Added `radio_library.toml`, F10 favorites and playlists tabs, in-car Radio tab toggle, `favorite_radio_song`, and `IS_RADIO_RETUNING` guarding with auto power-on.
+- **Direct Keyboard Keypad Input:** Added direct `0`–`9`, numpad, `Backspace`, and `C` clear input with a borderless controls legend centered beside the 3D keypad.
+- **UI & Stability Fixes:** Fixed `STREAM_RELEASE` ABI return handling (no blank pause screen on Save Game `Esc` exit), routed the `Game` subdrawer natively, redesigned the Money HUD widget, drove continuous Photo Studio sliders via `SET_CONTROL_VALUE_NEXT_FRAME`, fixed PengVIn options scrolling, and cleaned up unit-test temp directories.
+```
 
 ## Full description
 
@@ -29,21 +39,24 @@ PC-native UI framework & hot-reloadable Luau theme engine for PengVIn. Live HUD 
 
 **VIUI** is a standalone **PC-native UI framework and hot-reloadable Luau theme engine** for PengVIn — replacing controller-first screens with clean mouse-and-keyboard interfaces and letting creators redesign any HUD widget, wheel, radio deck, or full-screen menu in **hot-reloadable Luau** with zero C++ or reverse engineering.
 
-**What's New in v0.3.0**
+**What's New in v0.4.0**
 
-- **Lean Core Framework + Standalone Addon Packs (`requires = ["viui"]`):** Core VIUI ships the redesigned Coastal Wayfinding (`editorial`) stock UI plus `vice-midnight`, `vice-crimson`, `vice-amber`, and `stock` presets. Luau theme packs now ship as dedicated standalone addon mods: [VIUI Pack — Ink & Blade](https://github.com/mraerozz/viui-pack-ink-blade) and [VIUI Pack — Survival Cross](https://github.com/mraerozz/viui-pack-survival-cross), plus `addons/viui-pack-template` for modders.
-- **Per-Meter Dynamic Vitals:** `HP`, `ARM`, `FOC`, and `STM` animate independently right beside the minimap with bottom-up compaction — no empty 0% armor bars, no idle focus bars, and zero overlap with vehicle name banners.
-- **Fixed Weapon Wheel Mouse Selection & Clicks:** Authoritative `FocusController` selection, motion-synced hover highlighting, reliable weapon/item/tab clicks, and stronger monochrome/color selection contrast.
-- **Coastal Wayfinding Redesign (Waves 1–4):** Unified PC-first Pause, Settings, PengVIn options, Save/Load, Help, Alert, Photo Studio, Radio, Vehicle Panel, Hotbar, and Studio Editor.
+- **In-Vehicle X-Menu Fixes:** Viewport-owned `FocusController` resolution and top-level navigation with logical step tracking fix outer-icon jumping, tab switching, center clicks, and wheel scrolling.
+- **Radio Library & Playlists:** Manage favorite songs and custom playlists directly from F10 or the in-car Radio tab with `IS_RADIO_RETUNING` guarding.
+- **Direct Keyboard Keypad Input:** Type `0`–`9`, numpad digits, `Backspace`, and `C` to clear directly on in-world keypads with a borderless controls legend aligned beside the keypad.
+- **Portable Core & `viui-sdk` Interop:** Refactored `viui-core` behind `HostBackend` with `STATE_SCHEMA_VERSION = 1` and `viui:focus_changed` handoff for companion mods like Menu Mouse.
+- **Menu & Stability Fixes:** Eliminated the blank pause frame on Save Game `Esc` exit, routed the `Game` subdrawer natively, redesigned the Money HUD widget, and fixed continuous Photo Studio sliders.
 
-**5-Minute Luau Modding**
+**Companion Addon Packs (`requires = ["viui"]`)**
 
-Follow the [Luau Cookbook](https://github.com/mraerozz/viui/blob/main/docs/LUAU_COOKBOOK.md) or copy `addons/viui-pack-template` to ship your own UI mod as a standalone `requires = ["viui"]` addon.
+- [VIUI Pack — Ink & Blade](https://github.com/mraerozz/viui-pack-ink-blade) (`v0.4.0`)
+- [VIUI Pack — Survival Cross](https://github.com/mraerozz/viui-pack-survival-cross) (`v0.3.0`)
+- Follow the [Luau Cookbook](https://github.com/mraerozz/viui/blob/main/docs/LUAU_COOKBOOK.md) or copy `addons/viui-pack-template` to build your own pack.
 
 # Requirements and installation
 
 1. Use Linux x86_64 with PengVIn.
-2. Download the ZIP and checksum from the [v0.3.0 release](https://github.com/mraerozz/viui/releases/tag/v0.3.0). Run `sha256sum -c viui-v0.3.0-linux-x86_64.zip.sha256`.
+2. Download the ZIP and checksum from the [v0.4.0 release](https://github.com/mraerozz/viui/releases/tag/v0.4.0). Run `sha256sum -c viui-v0.4.0-linux-x86_64.zip.sha256`.
 3. Extract `viui/` into `~/.local/share/PengVIn/mods/` and confirm `enabled = true` in `viui/mod.toml`.
 4. Optionally install any `viui-pack-*.zip` addon mod alongside it.
 ```
@@ -69,13 +82,13 @@ https://raw.githubusercontent.com/mraerozz/viui/main/docs/screenshots/stock_vehi
 https://raw.githubusercontent.com/mraerozz/viui/main/docs/screenshots/showcase_pause_ink.jpg
 ```
 
-## Initial version tag
+## Version tag
 
-`v0.3.0`
+`v0.4.0`
 
 ## Offsite release URL
 
-https://github.com/mraerozz/viui/releases/tag/v0.3.0
+https://github.com/mraerozz/viui/releases/tag/v0.4.0
 
 ## Licence
 
