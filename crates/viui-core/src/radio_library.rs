@@ -250,11 +250,8 @@ mod tests {
 
     #[test]
     fn atomic_library_roundtrip() {
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!("viui-library-{}-{nonce}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui-library");
+        let dir = temp.path().to_path_buf();
         let path = dir.join("radio_library.toml");
         let mut lib = RadioLibrary::load(&path).unwrap();
         let id = Track::key(u32::MAX, 0xdeadbeef, 0x80000000);

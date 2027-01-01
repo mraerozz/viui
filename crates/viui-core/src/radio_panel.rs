@@ -1027,8 +1027,8 @@ pub(crate) mod tests {
 
     #[test]
     fn radio_favorites_persist_and_toggle() {
-        let dir = std::env::temp_dir().join(format!("viui_radio_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let temp = crate::test_support::TempDir::uncreated("viui_radio_test");
+        let dir = temp.path().to_path_buf();
         {
             let mut panel = RadioPanel::new(&dir);
             assert!(panel.toggle_favorite(0x8AA1_5692));
@@ -1038,7 +1038,6 @@ pub(crate) mod tests {
         assert_eq!(reloaded.favorites(), &[0x8AA1_5692]);
         assert!(!reloaded.toggle_favorite(0x8AA1_5692));
         assert!(reloaded.favorites().is_empty());
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

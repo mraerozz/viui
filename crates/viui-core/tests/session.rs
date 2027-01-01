@@ -1,7 +1,12 @@
 //! Exercise the public lifecycle in its own process without a title image.
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, atomic::AtomicUsize},
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    },
 };
 use viui_core::{
     ViuiMod,
@@ -218,9 +223,32 @@ impl NativeBackend for Port {
     }
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("viui_session_{}_{seq}", std::process::id()));
+        if let Err(err) = fs::remove_dir_all(&path) {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "cleaning {path:?}: {err}");
+        }
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 #[test]
 fn registrations_and_callbacks_are_session_bound() {
-    let root = std::env::temp_dir().join(format!("viui_session_{}", std::process::id()));
+    let temp = TempDirGuard::new();
+    let root = &temp.path;
     let start = |dir: &str| {
         let port = Arc::new(Port {
             paths: HostPaths {
@@ -286,5 +314,4 @@ fn registrations_and_callbacks_are_session_bound() {
     assert_eq!(pad.buttons, PAD_B);
     second.shutdown();
     assert_eq!(current.record.lock().unwrap().removed.len(), 5);
-    std::fs::remove_dir_all(root).unwrap();
 }

@@ -386,7 +386,8 @@ mod tests {
 
     #[test]
     fn rejects_unmasked_and_corrupt_frames() {
-        let path = std::env::temp_dir().join(format!("viui-invalid-{}.png", std::process::id()));
+        let temp = crate::test_support::TempDir::new("viui-invalid");
+        let path = temp.path().join("invalid.png");
         for version in [None, Some("legacy"), Some(MASK_VERSION)] {
             let mut bytes = Vec::new();
             let mut enc = png::Encoder::new(&mut bytes, 2, 2);
@@ -407,12 +408,12 @@ mod tests {
             fs::write(&path, bytes).unwrap();
             assert_eq!(read_valid_cached_texture(&path), None);
         }
-        fs::remove_file(path).unwrap();
     }
 
     #[test]
     fn round_trip() {
-        let dir = std::env::temp_dir().join(format!("viui-logos-{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui-logos");
+        let dir = temp.path().to_path_buf();
         let t = Target {
             hash: 42,
             texture: 123,

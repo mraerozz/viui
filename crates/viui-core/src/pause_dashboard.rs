@@ -1177,7 +1177,8 @@ fn pause_columns_drawers_and_all_pack_pages_stay_in_bounds() {
 
 #[test]
 fn pause_routes_game_and_paginated_pack_clicks_without_replaying_enter() {
-    let root = std::env::temp_dir().join(format!("viui_pause_tools_{}", std::process::id()));
+    let temp = crate::test_support::TempDir::uncreated("viui_pause_tools");
+    let root = temp.path().to_path_buf();
     let mut packs = PackManager::new(root);
     for extra in ["b-pack", "c-pack", "d-pack", "z-extra"] {
         packs.export_active_as(extra, extra).unwrap();
@@ -1247,7 +1248,8 @@ fn opening_radio_consumes_the_tool_click_before_station_selection() {
     use crate::state::{RadioCommand, RadioSnapshot, RadioStationEntry};
     use crate::svg_atlas::SvgAtlasCache;
 
-    let root = std::env::temp_dir().join(format!("viui_pause_radio_{}", std::process::id()));
+    let temp = crate::test_support::TempDir::uncreated("viui_pause_radio");
+    let root = temp.path().to_path_buf();
     let mut panel = RadioPanel::new(&root);
     let mut packs = PackManager::new(root);
     let theme = packs.active_pack().theme.resolve();

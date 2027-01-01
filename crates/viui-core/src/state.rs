@@ -5914,7 +5914,8 @@ mod tests {
         let delete = DeletePlaylist("p1".into());
         assert!(provider.library_action(delete.clone()).is_err());
         assert_eq!(provider.playlist.id.as_deref(), Some("p1"));
-        let path = std::env::temp_dir().join(format!("viui-delete-{}.toml", std::process::id()));
+        let temp = crate::test_support::TempDir::new("viui-delete");
+        let path = temp.path().join("library.toml");
         provider.library_path = Some(path.clone());
         provider.library_action(Create("Other".into())).unwrap();
         provider.library_action(DeletePlaylist("p2".into())).unwrap();
@@ -5931,7 +5932,8 @@ mod tests {
         let (mut c, mut radio) = playlist_fixture(RepeatMode::All, false, 2);
         confirm_song(&mut c, &mut radio);
         let mut provider = GameStateProvider { radio, playlist: c, ..Default::default() };
-        let path = std::env::temp_dir().join(format!("viui-edit-{}.toml", std::process::id()));
+        let temp = crate::test_support::TempDir::new("viui-edit");
+        let path = temp.path().join("library.toml");
         let move_song = Move("p1".into(), 2, 0);
         let before = provider.radio.library.clone();
         assert!(provider.library_action(move_song.clone()).is_err());

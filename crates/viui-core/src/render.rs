@@ -723,7 +723,8 @@ mod tests {
 
     #[test]
     fn palette_and_layout_edits_keep_font_and_svg_resources() {
-        let root = std::env::temp_dir().join(format!("viui_cache_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_cache");
+        let root = temp.path().to_path_buf();
         let mut packs = PackManager::new(root);
         let mut prewarm = PackPrewarmer::default();
         let mut atlas = SvgAtlasCache::default();

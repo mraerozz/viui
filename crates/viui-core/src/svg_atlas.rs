@@ -622,7 +622,8 @@ pub(crate) mod tests {
 
     #[test]
     fn pack_paths_reject_absolute_parent_and_escaping_symlinks() {
-        let root = std::env::temp_dir().join(format!("viui_paths_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_paths");
+        let root = temp.path().to_path_buf();
         let dir = root.join("pack");
         fs::create_dir_all(dir.join("assets")).unwrap();
         fs::write(dir.join("ok.svg"), "").unwrap();
@@ -637,7 +638,6 @@ pub(crate) mod tests {
             std::os::unix::fs::symlink(&root, dir.join("link")).unwrap();
             assert!(pack_file(&dir, "link/outside.svg").is_none());
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -714,7 +714,8 @@ pub(crate) mod tests {
     fn radio_priority_and_standalone_fallbacks() {
         let surface = test_overlay();
         let mut cache = SvgAtlasCache::default();
-        let dir = std::env::temp_dir().join(format!("viui_stations_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_stations");
+        let dir = temp.path().to_path_buf();
         let radio = dir.join("assets/radio");
         fs::create_dir_all(&radio).unwrap();
         fs::write(
@@ -761,6 +762,5 @@ pub(crate) mod tests {
             assert_eq!(c.images, 2);
             assert_eq!(c.uploads, [(0, 0, 24, 12)]);
         });
-        fs::remove_dir_all(dir).unwrap();
     }
 }

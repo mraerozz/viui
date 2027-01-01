@@ -1,6 +1,44 @@
 use crate::host::{draw::*, events::*};
 use std::cell::RefCell;
 use std::sync::Mutex;
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+pub(crate) struct TempDir(PathBuf);
+
+impl TempDir {
+    /// Leave the directory absent for tests that exercise first-run creation.
+    pub(crate) fn uncreated(prefix: &str) -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}_{}_{seq}", std::process::id()));
+        if let Err(err) = fs::remove_dir_all(&path) {
+            assert_eq!(err.kind(), ErrorKind::NotFound, "cleaning {path:?}: {err}");
+        }
+        Self(path)
+    }
+
+    pub(crate) fn new(prefix: &str) -> Self {
+        let dir = Self::uncreated(prefix);
+        fs::create_dir(dir.path()).unwrap();
+        dir
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 #[derive(Default)]
 pub struct Calls {
     pub creates: Vec<(u32, u32)>,

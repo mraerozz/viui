@@ -2304,7 +2304,8 @@ mod tests {
 
     #[test]
     fn scaled_slider_drag_uses_the_track_and_inspection_follows_input() {
-        let root = std::env::temp_dir().join(format!("viui_drag_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_drag");
+        let root = temp.path().to_path_buf();
         let mut packs = PackManager::new(root);
         let theme = packs.active_pack().theme.resolve();
         let mut fonts = CustomFontCache::default();
@@ -2366,7 +2367,8 @@ mod tests {
 
     #[test]
     fn wheel_only_edits_a_pointed_control_with_shift_and_drag_release_keeps_its_last_target() {
-        let root = std::env::temp_dir().join(format!("viui_wave2_control_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_wave2_control");
+        let root = temp.path().to_path_buf();
         let mut packs = PackManager::new(root);
         let theme = packs.active_pack().theme.resolve();
         let mut fonts = CustomFontCache::default();
@@ -2416,7 +2418,8 @@ mod tests {
 
     #[test]
     fn section_click_filter_rebuild_and_revert_keep_the_intended_row() {
-        let root = std::env::temp_dir().join(format!("viui_wave2_sections_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_wave2_sections");
+        let root = temp.path().to_path_buf();
         let mut packs = PackManager::new(root);
         let theme = packs.active_pack().theme.resolve();
         let mut fonts = CustomFontCache::default();
@@ -2491,7 +2494,8 @@ mod tests {
 
     #[test]
     fn settings_footer_back_is_only_a_keyboard_hint() {
-        let root = std::env::temp_dir().join(format!("viui_back_hint_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_back_hint");
+        let root = temp.path().to_path_buf();
         let mut packs = PackManager::new(root);
         let theme = packs.active_pack().theme.resolve();
         let mut fonts = CustomFontCache::default();
@@ -2511,7 +2515,8 @@ mod tests {
 
     #[test]
     fn disabled_inspector_keeps_scroll_without_taking_edit_focus() {
-        let root = std::env::temp_dir().join(format!("viui_inspect_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_inspect");
+        let root = temp.path().to_path_buf();
         let mut packs = PackManager::new(root);
         let theme = packs.active_pack().theme.resolve();
         let mut fonts = CustomFontCache::default();

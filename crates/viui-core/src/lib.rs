@@ -7670,7 +7670,8 @@ mod tests {
     #[test]
     fn prewarm_discovery_is_sorted_flat_and_bounded() {
         use std::{fs, os::unix::fs::symlink};
-        let root = std::env::temp_dir().join(format!("viui_prewarm_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_prewarm");
+        let root = temp.path().to_path_buf();
         let dir = root.join("assets");
         fs::create_dir_all(dir.join("nested.png")).unwrap();
         for file in ["c.ttf", "b.png", "a.OTF", "nested.png/x.png", "ignore.svg"] {
@@ -7695,7 +7696,6 @@ mod tests {
         fs::rename(&dir, root.join("other")).unwrap();
         symlink(root.join("other"), &dir).unwrap();
         assert!(PackPrewarmer::discover(&root).is_empty());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

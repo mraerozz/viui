@@ -12,7 +12,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 use viui_core::host::{
@@ -24,7 +24,6 @@ use viui_core::host::{
 use viui_sdk::*;
 
 static SERIAL: Mutex<()> = Mutex::new(());
-static NEXT: AtomicUsize = AtomicUsize::new(1);
 const IMAGE: [u8; 64] = [0x90; 64];
 
 #[derive(Default)]
@@ -259,21 +258,39 @@ unsafe extern "C" fn emit(ctx: Ctx, n: View, p: View, flags: u32) -> Status {
     OK
 }
 
+struct TempDirGuard {
+    path: PathBuf,
+}
+
+impl TempDirGuard {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("viui_vise_{}_{seq}", std::process::id()));
+        if let Err(err) = fs::remove_dir_all(&path) {
+            assert_eq!(err.kind(), std::io::ErrorKind::NotFound, "cleaning {path:?}: {err}");
+        }
+        fs::create_dir(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
 struct Host {
     _serial: MutexGuard<'static, ()>,
-    root: PathBuf,
+    root: TempDirGuard,
     log: Box<Mutex<Log>>,
     table: Box<MouseApi>,
 }
 impl Host {
     fn new() -> Self {
         let serial = lock(&SERIAL);
-        let root = std::env::temp_dir().join(format!(
-            "viui-vise-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&root).unwrap();
+        let root = TempDirGuard::new();
         let log = Box::new(Mutex::new(Log {
             image: [0x90; 32],
             returns: 4,
@@ -322,7 +339,7 @@ impl Host {
     }
     fn start(&self) -> Status {
         let mut info = PluginInfo::default();
-        let rc = unsafe { init(&self.table.host, &mut info, self.root.clone()) };
+        let rc = unsafe { init(&self.table.host, &mut info, self.root.path.clone()) };
         if rc == OK {
             assert_eq!(
                 (info.size, info.abi_major, info.abi_minor, text(info.name)),
@@ -372,7 +389,6 @@ impl Host {
 impl Drop for Host {
     fn drop(&mut self) {
         self.stop();
-        fs::remove_dir_all(&self.root).unwrap();
     }
 }
 
@@ -775,7 +791,7 @@ fn portable_unmodified_addons_load_on_real_hud_and_event_bus() {
         ("survival-cross", "survival-cross", "has_wheel_hook"),
         ("template", "my-pack", "has_hud_hook"),
     ];
-    let root = h.root.join("packs");
+    let root = h.root.path.join("packs");
     for (name, id, _) in cases {
         copy(&addon(name, id), &root.join(id))
     }
@@ -819,7 +835,7 @@ fn portable_unmodified_addons_load_on_real_hud_and_event_bus() {
 fn drop_in_rescan_repair_removal_preserves_dirty_layout() {
     let h = Host::new();
     assert_eq!(h.start(), OK);
-    let folder = h.root.join("packs/late");
+    let folder = h.root.path.join("packs/late");
     let poll = || {
         std::thread::sleep(Duration::from_millis(470));
         h.tick()
@@ -845,7 +861,7 @@ fn drop_in_rescan_repair_removal_preserves_dirty_layout() {
             .unwrap()
             .contains(&json!("my-pack"))
     );
-    fs::rename(folder, h.root.join("retired")).unwrap();
+    fs::rename(folder, h.root.path.join("retired")).unwrap();
     poll();
     assert!(h.command("pack", &["my-pack"]).is_err());
     h.send(TOPIC_STATE_QUERY, QUERY);

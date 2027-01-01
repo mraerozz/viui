@@ -202,7 +202,8 @@ mod tests {
         let mut menu = CustomPengvinMenu::default();
         menu.snapshot.is_pengvin = true;
         menu.snapshot.sections.push(SettingsSectionInfo { title: "Mods".into(), items: vec![test_action(MODS_BACK)] });
-        let mut packs = crate::theme::PackManager::new(std::env::temp_dir().join("viui_mods_footer"));
+        let temp = crate::test_support::TempDir::uncreated("viui_mods_footer");
+        let mut packs = crate::theme::PackManager::new(temp.path().to_path_buf());
         let theme = packs.active_pack().theme.resolve();
         let ov = crate::svg_atlas::tests::test_overlay();
         let grid = crate::ui_kit::EditorialGrid::new(ov.width, ov.height);

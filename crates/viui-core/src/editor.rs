@@ -1320,7 +1320,8 @@ mod tests {
 
     #[test]
     fn minimap_resize_tracks_corner_from_captured_size() {
-        let root = std::env::temp_dir().join(format!("viui_resize_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_resize");
+        let root = temp.path().to_path_buf();
         let mut packs = PackManager::new(root);
         let surface = crate::svg_atlas::tests::test_overlay();
         let mut fonts = CustomFontCache::default();
@@ -1347,7 +1348,8 @@ mod tests {
 
     #[test]
     fn packs_tab_can_select_beyond_the_first_page_and_return_to_editorial() {
-        let root = std::env::temp_dir().join(format!("viui_editor_paging_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_editor_paging");
+        let root = temp.path().to_path_buf();
         let mut packs = PackManager::new(root);
         for extra in ["f-pack", "g-pack", "h-pack", "z-extra"] {
             packs.export_active_as(extra, extra).unwrap();

@@ -3842,7 +3842,8 @@ mod tests {
 
     #[test]
     fn vehicle_menu_logo_uses_atlas_when_native_destination_is_unavailable() {
-        let dir = std::env::temp_dir().join(format!("viui_menu_atlas_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_menu_atlas");
+        let dir = temp.path().to_path_buf();
         std::fs::create_dir_all(dir.join("assets/radio")).unwrap();
         std::fs::write(
             dir.join("assets/radio/logos.svg"),
@@ -4290,7 +4291,8 @@ mod tests {
     #[test]
     fn radio_hook_reads_frozen_stations_favorites_and_surface_layout() {
         use crate::state::RadioStationEntry;
-        let dir = std::env::temp_dir().join(format!("viui_radio_view_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_radio_view");
+        let dir = temp.path().to_path_buf();
         let mut panel = RadioPanel::new(&dir);
         panel.open = true;
         panel.toggle_favorite(0xfedcba98);
@@ -4373,7 +4375,6 @@ mod tests {
         }
         rt.load_pack("radio", &dir, 2, None);
         assert!(!rt.has_radio_hook() && !rt.status().has_radio_hook);
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -4565,7 +4566,8 @@ mod tests {
         use crate::state::RadioStationEntry;
         use std::fs;
 
-        let dir = std::env::temp_dir().join(format!("viui_luau_atlas_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_luau_atlas");
+        let dir = temp.path().to_path_buf();
         fs::create_dir_all(dir.join("assets/radio")).unwrap();
         let mark = r#"<path d="M1 1h16v16H1z"/>"#;
         fs::write(
@@ -4645,7 +4647,6 @@ mod tests {
             &radio,
             &VehicleSnapshot::default(),
         );
-        fs::remove_dir_all(dir).unwrap();
         assert!(handled, "{:?}", rt.last_error);
         assert_eq!(rt.draw_state.atlas_ptr.load(Ordering::Acquire), 0);
     }

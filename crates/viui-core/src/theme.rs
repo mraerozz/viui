@@ -1522,7 +1522,8 @@ mod tests {
 
     #[test]
     fn pack_assets_must_resolve_to_files_inside_assets() {
-        let root = std::env::temp_dir().join(format!("viui_paths_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_paths");
+        let root = temp.path().to_path_buf();
         let manager = PackManager::new(root.clone());
         let dir = manager.packs_root().join("editorial");
         let assets = dir.join("assets");
@@ -1556,7 +1557,6 @@ mod tests {
             std::os::unix::fs::symlink(&dir, redirected.join("assets")).unwrap();
             assert_eq!(resolve_pack_asset_file(&redirected, "outside"), None);
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1611,8 +1611,8 @@ mod tests {
 
     #[test]
     fn load_legacy_layout_splits_scaled_card_and_preserves_partial_edits() {
-        let dir = std::env::temp_dir().join(format!("viui_bar_layout_{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
+        let temp = crate::test_support::TempDir::new("viui_bar_layout");
+        let dir = temp.path().to_path_buf();
         fs::write(dir.join("pack.toml"), r#"id="test"
 name="Test"
 author=""
@@ -1657,7 +1657,6 @@ version="1""#).unwrap();
         let missing = load(&layout);
         assert_eq!(missing.find("hud_focus"), Some(&custom));
         assert_eq!(missing.find("hud_health"), HudLayout::default().find("hud_health"));
-        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1740,8 +1739,8 @@ version="1""#).unwrap();
 
     #[test]
     fn showcase_asset_refresh_requires_exact_bytes_and_keeps_edits() {
-        let root = std::env::temp_dir().join(format!("viui_assets_{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
+        let temp = crate::test_support::TempDir::new("viui_assets");
+        let root = temp.path().to_path_buf();
         let old = include_bytes!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/brush_tab.png");
         let checksum = (old.len(), fnv1a64(old));
         let replacement = include_bytes!("../../../addons/viui-pack-ink-blade/packs/ink-blade/assets/icon_tab_frame.png");
@@ -1754,7 +1753,6 @@ version="1""#).unwrap();
         fs::write(&path, &edited).unwrap();
         seed_asset(&path, replacement, std::iter::once(checksum)).unwrap();
         assert_eq!(fs::read(&path).unwrap(), edited);
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1890,7 +1888,8 @@ version="1""#).unwrap();
 
     #[test]
     fn editorial_first_run_persists_and_all_seeded_packs_are_selectable() {
-        let root = std::env::temp_dir().join(format!("viui_first_run_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_first_run");
+        let root = temp.path().to_path_buf();
         let mut mgr = PackManager::new(root.clone());
         assert_eq!(mgr.active_pack().manifest.id, "editorial");
         assert_eq!(PackManager::new(root.clone()).active_pack().manifest.id, "editorial");
@@ -1904,8 +1903,8 @@ version="1""#).unwrap();
 
     #[test]
     fn explicit_selection_before_seeding_and_palette_hot_reload_keep_resources() {
-        let root = std::env::temp_dir().join(format!("viui_explicit_{}", std::process::id()));
-        fs::create_dir_all(&root).unwrap();
+        let temp = crate::test_support::TempDir::new("viui_explicit");
+        let root = temp.path().to_path_buf();
         fs::write(root.join("active_pack.toml"), r#"active_pack = "vice-amber""#).unwrap();
         let mut mgr = PackManager::new(root);
         assert_eq!(mgr.active_pack().manifest.id, "vice-amber");
@@ -1931,7 +1930,8 @@ version="1""#).unwrap();
 
     #[test]
     fn legacy_install_without_selection_keeps_default_and_partial_tokens() {
-        let root = std::env::temp_dir().join(format!("viui_upgrade_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_upgrade");
+        let root = temp.path().to_path_buf();
         let dir = root.join("packs/vice-midnight");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("theme.toml"), "corner_radius = 7.0").unwrap();
@@ -1953,8 +1953,8 @@ version = "1""#).unwrap();
 
     #[test]
     fn pack_manager_seeds_saves_and_reloads_packs() {
-        let root = std::env::temp_dir().join(format!("viui_test_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let temp = crate::test_support::TempDir::uncreated("viui_test");
+        let root = temp.path().to_path_buf();
         let mut mgr = PackManager::new(root.clone());
         assert!(mgr.packs().len() >= 4);
 
@@ -1965,12 +1965,12 @@ version = "1""#).unwrap();
         assert_eq!(mgr.active_pack().manifest.id, "my-custom-pack");
         assert!((mgr.active_pack().theme.corner_radius - 14.0).abs() < 0.01);
 
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn malformed_pack_keeps_last_good_snapshot_until_repaired() {
-        let root = std::env::temp_dir().join(format!("viui_bad_pack_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_bad_pack");
+        let root = temp.path().to_path_buf();
         let mut mgr = PackManager::new(root.clone());
         let dir = mgr.export_active_as("retry", "Retry").unwrap();
         let current = mgr.active_pack().manifest.clone();
@@ -1990,12 +1990,12 @@ version = "1""#).unwrap();
             mgr.last_watch_poll = Instant::now() - HOT_RELOAD_INTERVAL;
             assert!(mgr.poll_hot_reload());
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn repairing_theme_reloads_script_edited_during_failure() {
-        let root = std::env::temp_dir().join(format!("viui_retry_script_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_retry_script");
+        let root = temp.path().to_path_buf();
         let mut mgr = PackManager::new(root);
         let dir = mgr.active_pack().dir.clone();
         let script = dir.join("ui.luau");
@@ -2030,7 +2030,8 @@ version = "1""#).unwrap();
 
     #[test]
     fn replacing_font_under_assets_invalidates_resources() {
-        let root = std::env::temp_dir().join(format!("viui_watch_font_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_watch_font");
+        let root = temp.path().to_path_buf();
         let mut mgr = PackManager::new(root);
         mgr.active_pack_mut().theme.font_file = Some("face.ttf".into());
         let dir = mgr.save_active_pack().unwrap();
@@ -2051,8 +2052,8 @@ version = "1""#).unwrap();
 
     #[test]
     fn svg_assets_seed_export_and_hot_reload() {
-        let root = std::env::temp_dir().join(format!("viui_svg_theme_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let temp = crate::test_support::TempDir::uncreated("viui_svg_theme");
+        let root = temp.path().to_path_buf();
         let mut mgr = PackManager::new(root.clone());
         let src_ink = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../addons/viui-pack-ink-blade/packs/ink-blade");
@@ -2106,7 +2107,6 @@ version = "1""#).unwrap();
             assert_ne!(mgr.generation(), generation);
             assert!(!poll(&mut mgr));
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2126,7 +2126,8 @@ version = "1""#).unwrap();
 
     #[test]
     fn addon_rescan_preserves_unsaved_editor_changes() {
-        let root = std::env::temp_dir().join(format!("viui_dirty_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_dirty");
+        let root = temp.path().to_path_buf();
         let mut mgr = PackManager::new(root.join("data"));
         let addon = root.join("addon");
         fs::create_dir_all(&addon).unwrap();
@@ -2140,7 +2141,8 @@ version = "1""#).unwrap();
 
     #[test]
     fn reselecting_fallback_supersedes_missing_addon() {
-        let root = std::env::temp_dir().join(format!("viui_reselect_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_reselect");
+        let root = temp.path().to_path_buf();
         let data = root.join("data");
         fs::create_dir_all(&data).unwrap();
         fs::write(data.join("active_pack.toml"), r#"active_pack = "late""#).unwrap();
@@ -2158,7 +2160,8 @@ version = "1""#).unwrap();
 
     #[test]
     fn active_pack_write_reports_failed_rename() {
-        let root = std::env::temp_dir().join(format!("viui_write_error_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_write_error");
+        let root = temp.path().to_path_buf();
         fs::create_dir_all(root.join("active_pack.toml")).unwrap();
         let mgr = PackManager::new(root);
         let error = mgr.persist_active_pack_id("editorial").unwrap_err();
@@ -2167,8 +2170,8 @@ version = "1""#).unwrap();
 
     #[test]
     fn late_addon_registration_activates_saved_pack_and_overrides_stale_copy() {
-        let root = std::env::temp_dir().join(format!("viui_addon_override_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let temp = crate::test_support::TempDir::uncreated("viui_addon_override");
+        let root = temp.path().to_path_buf();
         let data_dir = root.join("data");
         let stale_dir = data_dir.join("packs/my-addon");
         let addon_root = root.join("addon_packs");
@@ -2212,7 +2215,6 @@ version = "1""#).unwrap();
         assert_eq!(mgr.active_pack().manifest.id, "my-addon");
         assert_eq!(mgr.active_pack().manifest.name, "Fresh Addon");
         assert_eq!(mgr.active_pack().manifest.version, "0.3.0");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2234,7 +2236,8 @@ version = "1""#).unwrap();
 
     #[test]
     fn unmodified_drop_in_addons_load_their_scripts_and_assets() {
-        let root = std::env::temp_dir().join(format!("viui_drop_in_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_drop_in");
+        let root = temp.path().to_path_buf();
         let packs = root.join("packs");
         let addons = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../addons");
         let cases = [
@@ -2286,12 +2289,12 @@ version = "1""#).unwrap();
             assert_eq!(runtime.take_new_error(), None);
             assert!(runtime.has_pause_hook() || runtime.has_hud_hook());
         }
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn drop_in_membership_poll_preserves_edits_and_restores_desired_pack() {
-        let root = std::env::temp_dir().join(format!("viui_members_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_members");
+        let root = temp.path().to_path_buf();
         let data = root.join("data");
         let packs = root.join("packs");
         fs::create_dir_all(&data).unwrap();
@@ -2323,12 +2326,12 @@ version = "1""#).unwrap();
         fs::rename(root.join("removed"), packs).unwrap();
         assert!(poll(&mut manager));
         assert_eq!(manager.active_pack().manifest.id, "late");
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
     fn event_roots_override_sorted_drop_ins_then_legacy_without_duplicates() {
-        let root = std::env::temp_dir().join(format!("viui_priority_{}", std::process::id()));
+        let temp = crate::test_support::TempDir::uncreated("viui_priority");
+        let root = temp.path().to_path_buf();
         let packs = root.join("packs");
         let event = root.join("registered");
         let data = root.join("data");
@@ -2373,6 +2376,5 @@ version = "1""#).unwrap();
                 .count(),
             1
         );
-        fs::remove_dir_all(root).unwrap();
     }
 }
