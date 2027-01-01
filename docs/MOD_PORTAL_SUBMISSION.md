@@ -15,6 +15,8 @@ UI / HUD / Interface (or Scripts / Tools).
 ## 4. Mod description
 
 ```text
+PLATFORM NOTICE: LINUX x86_64 ONLY (PengVIn native .so). There is currently no Windows build — this mod requires Linux x86_64 with PengVIn.
+
 VIUI is a standalone PC-native UI framework and hot-reloadable Luau theme engine for PengVIn. It replaces controller-first screens with clean mouse-and-keyboard interfaces out of the box and lets creators redesign any HUD widget, wheel, radio deck, or full-screen menu in hot-reloadable Luau with zero C++ or reverse engineering.
 
 WHAT'S NEW IN v0.4.0
