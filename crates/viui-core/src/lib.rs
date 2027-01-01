@@ -83,6 +83,7 @@ use custom_settings::{
 };
 use editor::{EditorTab, HudThemeEditor};
 use fwui_hooks::transitions;
+use fwui_hooks::{VehicleDispatch, VehicleTrace};
 use fwui_hooks::{
     AlertHandle, AlertModalSnapshot, HookBridge, PauseActivitySnapshot, PauseDrawerObservation, PauseNavTarget, PauseRowInfo, PauseRowKind,
     PhotoTelemetrySnapshot, PromptsBarSnapshot, QuickSelectSnapshot, QuickSelectTab, SaveLoadSnapshot,
@@ -340,7 +341,7 @@ impl<T> Request<T> {
     }
 }
 
-const VEHICLE_RETRIES: u8 = 8;
+const CAROUSEL_STEP_BUSY_TICKS: u8 = 45;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CarouselIdentity {
@@ -362,17 +363,34 @@ impl CarouselIdentity {
     }
 }
 
+// Presence of a walk means Navigate has already mutated native state. From this
+// point on only the publication indices and the live controller identify it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CarouselWalk {
+    target_pub_idx: i32,
+    last_pub_idx: i32,
+    list_ptr: usize,
+    view_ptr: usize,
+    fc_ptr: usize,
+    fc_is_primary: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PendingVehicle {
     generation: u64,
+    tab: vehicle_menu::VehicleMenuTab,
     action: vehicle_menu::MenuAction,
     item: Option<CarouselIdentity>,
     station: Option<u32>,
-    retries_left: u8,
+    walk: Option<CarouselWalk>,
+    direction: i8,
+    steps_remaining: u8,
+    busy_ticks_left: u8,
 }
 
 impl PendingVehicle {
     fn new(menu: &VehicleMenuSnapshot, action: vehicle_menu::MenuAction) -> Option<Self> {
+        if !menu.allows(action) { return None; }
         let (item, station) = match action {
             vehicle_menu::MenuAction::Select(id, known) => {
                 let bound = menu.carousel_hash.filter(|_| menu.centered_cell == Some(id));
@@ -380,37 +398,131 @@ impl PendingVehicle {
             }
             _ => (None, None),
         };
-        Some(Self { generation: menu.generation, action, item, station, retries_left: VEHICLE_RETRIES })
+        Some(Self {
+            generation: menu.generation, tab: menu.tab, action, item, station, walk: None,
+            direction: 0, steps_remaining: 0, busy_ticks_left: CAROUSEL_STEP_BUSY_TICKS,
+        })
+    }
+
+    fn prepare(&mut self, menu: &VehicleMenuSnapshot, trace: &mut VehicleTrace) -> Option<VehicleDispatch> {
+        use VehicleDispatch::*;
+        if menu.page_hash != vehicle_menu::MAIN_PAGE || menu.tab != self.tab {
+            trace.reason = "page_or_tab_changed";
+            return Some(Rejected);
+        }
+        if self.walk.is_some() { return None; }
+        if self.generation != menu.generation || !menu.allows(self.action) {
+            trace.reason = "stale_action";
+            return Some(Rejected);
+        }
+        if let vehicle_menu::MenuAction::Select(id, _) = self.action {
+            if CarouselIdentity::capture(menu, id) != self.item
+                || (menu.centered_cell == Some(id)
+                    && self.station.zip(menu.carousel_hash).is_some_and(|(known, live)| known != live))
+            {
+                trace.reason = "recycled_item";
+                return Some(Rejected);
+            }
+            let Some(delta) = HookBridge::carousel_click_delta(&menu.cells, id, menu.centered_cell) else {
+                trace.reason = "no_center";
+                return Some(Busy);
+            };
+            let Ok(steps) = u8::try_from(delta.unsigned_abs()) else {
+                trace.reason = "invalid_distance";
+                return Some(Rejected);
+            };
+            self.direction = delta.signum() as i8;
+            self.steps_remaining = steps;
+        }
+        None
     }
 }
 
-fn dispatch_vehicle_action(
-    pending: &mut Option<PendingVehicle>,
-    menu: &VehicleMenuSnapshot,
-    radio: &state::RadioSnapshot,
-    dispatch: impl FnOnce(vehicle_menu::MenuAction) -> bool,
-) -> Option<RadioCommand> {
-    let click = pending.take()?;
-    let action = click.action;
-    if click.generation != menu.generation {
-        return None;
+#[derive(Default)]
+struct VehicleInput {
+    pending: Option<PendingVehicle>,
+    seq: u64,
+    trace: std::collections::VecDeque<serde_json::Value>,
+}
+
+impl VehicleInput {
+    fn record(&mut self, click: PendingVehicle, outcome: &str, detail: VehicleTrace) {
+        self.seq = self.seq.wrapping_add(1);
+        let mut row = serde_json::json!(detail);
+        row["seq"] = self.seq.into();
+        row["action"] = format!("{:?}", click.action).into();
+        row["tab"] = click.tab.name().into();
+        row["generation"] = click.generation.into();
+        row["outcome"] = outcome.into();
+        if self.trace.len() == 16 { self.trace.pop_front(); }
+        self.trace.push_back(row);
     }
-    // A live scene can reuse a widget for another item while the list moves.
-    if let vehicle_menu::MenuAction::Select(id, _) = action
-        && (CarouselIdentity::capture(menu, id) != click.item
-            || (menu.centered_cell == Some(id)
-                && click.station.zip(menu.carousel_hash).is_some_and(|(known, live)| known != live)))
-    {
-        return None;
-    }
-    if !dispatch(action) {
-        if click.retries_left > 0 {
-            *pending = Some(PendingVehicle { retries_left: click.retries_left - 1, ..click });
+
+    fn cancel(&mut self, reason: &'static str) {
+        if let Some(click) = self.pending.take() {
+            let mut trace = VehicleTrace::default();
+            trace.reason = reason;
+            self.record(click, "Rejected", trace);
         }
-        return None;
     }
-    menu.selection_station(action, radio)
-        .map(|hash| RadioCommand::TuneStation { index: None, hash })
+
+    fn capture(&mut self, menu: &VehicleMenuSnapshot, action: vehicle_menu::MenuAction, source: &'static str) {
+        if let Some(click) = PendingVehicle::new(menu, action) {
+            self.cancel("superseded");
+            let mut trace = VehicleTrace::default();
+            trace.reason = source;
+            self.record(click, "Captured", trace);
+            self.pending = Some(click);
+        }
+    }
+
+    fn dispatch_vehicle_action(
+        &mut self,
+        menu: &VehicleMenuSnapshot,
+        radio: &state::RadioSnapshot,
+        dispatch: impl FnOnce(&PendingVehicle, &mut VehicleTrace) -> VehicleDispatch,
+    ) -> Option<RadioCommand> {
+        use VehicleDispatch::*;
+        let mut click = self.pending.take()?;
+        let mut trace = VehicleTrace::default();
+        let result = click.prepare(menu, &mut trace).unwrap_or_else(|| dispatch(&click, &mut trace));
+        let outcome = match result {
+            Busy if click.busy_ticks_left == 0 => {
+                trace.reason = "busy_timeout";
+                "Rejected"
+            }
+            Busy => {
+                click.busy_ticks_left -= 1;
+                self.pending = Some(click);
+                "Busy"
+            }
+            Stepped { target_pub_idx, observed_pub_idx, list_ptr, view_ptr, fc_ptr, fc_is_primary } => {
+                click.walk = Some(CarouselWalk {
+                    target_pub_idx, last_pub_idx: observed_pub_idx, list_ptr, view_ptr, fc_ptr, fc_is_primary,
+                });
+                click.steps_remaining -= 1;
+                click.busy_ticks_left = CAROUSEL_STEP_BUSY_TICKS;
+                self.pending = Some(click);
+                "Stepped"
+            }
+            ReachedTarget => "ReachedTarget",
+            Submitted => "Submitted",
+            Rejected => "Rejected",
+        };
+        self.record(click, outcome, trace);
+        if matches!(result, Submitted | ReachedTarget)
+            && let vehicle_menu::MenuAction::Select(_, Some(hash)) = click.action
+        {
+            // The original handle may have rotated out of view. Validate the explicit
+            // station against the new center once the logical walk has completed.
+            if click.walk.is_some() && let Some(center) = menu.centered_cell {
+                click.action = vehicle_menu::MenuAction::Select(center, Some(hash));
+            }
+            return menu.selection_station(click.action, radio)
+                .map(|hash| RadioCommand::TuneStation { index: None, hash });
+        }
+        None
+    }
 }
 
 const DRAWER_TIMEOUT: Duration = Duration::from_millis(600);
@@ -1072,7 +1184,7 @@ struct RuntimeState {
     wheel_generation: u64,
     pending_wheel_activate: Option<PendingWheelActivate>,
     pending_wheel: Option<(u64, QuickSelectAction)>,
-    pending_vehicle: Option<PendingVehicle>,
+    vehicle_input: VehicleInput,
     pending_replace_esc_sync: bool,
     pending_settings_sidebar_sync: bool,
     pending_custom_settings_sync: bool,
@@ -2520,7 +2632,7 @@ impl ViuiMod {
                 wheel_generation: 0,
                 pending_wheel_activate: None,
                 pending_wheel: None,
-                pending_vehicle: None,
+                vehicle_input: VehicleInput::default(),
                 pending_replace_esc_sync: false,
                 pending_settings_sidebar_sync: false,
                 pending_custom_settings_sync: false,
@@ -2894,6 +3006,7 @@ impl ViuiMod {
             rt.settings_option_cache.clear();
             self.hooks.set_enabled(false, self.host.memory());
             self.hooks.set_quick_select_owner(QuickSelectOwner::Native);
+            rt.vehicle_input.cancel("menu_closed");
             rt.vehicle_menu = None;
             self.hooks.set_hide_stock_prompts_bar(false);
             rt.quick_select = QuickSelectSnapshot::default();
@@ -3141,15 +3254,14 @@ impl ViuiMod {
         if let Some(m) = &menu
             && !any_pause && !rt.editor.open && !rt.alert.active
         {
-            let RuntimeState { pending_vehicle, game_state, .. } = &mut *rt;
-            if let Some(cmd) = dispatch_vehicle_action(pending_vehicle, m, &game_state.radio, |action| {
-                self.hooks.quick_select_owner() == QuickSelectOwner::Vehicle
-                    && self.hooks.vehicle_event(mem, m, action)
+            let RuntimeState { vehicle_input, game_state, .. } = &mut *rt;
+            if let Some(cmd) = vehicle_input.dispatch_vehicle_action(m, &game_state.radio, |click, trace| {
+                self.hooks.vehicle_event(mem, m, click, trace)
             }) {
                 game_state.queue_radio_cmd(cmd);
             }
         } else {
-            rt.pending_vehicle = None;
+            rt.vehicle_input.cancel("menu_inactive");
         }
         rt.vehicle_menu = menu;
         {
@@ -3667,6 +3779,7 @@ impl ViuiMod {
                 self.hooks.set_quick_select_owner(owner);
             }
             if rt.vehicle_menu.is_some() { rt.input.clear_edges(); }
+            rt.vehicle_input.cancel("menu_closed");
             rt.vehicle_menu = None;
         }
         let quick_select_vis = owner != QuickSelectOwner::Native;
@@ -3900,7 +4013,7 @@ impl ViuiMod {
             pending_pause,
             pending_wheel_activate,
             pending_wheel,
-            pending_vehicle,
+            vehicle_input,
             pending_replace_esc_sync,
             pending_settings_sidebar_sync,
             pending_custom_settings_sync,
@@ -4546,7 +4659,7 @@ impl ViuiMod {
                 if !actions.iter().any(|a| matches!(a, LuauAction::VehicleMenu(_)))
                     && let Some(a) = menu.pointer_action(pointer, surface.width, surface.height, false)
                 {
-                    *pending_vehicle = PendingVehicle::new(menu, a);
+                    vehicle_input.capture(menu, a, if pointer.left_pressed { "click" } else { "wheel" });
                 }
                 luau_actions_queue.extend(actions);
                 anchors
@@ -4554,7 +4667,7 @@ impl ViuiMod {
                 if let Some(cmd) = menu.favorite_action(pointer, surface.width, surface.height, &radio_snap) {
                     game_state.queue_radio_cmd(cmd);
                 } else if let Some(a) = menu.pointer_action(pointer, surface.width, surface.height, true) {
-                    *pending_vehicle = PendingVehicle::new(menu, a);
+                    vehicle_input.capture(menu, a, if pointer.left_pressed { "click" } else { "wheel" });
                 }
                 VehicleMenuRenderer::render(surface, fonts, &theme, menu, pointer, &radio_snap)
             };
@@ -4676,7 +4789,7 @@ impl ViuiMod {
                     if owner == QuickSelectOwner::Vehicle && let Some(menu) = vehicle_menu
                         && menu.allows(action)
                     {
-                        *pending_vehicle = PendingVehicle::new(menu, action);
+                        vehicle_input.capture(menu, action, "luau");
                     }
                 }
                 LuauAction::ToggleTab | LuauAction::ActivateItem | LuauAction::UseHealth => {
@@ -5017,6 +5130,7 @@ impl ViuiMod {
                 }
             } else if !down && rt.vehicle_menu.is_some() {
                 // Stop forwarding inputs on X release, but keep suppression active until the native page detaches.
+                rt.vehicle_input.cancel("x_released");
                 rt.vehicle_released = true;
                 rt.vehicle_menu = None;
                 rt.input.clear_edges();
@@ -6426,7 +6540,7 @@ fn register_console_commands(host: &Host, session: usize) {
     let _ = host.register_command(
         "vehicle_menu",
         "In-vehicle quick select display mode",
-        r#"[{"name":"mode","type":"choice","values":["custom","native","status"]}]"#,
+        r#"[{"name":"mode","type":"choice","values":["custom","native","status","diag"]}]"#,
         move |args| {
             with_live(session, |m| {
                 let mut rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
@@ -6434,13 +6548,19 @@ fn register_console_commands(host: &Host, session: usize) {
                     "custom" => rt.replace_stock_vehicle_menu = true,
                     "native" => {
                         rt.replace_stock_vehicle_menu = false;
+                        rt.vehicle_input.cancel("native_mode");
                         if rt.vehicle_menu.take().is_some() { rt.input.clear_edges(); }
                         if m.hooks.quick_select_owner() == QuickSelectOwner::Vehicle {
                             m.hooks.set_quick_select_owner(QuickSelectOwner::Native);
                         }
                     }
+                    "diag" => {
+                        let mut diag = m.hooks.vehicle_menu_diag(m.host.memory());
+                        diag["trace"] = serde_json::json!(&rt.vehicle_input.trace);
+                        return Ok(diag.to_string());
+                    }
                     "status" => {}
-                    _ => return Err("usage: vehicle_menu custom | native | status".to_owned()),
+                    _ => return Err("usage: vehicle_menu custom | native | status | diag".to_owned()),
                 }
                 Ok(serde_json::json!({
                     "vehicle_menu_replace": rt.replace_stock_vehicle_menu,
@@ -8765,22 +8885,22 @@ mod tests {
         let action = vehicle_menu::MenuAction::Select(cell.id, Some(42));
         assert_eq!(menu.selection_station(action, &radio), Some(42));
         let click = PendingVehicle::new(&menu, action).unwrap();
-        let mut pending = Some(click);
-        for left in (0..VEHICLE_RETRIES).rev() {
-            assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
-            assert_eq!(pending, Some(PendingVehicle { retries_left: left, ..click }));
+        let mut input = VehicleInput { pending: Some(click), ..Default::default() };
+        for left in (0..CAROUSEL_STEP_BUSY_TICKS).rev() {
+            assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| VehicleDispatch::Busy), None);
+            assert_eq!(input.pending, Some(PendingVehicle { busy_ticks_left: left, direction: -1, steps_remaining: 2, ..click }));
         }
-        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
-        assert!(pending.is_none());
+        assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| VehicleDispatch::Busy), None);
+        assert!(input.pending.is_none());
 
-        pending = Some(click);
-        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
-        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| true),
+        input.pending = Some(click);
+        assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| VehicleDispatch::Busy), None);
+        assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| VehicleDispatch::Submitted),
             Some(RadioCommand::TuneStation { index: None, hash: 42 }));
-        assert!(pending.is_none());
-        pending = Some(PendingVehicle { generation: menu.generation + 1, ..click });
-        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| panic!("stale click")), None);
-        assert!(pending.is_none());
+        assert!(input.pending.is_none());
+        input.pending = Some(PendingVehicle { generation: menu.generation + 1, ..click });
+        assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| panic!("stale click")), None);
+        assert!(input.pending.is_none());
     }
 
     #[test]
@@ -8790,13 +8910,14 @@ mod tests {
         radio.stations.push(state::RadioStationEntry { index: 0, hash: 42, name: "Test".into() });
         let id = menu.cells.iter().find(|c| c.intersects_viewport && Some(c.id) != menu.centered_cell).unwrap().id;
         let action = vehicle_menu::MenuAction::Select(id, Some(42));
-        let mut pending = PendingVehicle::new(&menu, action);
-        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
-        assert_eq!(pending.unwrap().generation, menu.generation);
+        let mut input = VehicleInput::default();
+        input.capture(&menu, action, "click");
+        assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| VehicleDispatch::Busy), None);
+        assert_eq!(input.pending.unwrap().generation, menu.generation);
         menu.cells[id - 1].texture_key ^= 1;
         assert_eq!(menu.selection_station(action, &radio), Some(42));
-        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| panic!("recycled item")), None);
-        assert!(pending.is_none());
+        assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| panic!("recycled item")), None);
+        assert!(input.pending.is_none());
     }
 
     #[test]
@@ -8805,12 +8926,56 @@ mod tests {
         let radio = state::RadioSnapshot::default();
         let action = vehicle_menu::MenuAction::Select(menu.centered_cell.unwrap(), None);
         menu.carousel_hash = Some(42);
-        let mut pending = PendingVehicle::new(&menu, action);
-        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
-        assert!(pending.is_some());
+        let mut input = VehicleInput::default();
+        input.capture(&menu, action, "click");
+        assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| VehicleDispatch::Busy), None);
+        assert!(input.pending.is_some());
         menu.carousel_hash = Some(43);
-        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| panic!("changed station")), None);
-        assert!(pending.is_none());
+        assert_eq!(input.dispatch_vehicle_action(&menu, &radio, |_, _| panic!("changed station")), None);
+        assert!(input.pending.is_none());
+    }
+
+    #[test]
+    fn vehicle_tune_is_only_for_valid_explicit_station_after_success() {
+        use vehicle_menu::MenuAction::Select;
+        let mut menu = vehicle_menu::tests::snapshot(vehicle_menu::VehicleMenuTab::Radio);
+        let mut radio = state::RadioSnapshot::default();
+        radio.stations.push(state::RadioStationEntry { index: 0, hash: 42, name: "Test".into() });
+        let mut input = VehicleInput::default();
+        let id = menu.centered_cell.unwrap();
+        for outcome in [VehicleDispatch::Submitted, VehicleDispatch::ReachedTarget, VehicleDispatch::Rejected] {
+            for binding in [None, Some(42)] {
+                menu.carousel_hash = binding;
+                for known in [None, Some(42), Some(99)] {
+                    input.capture(&menu, Select(id, known), if known.is_some() { "luau" } else { "click" });
+                    let cmd = input.dispatch_vehicle_action(&menu, &radio, |_, _| outcome);
+                    assert_eq!(cmd, (known == Some(42) && outcome != VehicleDispatch::Rejected)
+                        .then_some(RadioCommand::TuneStation { index: None, hash: 42 }));
+                    assert!(input.pending.is_none());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vehicle_trace_retains_last_sixteen_events_and_is_quiet_when_idle() {
+        let menu = vehicle_menu::tests::snapshot(vehicle_menu::VehicleMenuTab::Radio);
+        let radio = state::RadioSnapshot::default();
+        let mut input = VehicleInput::default();
+        for _ in 0..10 {
+            input.capture(&menu, vehicle_menu::MenuAction::Select(5, None), "wheel");
+            input.dispatch_vehicle_action(&menu, &radio, |_, _| VehicleDispatch::Submitted);
+        }
+        input.dispatch_vehicle_action(&menu, &radio, |_, _| panic!("idle dispatch"));
+        assert_eq!(input.trace.len(), 16);
+        assert_eq!(input.trace[0]["seq"], 5);
+        assert_eq!(input.trace[0]["reason"], "wheel");
+        assert_eq!(input.trace[15]["seq"], 20);
+        for key in ["action", "outcome", "reason", "tab", "generation", "list", "view", "fc", "fc_is_primary",
+            "focused_before", "focused_after", "pub_before", "target_pub", "pub_after", "view_latch",
+            "view_shift", "view_anim_old", "view_anim_new", "navigate_eax", "enqueued_event"] {
+            assert!(input.trace[15].get(key).is_some(), "missing {key}");
+        }
     }
 
     #[test]

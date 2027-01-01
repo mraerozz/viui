@@ -159,10 +159,6 @@ const RVA_UI_HUD_MGR: usize = 0x0999_ABD8;
 const RVA_FWUI_TEXT_VT: usize = 0x061A_2C90;
 const RVA_FWUI_IMAGE_VT: usize = 0x0619_DBA0;
 const RVA_FWUI_LIST_VT: usize = 0x0631_B060;
-// ABI verified 0x142a31e30 (callers 0x142a31d3b, 0x142a42343, 0x142a3bfe7):
-// fwuiList::ShiftCarousel(RCX=fwuiList*, EDX=signed_delta) -> void; calls Viewport->vtable[+0x3b0]
-// (0x142a40ec0) and publishes ListShiftMessage (0x63171c0) or rotates children via 0x142a32230.
-const FN_FWUI_LIST_SHIFT_CAROUSEL_RVA: usize = 0x02A3_1E30;
 // ABI verified 0x1422cb600: prompt icon widget in scene 0xE8EA_183F carries C-string key token at +0x160.
 const RVA_FWUI_PROMPT_ICON_VT: usize = 0x0619_D8F0;
 // ABI verified 0x142434720: (entry: usize) -> (); 17B clean prologue; *(u8*)(entry + 0x08) is channel priority (0x0A/0x0B = HUD_QUICK_SELECT slow-mo & blur).
@@ -568,7 +564,7 @@ const QUICK_SELECT_CHANNEL: u32 = 0x2c79_0e9c;
 
 // ABI verified 0x14233a7a2, 0x141b96e4c: copy 16 + 8 bytes by value.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 struct ScriptUiEvent {
     kind: u32,
     index: u32,
@@ -724,6 +720,12 @@ const RVA_ACCEPT_TRY_INVOKE: usize = 0x232_cc00;
 const PRIMARY_FC_TYPE_RVA: usize = 0x686_89B8;
 const SECONDARY_FC_TYPE_RVA: usize = 0x697_5EB8;
 const FN_FIND_COMPONENT_RVA: usize = 0xC8_0C30;
+// ABI verified 0x14232ffc0: FocusController::Navigate(RCX=fc*, EDX=i32 dx, R8D=i32 dy) -> EAX=u32 (0=unhandled, 1=same target, 2=handled); includes child-controller delegation and [fc+0x1a8] dispatch.
+const FN_NAVIGATE_FOCUS_PRIMARY_RVA: usize = 0x0232_FFC0;
+// ABI verified 0x142a29b60: Secondary FocusController::Navigate(RCX=fc*, EDX=i32 dx, R8D=i32 dy) -> EAX=u32; includes child-controller delegation and [fc+0x198] dispatch.
+const FN_NAVIGATE_FOCUS_SECONDARY_RVA: usize = 0x02A2_9B60;
+// ABI verified 0x142a801e0: (RCX=owner widget*) -> EAX=i32 logical publication index via 0x142a33830/0x142a3c540 (remaps wrapped carousel children through viewport +0x4d0).
+const FN_PUBLICATION_INDEX_RVA: usize = 0x02A8_01E0;
 const FN_BAG_TO_OWNER_RVA: usize = 0x160_1B90;
 const FN_GET_FOCUSED_NODE_RVA: usize = 0x1A3_F1E0;
 const FN_RESOLVE_NODE_INDICES_RVA: usize = 0x2A2_94D0;
@@ -7244,6 +7246,287 @@ fn quick_select_position(mem: Memory, node: usize) -> Option<usize> {
     (0..count.min(4096) as usize).find(|i| diagnostic_ptr(mem, children + i * 8) == Some(node))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VehicleDispatch {
+    Busy,
+    Stepped {
+        target_pub_idx: i32,
+        observed_pub_idx: i32,
+        list_ptr: usize,
+        view_ptr: usize,
+        fc_ptr: usize,
+        fc_is_primary: bool,
+    },
+    ReachedTarget,
+    Submitted,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabFocusOutcome {
+    AlreadyFocused,
+    Changed,
+    UnavailableBeforeMutation,
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+struct CarouselViewport {
+    view_latch: Option<u8>,
+    view_shift: Option<i32>,
+    view_anim_old: Option<i32>,
+    view_anim_new: Option<i32>,
+}
+
+impl CarouselViewport {
+    fn read(mem: Memory, view: usize) -> Self {
+        // ABI verified 0x142a3b6bf / 0x142a40a25: latch and pending shift.
+        // ABI verified 0x142a3c097 / 0x142a3c0ab: old and new logical indices, read at 0x142a412bf.
+        unsafe {
+            Self {
+                view_latch: mem.read_val(view + 0x4e8),
+                view_shift: mem.read_val(view + 0x4e0),
+                view_anim_old: mem.read_val(view + 0x4ec),
+                view_anim_new: mem.read_val(view + 0x4f0),
+            }
+        }
+    }
+
+    fn idle(self) -> Option<bool> {
+        carousel_viewport_idle(self.view_latch, self.view_shift)
+    }
+}
+
+// ABI verified 0x142a3b6bf -> 0x140005970: bit 0 of viewport +0x4e8; +0x4e0 shift compensation cleared at 0x142a40a25.
+fn carousel_viewport_idle(latch: Option<u8>, pending_shift: Option<i32>) -> Option<bool> {
+    Some(((latch? & 1) == 0) && pending_shift? == 0)
+}
+
+fn carousel_publication_index(mem: Memory, base: usize, item: usize) -> Option<i32> {
+    // ABI verified 0x142a801e0: RCX=owner widget*, EAX=i32 logical publication index.
+    let idx = unsafe { mem.call_win64(base + FN_PUBLICATION_INDEX_RVA, &[item as u64]) }.ok()? as i32;
+    (idx >= 0).then_some(idx)
+}
+
+fn carousel_child(mem: Memory, list: usize, item: usize) -> bool {
+    diagnostic_ptr(mem, item + 0x70) == Some(list) && quick_select_position(mem, item).is_some()
+}
+
+fn carousel_item(mem: Memory, base: usize, cell: &vehicle_menu::CarouselCell) -> Option<(usize, usize)> {
+    let parent = diagnostic_ptr(mem, cell.node_ptr + 0x70)?;
+    let item = diagnostic_ptr(mem, parent + 0x70)?;
+    let list = diagnostic_ptr(mem, item + 0x70)?;
+    (diagnostic_ptr(mem, list) == Some(base + RVA_FWUI_LIST_VT)
+        && unsafe { mem.read_val::<u32>(list + 0x134) } == Some(0x01d5_b133)
+        && unsafe { mem.read_val::<u32>(item + 0x134) } == Some(cell.widget_hash)
+        && carousel_child(mem, list, item)).then_some((item, list))
+}
+
+fn carousel_view(mem: Memory, base: usize, list: usize) -> Option<usize> {
+    let view = diagnostic_ptr(mem, list + 0x70)?;
+    // ABI verified 0x142a32210 -> 0x1458c8940: list vtable +0xb8 returns the address of the viewport link.
+    let link = unsafe { mem.read_val::<usize>(list + 0x180) }?;
+    (diagnostic_ptr(mem, view) == Some(base + RVA_RADIO_VIEWPORT_VT)
+        && (link == 0 || link == view)).then_some(view)
+}
+
+fn quick_select_ancestors(mem: Memory, start: usize) -> impl Iterator<Item = usize> {
+    std::iter::successors(Some(start), move |&node| {
+        diagnostic_ptr(mem, node + 0x70).filter(|&p| p != node)
+    }).take(8).take_while(move |&node| {
+        (unsafe { mem.read_val::<u32>(node + 0x80) }) == Some(HUD_QUICK_SELECT_HASH)
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+struct VehicleFocus {
+    ancestor: usize,
+    fc: usize,
+    is_primary: bool,
+    bag_owner: Option<usize>,
+    focused_node: Option<usize>,
+}
+
+fn vehicle_controllers(mem: Memory, base: usize, ancestor: usize) -> impl Iterator<Item = VehicleFocus> {
+    let primary = unsafe { mem.read_val::<u32>(base + PRIMARY_FC_TYPE_RVA) }.unwrap_or(0);
+    let secondary = unsafe { mem.read_val::<u32>(base + SECONDARY_FC_TYPE_RVA) }.unwrap_or(0);
+    // Probe separately so a primary controller cannot mask a second match on the same bag.
+    [(primary, 0), (0, secondary)].into_iter().filter_map(move |(p, s)| {
+        let (fc, _, is_primary) = find_fc_on_node(mem, base, ancestor, p, s)?;
+        let bag = diagnostic_ptr(mem, fc + 0x30)?;
+        // ABI verified 0x141a3f080 -> 0x14530dc70: *(bag + 0x10) is immediate owner widget*
+        let bag_owner = diagnostic_ptr(mem, bag + 0x10);
+        let focused_node = if bag_owner == Some(ancestor) {
+            get_focused_node_for_fc(mem, base, fc, is_primary)
+        } else {
+            None
+        };
+        Some(VehicleFocus { ancestor, fc, is_primary, bag_owner, focused_node })
+    })
+}
+
+fn unique_vehicle_focus(
+    candidates: impl Iterator<Item = VehicleFocus>,
+    accepts: impl Fn(usize, usize) -> bool,
+) -> Option<VehicleFocus> {
+    let mut matches = candidates.filter(|c| c.bag_owner == Some(c.ancestor)
+        && c.focused_node.is_some_and(|node| accepts(c.ancestor, node)));
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+fn vehicle_focus(
+    mem: Memory, base: usize, start: usize, accepts: impl Fn(usize, usize) -> bool,
+) -> Option<VehicleFocus> {
+    unique_vehicle_focus(
+        quick_select_ancestors(mem, start).flat_map(|node| vehicle_controllers(mem, base, node)),
+        accepts,
+    )
+}
+
+#[derive(Default, serde::Serialize)]
+pub(super) struct VehicleTrace {
+    pub(super) reason: &'static str,
+    list: Option<usize>,
+    view: Option<usize>,
+    fc: Option<usize>,
+    fc_is_primary: Option<bool>,
+    focused_before: Option<usize>,
+    focused_after: Option<usize>,
+    pub_before: Option<i32>,
+    target_pub: Option<i32>,
+    pub_after: Option<i32>,
+    #[serde(flatten)]
+    viewport: CarouselViewport,
+    navigate_eax: Option<u32>,
+    enqueued_event: Option<ScriptUiEvent>,
+}
+
+impl VehicleTrace {
+    fn outcome(&mut self, result: VehicleDispatch, reason: &'static str) -> VehicleDispatch {
+        self.reason = reason;
+        result
+    }
+
+    fn controller(&mut self, owner: VehicleFocus) {
+        self.fc = Some(owner.fc);
+        self.fc_is_primary = Some(owner.is_primary);
+        self.focused_before = owner.focused_node;
+    }
+
+    fn focus_child(
+        &mut self, mem: Memory, base: usize, owner: VehicleFocus, parent: usize, node: usize,
+    ) -> TabFocusOutcome {
+        use TabFocusOutcome::*;
+        self.controller(owner);
+        if owner.focused_node == Some(node) {
+            self.focused_after = Some(node);
+            return AlreadyFocused;
+        }
+        let Some(res) = resolve_quick_select_child(mem, base, parent, node) else {
+            return UnavailableBeforeMutation;
+        };
+        let rva = if owner.is_primary { FN_SET_FOCUS_PRIMARY_RVA } else { FN_SET_FOCUS_SECONDARY_RVA };
+        // ABI verified 0x14232f300 / 0x142a28820: SetFocus(RCX=fc*, RDX=FocusResult*, R8D=1) -> void.
+        let called = unsafe { mem.call_win64(base + rva, &[owner.fc as u64, &res as *const _ as u64, 1]) };
+        self.focused_after = get_focused_node_for_fc(mem, base, owner.fc, owner.is_primary);
+        if called.is_ok() && self.focused_after == Some(node) {
+            Changed
+        } else {
+            UnavailableBeforeMutation
+        }
+    }
+
+    fn focus_quick_select_tab(&mut self, mem: Memory, base: usize, tab_node: usize) -> TabFocusOutcome {
+        let Some(parent) = diagnostic_ptr(mem, tab_node + 0x70) else {
+            return TabFocusOutcome::UnavailableBeforeMutation;
+        };
+        let Some(owner) = vehicle_focus(mem, base, tab_node, |ancestor, focused| {
+            (unsafe { mem.read_val::<u32>(focused + 0x134) }).is_some_and(|h| vehicle_menu::TAB_NODES.contains(&h))
+                || (ancestor == parent && diagnostic_ptr(mem, focused + 0x70) == Some(parent))
+        }) else { return TabFocusOutcome::UnavailableBeforeMutation };
+        self.focus_child(mem, base, owner, parent, tab_node)
+    }
+
+    fn prepare_step(
+        &mut self, click: &crate::PendingVehicle, target: i32, read_index: impl FnOnce() -> Option<i32>,
+    ) -> Result<i32, VehicleDispatch> {
+        use VehicleDispatch::*;
+        if let Some(walk) = click.walk {
+            if self.list != Some(walk.list_ptr) || self.view != Some(walk.view_ptr)
+                || self.fc != Some(walk.fc_ptr) || self.fc_is_primary != Some(walk.fc_is_primary)
+            {
+                return Err(self.outcome(Rejected, "controller_changed"));
+            }
+            // Wrapped children may have intermediate indices until both viewport flags settle.
+            self.require_idle()?;
+        }
+        self.pub_before = read_index();
+        let Some(before) = self.pub_before else {
+            return Err(self.outcome(Rejected, "missing_focus_index"));
+        };
+        if before == target {
+            return Err(self.outcome(ReachedTarget, "at_target"));
+        }
+        if click.walk.is_none() { self.require_idle()?; }
+        if click.walk.is_some_and(|walk| before != walk.last_pub_idx) {
+            return Err(self.outcome(Rejected, "external_movement"));
+        }
+        if click.steps_remaining == 0 {
+            return Err(self.outcome(Rejected, "step_limit"));
+        }
+        Ok(before)
+    }
+
+    fn require_idle(&mut self) -> Result<(), VehicleDispatch> {
+        match self.viewport.idle() {
+            None => Err(self.outcome(VehicleDispatch::Rejected, "unreadable_viewport")),
+            Some(false) => Err(self.outcome(VehicleDispatch::Busy, "animating")),
+            Some(true) => Ok(()),
+        }
+    }
+
+    fn after_step(
+        &mut self, before: i32, target: i32, list: usize, view: usize, owner: VehicleFocus,
+    ) -> VehicleDispatch {
+        use VehicleDispatch::*;
+        let changed = self.pub_after.filter(|&idx| idx != before);
+        let animating = self.viewport.view_latch.is_some_and(|latch| latch & 1 != 0);
+        let focus_changed = self.focused_after.is_some() && self.focused_after != owner.focused_node;
+        if self.navigate_eax != Some(2) {
+            return self.outcome(Rejected, "navigate_not_handled");
+        }
+        if changed.is_none() && !focus_changed && !animating {
+            return self.outcome(Rejected, "no_movement");
+        }
+        if self.pub_after == Some(target) && self.viewport.idle() == Some(true) {
+            return self.outcome(ReachedTarget, "at_target");
+        }
+        let observed = changed.or(self.viewport.view_anim_new.filter(|&idx| animating && idx >= 0));
+        self.outcome(Stepped {
+            target_pub_idx: target,
+            observed_pub_idx: observed.unwrap_or(before),
+            list_ptr: list,
+            view_ptr: view,
+            fc_ptr: owner.fc,
+            fc_is_primary: owner.is_primary,
+        }, "movement_observed")
+    }
+
+    fn publish(
+        &mut self, focus: TabFocusOutcome, event: ScriptUiEvent, enqueue: impl FnOnce(ScriptUiEvent) -> bool,
+    ) -> VehicleDispatch {
+        // ABI verified 0x141f6bd30 -> 0x14233a700: changed focus already publishes the selection.
+        if focus == TabFocusOutcome::Changed {
+            self.outcome(VehicleDispatch::Submitted, "published_by_focus")
+        } else if enqueue(event) {
+            self.enqueued_event = Some(event);
+            self.outcome(VehicleDispatch::Submitted, "enqueued")
+        } else {
+            self.outcome(VehicleDispatch::Busy, "queue_unavailable")
+        }
+    }
+}
+
 // ABI verified 0x4036c87: occupied slots store key & 0x7f, empty control is 0x80.
 fn is_bucket_slot_occupied(ctrl: u8) -> bool {
     ctrl & 0x80 == 0
@@ -10191,127 +10474,166 @@ impl HookBridge {
         })
     }
 
-fn carousel_click_delta(
-    cells: &[vehicle_menu::CarouselCell],
-    target_id: usize,
-    center_id: Option<usize>,
-) -> Option<i32> {
-    let center_id = center_id?;
-    let mut visible: Vec<(usize, f32)> = cells
-        .iter()
-        .filter(|c| c.intersects_viewport)
-        .map(|c| (c.id, c.effective_rect.x + c.effective_rect.w * 0.5))
-        .collect();
-    visible.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let center_pos = visible.iter().position(|&(id, _)| id == center_id)?;
-    let target_pos = visible.iter().position(|&(id, _)| id == target_id)?;
-    Some(target_pos as i32 - center_pos as i32)
-}
-
-fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option<usize> {
-    if base == 0 {
-        return None;
+    pub(super) fn carousel_click_delta(
+        cells: &[vehicle_menu::CarouselCell],
+        target_id: usize,
+        center_id: Option<usize>,
+    ) -> Option<i32> {
+        let center_id = center_id?;
+        let mut visible: Vec<(usize, f32)> = cells
+            .iter()
+            .filter(|c| c.intersects_viewport)
+            .map(|c| (c.id, c.effective_rect.x + c.effective_rect.w * 0.5))
+            .collect();
+        visible.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let center_pos = visible.iter().position(|&(id, _)| id == center_id)?;
+        let target_pos = visible.iter().position(|&(id, _)| id == target_id)?;
+        Some(target_pos as i32 - center_pos as i32)
     }
-    with_fwui_manager(mem, base, |mgr| {
-        let count = unsafe { mem.read_val::<u32>(mgr + FWUI_MGR_SCENE_COUNT_OFF) }?.min(32) as usize;
-        let scenes = diagnostic_ptr(mem, mgr + FWUI_MGR_SCENES_ARR_OFF)?;
-        for i in 0..count {
-            let Some(scene) = diagnostic_ptr(mem, scenes + i * 8) else { continue };
-            let Some(nodes) = diagnostic_ptr(mem, scene + FWUI_SCENE_NODES_ARR_OFF) else { continue };
-            let Some(root) = diagnostic_ptr(mem, nodes) else { continue };
-            if unsafe { mem.read_val::<u32>(root + 0x80) } != Some(HUD_QUICK_SELECT_HASH) {
-                continue;
-            }
-            let len = unsafe { mem.read_val::<u32>(scene + FWUI_SCENE_NODE_COUNT_OFF) }? as usize;
-            if !(1..=4096).contains(&len) {
-                return None;
-            }
-            for idx in 0..len {
-                let Some(node) = diagnostic_ptr(mem, nodes + idx * 8) else { continue };
-                if unsafe { mem.read_val::<u32>(node + 0x80) } == Some(HUD_QUICK_SELECT_HASH)
-                    && unsafe { mem.read_val::<u32>(node + 0x134) } == Some(tab_hash)
-                    && visible_in_scene(mem, node, scene, root)
-                {
-                    return Some(node);
+
+    fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option<usize> {
+        Self::quick_select_nodes(mem, base, [tab_hash])[0]
+    }
+
+    // Collect diagnostic roots together under one manager lock. Controller reads and
+    // mutations happen only after the lock is released.
+    fn quick_select_nodes<const N: usize>(mem: Memory, base: usize, hashes: [u32; N]) -> [Option<usize>; N] {
+        with_fwui_manager(mem, base, |mgr| {
+            let count = unsafe { mem.read_val::<u32>(mgr + FWUI_MGR_SCENE_COUNT_OFF) }?.min(32) as usize;
+            let scenes = diagnostic_ptr(mem, mgr + FWUI_MGR_SCENES_ARR_OFF)?;
+            let mut found = [None; N];
+            for i in 0..count {
+                let Some(scene) = diagnostic_ptr(mem, scenes + i * 8) else { continue };
+                let Some(nodes) = diagnostic_ptr(mem, scene + FWUI_SCENE_NODES_ARR_OFF) else { continue };
+                let Some(root) = diagnostic_ptr(mem, nodes) else { continue };
+                if unsafe { mem.read_val::<u32>(root + 0x80) } != Some(HUD_QUICK_SELECT_HASH) {
+                    continue;
                 }
+                let len = unsafe { mem.read_val::<u32>(scene + FWUI_SCENE_NODE_COUNT_OFF) }? as usize;
+                if !(1..=4096).contains(&len) {
+                    return None;
+                }
+                for idx in 0..len {
+                    let Some(node) = diagnostic_ptr(mem, nodes + idx * 8) else { continue };
+                    if unsafe { mem.read_val::<u32>(node + 0x80) } == Some(HUD_QUICK_SELECT_HASH)
+                        && let Some(hash) = unsafe { mem.read_val::<u32>(node + 0x134) }
+                        && let Some(slot) = hashes.iter().position(|&id| id == hash)
+                        && found[slot].is_none() && visible_in_scene(mem, node, scene, root)
+                    {
+                        found[slot] = Some(node);
+                        if found.iter().all(Option::is_some) { return Some(found); }
+                    }
+                }
+                if found.iter().any(Option::is_some) { break; }
             }
-        }
-        None
-    })
-}
-
-    fn prepare_carousel_click(
-        delta: i32,
-        animating: Option<u8>,
-        focus: impl FnOnce() -> bool,
-        shift: impl FnOnce() -> bool,
-    ) -> bool {
-        if delta == 0 {
-            return focus();
-        }
-        if animating != Some(0) {
-            return false;
-        }
-        // Off-center cells move through the list even if focus is still on the old center.
-        focus();
-        shift()
+            Some(found)
+        }).unwrap_or([None; N])
     }
 
-    pub fn vehicle_event(&self, mem: Memory, menu: &VehicleMenuSnapshot, action: vehicle_menu::MenuAction) -> bool {
-        use vehicle_menu::MenuAction::*;
-        if !menu.allows(action) || self.read_quick_select_header(mem) != Some(vehicle_menu::MAIN_PAGE) {
-            return false;
-        }
+    pub(super) fn vehicle_event(
+        &self, mem: Memory, menu: &VehicleMenuSnapshot, click: &crate::PendingVehicle, trace: &mut VehicleTrace,
+    ) -> VehicleDispatch {
+        use vehicle_menu::{MenuAction::*, VehicleMenuTab::*};
+        use VehicleDispatch::*;
         let base = GAME_BASE.load(Ordering::Acquire);
-        let event = match action {
+        if base == 0 || self.quick_select_owner() != QuickSelectOwner::Vehicle
+            || self.read_quick_select_header(mem) != Some(vehicle_menu::MAIN_PAGE)
+        {
+            return trace.outcome(Rejected, "inactive_page");
+        }
+        let enqueue = |event| enqueue_ui_event(mem, QUICK_SELECT_CHANNEL, event);
+        match click.action {
             Tab(i) => {
-                if let Some(&tab_hash) = vehicle_menu::TAB_NODES.get(i as usize)
-                    && let Some(tab_node) = Self::find_quick_select_tab_node(mem, base, tab_hash)
-                    && !self.focus_quick_select_slot(mem, tab_node)
-                {
-                    return false;
+                let target = [Vehicle, Radio, OnDemand][i as usize];
+                if menu.tab == target {
+                    return trace.outcome(Submitted, "active_tab");
                 }
-                ScriptUiEvent::tab(i)
+                let focus = Self::find_quick_select_tab_node(mem, base, vehicle_menu::TAB_NODES[i as usize])
+                    .map(|node| trace.focus_quick_select_tab(mem, base, node))
+                    .unwrap_or(TabFocusOutcome::UnavailableBeforeMutation);
+                trace.publish(focus, ScriptUiEvent::tab(i), enqueue)
             }
-            Primary => ScriptUiEvent::PRIMARY,
+            Primary => trace.publish(TabFocusOutcome::UnavailableBeforeMutation, ScriptUiEvent::PRIMARY, enqueue),
             Select(id, _) => {
-                let Some(delta) = Self::carousel_click_delta(&menu.cells, id, menu.centered_cell) else {
-                    return false;
+                // A wrapped child can have a new handle or texture on every step. Reacquire the
+                // list from the live snapshot before touching any saved controller address.
+                let selection = if click.walk.is_some() {
+                    menu.cells.iter().find_map(|cell| carousel_item(mem, base, cell))
+                } else {
+                    carousel_item(mem, base, &menu.cells[id - 1])
                 };
-                let cell = &menu.cells[id - 1];
-                // Resolve the live list item, never use scene enumeration as a data index.
-                let Some(parent) = diagnostic_ptr(mem, cell.node_ptr + 0x70) else { return false };
-                let Some(item) = diagnostic_ptr(mem, parent + 0x70) else { return false };
-                let Some(list) = diagnostic_ptr(mem, item + 0x70) else { return false };
-                if base == 0 || diagnostic_ptr(mem, list) != Some(base + RVA_FWUI_LIST_VT)
-                    || unsafe { mem.read_val::<u32>(item + 0x134) } != Some(cell.widget_hash)
-                {
-                    return false;
+                let Some((item, list)) = selection else { return trace.outcome(Rejected, "invalid_item") };
+                trace.list = Some(list);
+                let Some(view) = carousel_view(mem, base, list) else { return trace.outcome(Rejected, "invalid_view") };
+                trace.view = Some(view);
+                trace.viewport = CarouselViewport::read(mem, view);
+                let owner = vehicle_focus(mem, base, list, |_, node| carousel_child(mem, list, node));
+                let target = click.walk.map(|w| w.target_pub_idx)
+                    .or_else(|| carousel_publication_index(mem, base, item));
+                trace.target_pub = target;
+                let Some(target) = target else { return trace.outcome(Rejected, "missing_target_index") };
+                if click.direction == 0 {
+                    let focus = if let Some(owner) = owner {
+                        trace.pub_before = owner.focused_node.and_then(|n| carousel_publication_index(mem, base, n));
+                        let focus = trace.focus_child(mem, base, owner, list, item);
+                        trace.pub_after = trace.focused_after.filter(|&n| carousel_child(mem, list, n))
+                            .and_then(|n| carousel_publication_index(mem, base, n));
+                        focus
+                    } else {
+                        TabFocusOutcome::UnavailableBeforeMutation
+                    };
+                    return trace.publish(focus, ScriptUiEvent::carousel(target as u32), enqueue);
                 }
-                let view = diagnostic_ptr(mem, list + 0x70)
-                    .filter(|&v| diagnostic_ptr(mem, v) == Some(base + RVA_RADIO_VIEWPORT_VT));
-                let data_idx = resolve_quick_select_child(mem, base, list, item)
-                    .map(|res| res.data_idx as u32)
-                    .or_else(|| read_typed_data_index(mem, base, item).filter(|&i| i >= 0).map(|i| i as u32))
-                    .or_else(|| quick_select_position(mem, item).map(|i| i as u32));
-                let Some(idx) = data_idx else { return false };
-                // ABI verified 0x142a3b6bf: viewport animating flag at +0x4e8 (0 = idle).
-                let animating = view.and_then(|view| unsafe { mem.read_val::<u8>(view + 0x4e8) });
-                if !Self::prepare_carousel_click(delta, animating, || self.focus_quick_select_slot(mem, item), || {
-                    // ABI verified 0x142a31e30: (RCX=fwuiList*, EDX=signed_delta) -> void.
-                    unsafe {
-                        mem.call_win64(
-                            base + FN_FWUI_LIST_SHIFT_CAROUSEL_RVA,
-                            &[list as u64, (delta as u32) as u64],
-                        )
-                    }.is_ok()
+                let Some(owner) = owner else { return trace.outcome(Rejected, "no_unique_carousel_controller") };
+                trace.controller(owner);
+                let before = match trace.prepare_step(click, target, || {
+                    owner.focused_node.and_then(|n| carousel_publication_index(mem, base, n))
                 }) {
-                    return false;
-                }
-                ScriptUiEvent::carousel(idx)
+                    Ok(before) => before,
+                    Err(outcome) => return outcome,
+                };
+                let navigate = if owner.is_primary { FN_NAVIGATE_FOCUS_PRIMARY_RVA } else { FN_NAVIGATE_FOCUS_SECONDARY_RVA };
+                // ABI verified 0x14232ffc0 / 0x142a29b60: Navigate(RCX=fc*, EDX=i32 dx, R8D=0) -> EAX=u32.
+                trace.navigate_eax = unsafe {
+                    mem.call_win64(base + navigate, &[owner.fc as u64, click.direction as u32 as u64, 0])
+                }.ok().map(|eax| eax as u32);
+                trace.focused_after = get_focused_node_for_fc(mem, base, owner.fc, owner.is_primary);
+                trace.pub_after = trace.focused_after.filter(|&n| carousel_child(mem, list, n))
+                    .and_then(|n| carousel_publication_index(mem, base, n));
+                trace.viewport = CarouselViewport::read(mem, view);
+                trace.after_step(before, target, list, view, owner)
             }
+        }
+    }
+
+    pub(super) fn vehicle_menu_diag(&self, mem: Memory) -> serde_json::Value {
+        use serde_json::json;
+        let base = GAME_BASE.load(Ordering::Acquire);
+        let page = self.read_quick_select_header(mem);
+        let [vehicle, radio, demand] = vehicle_menu::TAB_NODES;
+        let [list, a, b, c] = Self::quick_select_nodes(mem, base, [0x01d5_b133, vehicle, radio, demand]);
+        let chain = |start: Option<usize>| {
+            start.into_iter().flat_map(|node| quick_select_ancestors(mem, node)).map(|node| {
+                json!({
+                    "node": node,
+                    "hash": unsafe { mem.read_val::<u32>(node + 0x134) },
+                    "vt_rva": diagnostic_ptr(mem, node).and_then(rva_if_image),
+                    "component_vts": pause_component_rvas(mem, node),
+                    "controllers": vehicle_controllers(mem, base, node).collect::<Vec<_>>(),
+                })
+            }).collect::<Vec<_>>()
         };
-        enqueue_ui_event(mem, QUICK_SELECT_CHANNEL, event)
+        let list = list.filter(|&n| diagnostic_ptr(mem, n) == Some(base + RVA_FWUI_LIST_VT));
+        let view = list.and_then(|list| diagnostic_ptr(mem, list + 0x70))
+            .filter(|&v| diagnostic_ptr(mem, v) == Some(base + RVA_RADIO_VIEWPORT_VT));
+        let tabs: Vec<_> = [a, b, c].into_iter().zip(vehicle_menu::TAB_NODES)
+            .map(|(node, hash)| json!({"hash": hash, "ancestors": chain(node)})).collect();
+        json!({
+            "page": page,
+            "carousel": chain(list),
+            "tabs": tabs,
+            "viewport": view.map(|v| CarouselViewport::read(mem, v)),
+        })
     }
 
     /// Build and validate off-lock, then publish the owner, valid nodes and parents together.
@@ -14566,19 +14888,233 @@ mod tests {
         assert_eq!(known_core_pause_label(0), None);
     }
 
-    #[test]
-    fn carousel_rejects_busy_missing_and_failed_shifts_before_dispatch() {
-        for flag in [None, Some(1), Some(255)] {
-            assert!(!HookBridge::prepare_carousel_click(
-                1, flag, || panic!("busy focus"), || panic!("busy shift"),
-            ));
+    fn carousel_controller(ancestor: usize, focused_node: usize) -> VehicleFocus {
+        VehicleFocus {
+            ancestor, fc: ancestor + 100, is_primary: true,
+            bag_owner: Some(ancestor), focused_node: Some(focused_node),
         }
-        assert!(!HookBridge::prepare_carousel_click(-1, Some(0), || true, || false));
-        assert!(HookBridge::prepare_carousel_click(-1, Some(0), || false, || true));
-        for focused in [false, true] {
-            assert_eq!(HookBridge::prepare_carousel_click(
-                0, None, || focused, || panic!("centered shift"),
-            ), focused);
+    }
+
+    #[test]
+    fn stock_carousel_resolves_only_one_owning_ancestor() {
+        let list = 10;
+        let view = 20;
+        let root = 30;
+        let item = 40;
+        let tab = 50;
+        let resolve = |components: &[(usize, u32, usize)]| {
+            let candidates = components.iter().filter_map(|&(node, vt, focused)| {
+                let is_primary = match vt {
+                    0x61b9f10 => true,
+                    0x6314eb0 => false,
+                    _ => return None,
+                };
+                Some(VehicleFocus { is_primary, ..carousel_controller(node, focused) })
+            });
+            unique_vehicle_focus(candidates, |_, focused| focused == item)
+        };
+        let mut inventory = vec![(list, 0x61a9ef0, 0), (list, 0x6316fb0, 0), (root, 0x61b9f10, tab)];
+        assert_eq!(resolve(&inventory), None);
+        inventory.push((view, 0x61b9f10, item));
+        assert_eq!(resolve(&inventory), Some(carousel_controller(view, item)));
+        inventory.push((root, 0x6314eb0, item));
+        assert_eq!(resolve(&inventory), None);
+        inventory.remove(3);
+        assert_eq!(resolve(&inventory), Some(VehicleFocus {
+            is_primary: false, ..carousel_controller(root, item)
+        }));
+        let wrong = VehicleFocus { bag_owner: Some(list), ..carousel_controller(view, item) };
+        assert_eq!(unique_vehicle_focus([wrong].into_iter(), |_, _| true), None);
+    }
+
+    #[test]
+    fn tab_and_center_publish_exactly_once() {
+        use TabFocusOutcome::*;
+        for event in [ScriptUiEvent::tab(0), ScriptUiEvent::tab(1), ScriptUiEvent::tab(2), ScriptUiEvent::carousel(17)] {
+            for focus in [AlreadyFocused, UnavailableBeforeMutation, Changed] {
+                let mut trace = VehicleTrace::default();
+                let mut events = Vec::new();
+                assert_eq!(trace.publish(focus, event, |e| { events.push(e); true }), VehicleDispatch::Submitted);
+                if focus == Changed {
+                    assert!(events.is_empty());
+                    assert!(trace.enqueued_event.is_none());
+                } else {
+                    assert_eq!(events, [event]);
+                    assert_eq!(trace.enqueued_event, Some(event));
+                }
+            }
+        }
+        let mut trace = VehicleTrace::default();
+        assert_eq!(trace.publish(UnavailableBeforeMutation, ScriptUiEvent::PRIMARY, |_| false), VehicleDispatch::Busy);
+        assert_eq!(trace.enqueued_event, None);
+    }
+
+    #[test]
+    fn carousel_requires_idle_latch_and_zero_shift() {
+        for (latch, shift, idle) in [
+            (Some(0), Some(0), Some(true)), (Some(2), Some(0), Some(true)),
+            (Some(255), Some(0), Some(false)), (Some(0), Some(-1), Some(false)),
+            (Some(2), Some(1), Some(false)), (None, Some(0), None), (Some(0), None, None),
+        ] {
+            assert_eq!(carousel_viewport_idle(latch, shift), idle);
+        }
+    }
+
+    #[test]
+    fn navigate_requires_handled_and_real_movement() {
+        use VehicleDispatch::*;
+        let owner = carousel_controller(20, 40);
+        let mut trace = VehicleTrace {
+            focused_after: Some(40), pub_after: Some(7),
+            viewport: CarouselViewport {
+                view_latch: Some(0), view_shift: Some(0), ..Default::default()
+            },
+            ..Default::default()
+        };
+        for eax in [None, Some(0), Some(1), Some(2)] {
+            trace.navigate_eax = eax;
+            assert_eq!(trace.after_step(7, 8, 10, 20, owner), Rejected);
+        }
+        trace.pub_after = Some(8);
+        trace.navigate_eax = Some(1);
+        assert_eq!(trace.after_step(7, 8, 10, 20, owner), Rejected);
+        trace.navigate_eax = Some(2);
+        assert_eq!(trace.after_step(7, 8, 10, 20, owner), ReachedTarget);
+        trace.pub_after = None;
+        trace.focused_after = None;
+        assert_eq!(trace.after_step(7, 8, 10, 20, owner), Rejected);
+        trace.viewport.view_latch = Some(1);
+        trace.viewport.view_anim_new = Some(8);
+        assert!(matches!(trace.after_step(7, 8, 10, 20, owner), Stepped { observed_pub_idx: 8, .. }));
+        trace.pub_after = Some(0);
+        assert!(matches!(trace.after_step(7, 8, 10, 20, owner), Stepped { observed_pub_idx: 0, .. }));
+    }
+
+    #[test]
+    fn wheel_dispatches_one_horizontal_step_and_never_retries_unconfirmed_movement() {
+        let menu = vehicle_menu::tests::snapshot(vehicle_menu::VehicleMenuTab::Radio);
+        let radio = crate::state::RadioSnapshot::default();
+        let mut input = crate::VehicleInput::default();
+        for wheel in [-1, 1] {
+            let pointer = crate::input::PointerFrame { x: 640., y: 50., wheel, ..Default::default() };
+            let action = menu.pointer_action(pointer, 1280., 720., true).unwrap();
+            for eax in [0, 1, 2] {
+                input.capture(&menu, action, "wheel");
+                let result = input.dispatch_vehicle_action(&menu, &radio, |click, trace| {
+                    assert_eq!((click.direction, click.steps_remaining), (-wheel as i8, 1));
+                    trace.viewport.view_latch = Some(0);
+                    trace.viewport.view_shift = Some(0);
+                    let target = 7 - wheel;
+                    assert_eq!(trace.prepare_step(click, target, || Some(7)), Ok(7));
+                    trace.navigate_eax = Some(eax);
+                    trace.pub_after = Some(7);
+                    trace.focused_after = Some(40);
+                    trace.after_step(7, target, 10, 20, carousel_controller(20, 40))
+                });
+                assert!(result.is_none());
+                assert!(input.pending.is_none());
+                assert_eq!(input.trace.back().unwrap()["outcome"], "Rejected");
+            }
+        }
+    }
+
+    #[test]
+    fn carousel_walk_tracks_logical_target_across_rotation_and_aborts_on_drift() {
+        use VehicleDispatch::*;
+        use vehicle_menu::{MenuAction::Select, VehicleMenuTab::Radio};
+        let radio = crate::state::RadioSnapshot::default();
+        for direction in [-1, 1] {
+            let mut menu = vehicle_menu::tests::snapshot(Radio);
+            let id = menu.cells.iter().find(|c| {
+                HookBridge::carousel_click_delta(&menu.cells, c.id, menu.centered_cell) == Some(direction * 2)
+            }).unwrap().id;
+            let mut input = crate::VehicleInput::default();
+            input.capture(&menu, Select(id, None), "click");
+            let (before, intermediate, target) = if direction == 1 { (9, 0, 1) } else { (0, 9, 8) };
+            let owner = carousel_controller(20, 40);
+            input.dispatch_vehicle_action(&menu, &radio, |click, trace| {
+                assert_eq!(click.direction, direction as i8);
+                assert_eq!(click.steps_remaining, 2);
+                trace.viewport.view_latch = Some(1);
+                trace.viewport.view_anim_new = Some(intermediate);
+                trace.navigate_eax = Some(2);
+                trace.after_step(before, target, 10, 20, owner)
+            });
+            let started = input.pending.unwrap();
+            let live = || {
+                let mut trace = VehicleTrace { list: Some(10), view: Some(20), ..Default::default() };
+                trace.controller(owner);
+                trace.viewport.view_latch = Some(0);
+                trace.viewport.view_shift = Some(0);
+                trace
+            };
+            assert_eq!(started.steps_remaining, 1);
+            let walk = started.walk.unwrap();
+            assert_eq!((walk.target_pub_idx, walk.last_pub_idx), (target, intermediate));
+            menu.cells[id - 1].texture_key ^= 1;
+            menu.cells[id - 1].node_ptr += 32;
+            menu.cells[id - 1].intersects_viewport = false;
+            menu.generation += 1;
+            input.dispatch_vehicle_action(&menu, &radio, |click, trace| {
+                *trace = live();
+                trace.viewport.view_latch = Some(1);
+                trace.prepare_step(click, target, || panic!("moving index")).unwrap_err()
+            });
+            assert_eq!(input.pending.unwrap().steps_remaining, 1);
+            assert_eq!(input.pending.unwrap().busy_ticks_left, crate::CAROUSEL_STEP_BUSY_TICKS - 1);
+            for (at, expected) in [(3, Rejected), (target, ReachedTarget)] {
+                input.pending = Some(started);
+                input.dispatch_vehicle_action(&menu, &radio, |click, trace| {
+                    *trace = live();
+                    let outcome = trace.prepare_step(click, target, || Some(at)).unwrap_err();
+                    assert_eq!(outcome, expected);
+                    outcome
+                });
+                assert!(input.pending.is_none());
+            }
+            input.pending = Some(started);
+            input.dispatch_vehicle_action(&menu, &radio, |click, trace| {
+                assert_eq!(click.walk, Some(walk));
+                assert_eq!(click.direction, direction as i8);
+                *trace = live();
+                assert_eq!(trace.prepare_step(click, target, || Some(intermediate)), Ok(intermediate));
+                trace.viewport.view_latch = Some(1);
+                trace.pub_after = Some(target);
+                trace.navigate_eax = Some(2);
+                trace.after_step(intermediate, target, 10, 20, owner)
+            });
+            let final_step = input.pending.unwrap();
+            assert_eq!(final_step.steps_remaining, 0);
+            assert_eq!(final_step.busy_ticks_left, crate::CAROUSEL_STEP_BUSY_TICKS);
+            input.dispatch_vehicle_action(&menu, &radio, |click, trace| {
+                *trace = live();
+                trace.prepare_step(click, target, || Some(target)).unwrap_err()
+            });
+            assert!(input.pending.is_none());
+            assert_eq!(input.trace.back().unwrap()["outcome"], "ReachedTarget");
+            let exhausted = crate::PendingVehicle { steps_remaining: 0, ..started };
+            assert_eq!(live().prepare_step(&exhausted, target, || Some(intermediate)), Err(Rejected));
+            for ptr in ["list", "view", "fc", "type"] {
+                let mut stale = live();
+                match ptr {
+                    "list" => stale.list = Some(11),
+                    "view" => stale.view = Some(21),
+                    "fc" => stale.fc = Some(77),
+                    _ => stale.fc_is_primary = Some(false),
+                }
+                assert_eq!(stale.prepare_step(&started, target, || panic!("stale pointer")), Err(Rejected));
+            }
+            for change in ["page", "tab", "release"] {
+                let mut changed = menu.clone();
+                input.pending = Some(started);
+                match change {
+                    "page" => changed.page_hash = vehicle_menu::EPISODES_PAGE,
+                    "tab" => changed.tab = vehicle_menu::VehicleMenuTab::Vehicle,
+                    _ => input.cancel("x_released"),
+                }
+                input.dispatch_vehicle_action(&changed, &radio, |_, _| panic!("canceled walk"));
+                assert!(input.pending.is_none());
+            }
         }
     }
 
