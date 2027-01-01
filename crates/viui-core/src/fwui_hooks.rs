@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use crate::host::title::{HOOK_OK, Memory, Regs};
+use crate::host::title::{HOOK_OK, Memory, NativeBackend, Regs};
 use crate::host::{Host, LogLevel};
 
 use crate::layout::{HudElementLayout, HudLayout, SfViewport, transform_sf_viewport};
@@ -6100,6 +6100,14 @@ struct PhotoBindings {
     accept: Option<(u32, usize)>,
 }
 
+impl PhotoBindings {
+    fn uses_amount_action(&self) -> bool {
+        // ABI verified 0x142332b30: only the stateless stepper emits signed delta events.
+        // A plain meter supplies display data and proves no amount action.
+        self.meter.is_some() && matches!(self.mutator, Some((_, _, MutatorKind::Stateless)))
+    }
+}
+
 fn photo_bindings(mem: Memory, row: usize) -> PhotoBindings {
     let mut b = PhotoBindings::default();
     let mut accept_count = 0;
@@ -8418,11 +8426,13 @@ impl HookBridge {
     pub fn photo_row_uses_amount_action(&self, mem: Memory, row_index: u32) -> bool {
         with_photo_nodes(mem, |_, n| {
             let b = photo_bindings(mem, photo_row_node(mem, n.grid, row_index)?);
-            // ABI verified 0x142332b30: only the stateless stepper emits signed delta events.
-            // A plain meter supplies display data and proves no amount action.
-            Some(b.meter.is_some() && matches!(b.mutator, Some((_, _, MutatorKind::Stateless))))
+            Some(b.uses_amount_action())
         })
         .unwrap_or(false)
+    }
+
+    pub fn photo_drive_amount(&self, mem: Memory, natives: &dyn NativeBackend, dir: i8) -> bool {
+        crate::photo_slider::submit_amount(natives, dir, |action| Self::is_action_enabled(mem, action))
     }
 
     pub fn photo_step_row(&self, mem: Memory, row_index: u32, delta: i32) -> bool {
@@ -8432,6 +8442,10 @@ impl HookBridge {
         let Some(b) = self.focused_photo_bindings(mem, row_index) else {
             return false;
         };
+        // Focusing can replace a discrete row with a continuous binding.
+        if b.uses_amount_action() {
+            return false;
+        }
         if let Some(m) = b.mutator {
             return invoke_photo_mutator(mem, m, delta);
         }
@@ -8457,6 +8471,9 @@ impl HookBridge {
         let Some(b) = self.focused_photo_bindings(mem, index) else { return false };
         if let Some(flow) = b.accept {
             return invoke_photo_flow(mem, flow);
+        }
+        if b.uses_amount_action() {
+            return false;
         }
         b.mutator.is_some_and(|m| invoke_photo_mutator(mem, m, 1))
     }
@@ -14371,6 +14388,32 @@ mod tests {
         assert_eq!(unique_photo_row(0x10000, 0x50000, &rows, parent), None);
         assert_eq!(unique_photo_row(0x10000, 0x60000, &rows, parent), None);
         assert_eq!(unique_photo_row(0x10000, 0x40000, &[rows[1], rows[1]], parent), None);
+    }
+
+    #[test]
+    fn photo_amount_routing_requires_a_stateless_stepper_with_a_meter() {
+        let vt = VT_STEPPER_STATELESS_RVA;
+        let mut bindings = PhotoBindings {
+            mutator: Some((0, vt, classify_mutator_vt(vt).unwrap())),
+            ..Default::default()
+        };
+        for (label, meter) in [
+            ("Speed", Some([10., 100., 100.])),
+            ("Roll", Some([0., 100., 50.])),
+            ("Field of View", Some([0., 100., 50.])),
+            ("Aperture", Some([0., 100., 50.])),
+            ("Focus Distance", Some([0., 100., 50.])),
+            ("Grid", None),
+            ("Aspect Ratio", None),
+        ] {
+            bindings.meter = meter;
+            assert_eq!(bindings.uses_amount_action(), meter.is_some(), "{label}");
+        }
+        bindings.meter = Some([0., 100., 50.]);
+        bindings.mutator = None;
+        assert!(!bindings.uses_amount_action());
+        bindings.mutator = Some((0, VT_MUTATOR_I32_RVA, MutatorKind::I32));
+        assert!(!bindings.uses_amount_action());
     }
 
     #[test]

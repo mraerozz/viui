@@ -1,5 +1,6 @@
 //! Physical and diagnostic keypad edges feed one bounded queue. Only the script
 //! tick resolves title objects, changes the selection and raises an action.
+use crate::H_SET_CONTROL_VALUE_NEXT_FRAME;
 use crate::keypad_trace::{self, KeypadSnapshot, MINIGAME_ACTION};
 use crate::host::{
     Host,
@@ -13,8 +14,6 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
 };
 
-// ABI verified 0x04BD5E70: group i32, action hash u32, f32 bits in three u64 cells -> BOOL.
-const H_SET_CONTROL_VALUE_NEXT_FRAME: u64 = 0x045C_4FA1_175D_A798;
 const CAPACITY: usize = 32;
 const TIMEOUT: u8 = 15;
 const BUTTON_BACKSPACE: u32 = 9;

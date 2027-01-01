@@ -1,6 +1,6 @@
 # VIUI — Open Bugs & Roadmap
 
-Last updated: 2026-12-31 (v0.4.0-dev)
+Last updated: 2027-01-01 (v0.4.0-dev)
 
 See [VISION.md](./VISION.md) for the project's core engineering standard and screenshot-verified Definition of Done.
 This tracker is a binary-gated ledger: an item is marked `[x]` **only** after live behavioral and visual verification succeeds with zero failures and zero required skips.
@@ -26,24 +26,23 @@ This tracker is a binary-gated ledger: an item is marked `[x]` **only** after li
 
 ## 2. Track A: PengVIn `v0.4.0` Release Gate (Priority #1 — Ship & Push First)
 
-- [ ] **Live DP-2 (`1280×720`) verification of `ca5c077` (currently deployed, unverified):**
-  1. **X-menu radio click selector:** Clicking non-centered stations and the Radio tab moves both native station audio/state and the visible carousel selector box (`fwuiList::ShiftCarousel`).
-  2. **Save Game `Esc` exit:** Pause -> Save Game -> `Esc` returns cleanly with zero vanilla UI flash and zero multi-second stall/timeout.
-  3. **Redesigned Money HUD widget:** Capture at `MediaResolution: "medium"` for visual sign-off (layout, hierarchy, contrast).
-  4. **Direct keyboard keypad input (`keypad_input.rs`):** Verify `0`–`9`, Numpad `0`–`9`, `Backspace` delete, `C` clear-all (button `11`), native `Enter`/`Esc`, zero mouse/camera lock after exit, and unobtrusive borderless controls legend visual sign-off.
-- [ ] **Diagnose & close Wave 3 PengVIn failures (`wave3_results.json`: `pass=1, fail=3, skip=2`):**
-  - `editorial` pause timing (`TimeoutError: Pause timing`)
-  - `pengvin` options list scroll (`AssertionError: no visible scroll`)
-  - `photo` row adjustment readback (`TimeoutError: photo adjustment`)
-  - `load_cancel` restoration (`TimeoutError: Load restored`)
-  - `Items` wheel focus (`TimeoutError: Items focus`)
-  - Separate test-harness bugs from any `359d729` (`viui-core` extraction) regression and fix real bugs first.
-- [ ] **Live DP-2 (`1280×720`) verification of `v0.4.0` features (currently static/unit-tested only):**
-  - **Radio Library & Custom Playlists** (`radio_library.toml`, `PlaylistController`, F10 favorites/playlists tabs, in-car Radio tab toggle, `favorite_radio_song` action, replay/retuning guard via `IS_RADIO_RETUNING`).
-  - **`viui-sdk` state/panel/focus interop** (`STATE_SCHEMA_VERSION = 1`, `viui:state_query`/`state_reply`/`state_changed`/`unregister_panel`, `viui:focus_changed`, 32 KiB event-bus caps).
-  - **In-vehicle Quick Select & Radio/HUD controls** (in-vehicle Quick Select, boost, sub-item cycling, headlights, F10 handoff, Q/E tuning, R deck cycling, circular logo refresh, spectrum movement).
-  - **Standalone addon parity** (`ink-blade`, `survival-cross`) over refactored `viui-core` (`359d729`) with zero errors and clean pack switching.
-- [ ] **Fix `/tmp/viui_*` unit-test leaks:** Ensure `viui-core` tests clean up all temp files/dirs via RAII (`Drop`) on every `cargo test` run.
+- [ ] **Live DP-2 (`1280×720`) verification of `ca5c077` + `02418a6` (partial pass; vehicle/keypad fixtures pending):**
+  - [x] **Save Game `Esc` exit:** Live-verified (`1.35 s` chained shortcut + `1.35 s` explicit two-stage, zero blank frame and zero vanilla UI flash after `STREAM_RELEASE` `-> u8` ABI fix in `02418a6`).
+  - [x] **Redesigned Money HUD widget:** Live-verified at `MediaResolution: "medium"` (clean hierarchy, contrast, and non-overlap after width reservation fix in `02418a6`).
+  - [ ] **X-menu radio click selector:** Hardened in `02418a6` (unresolved-center guard, bounded retry, `CarouselIdentity` check); live in-vehicle verification pending vehicle fixture.
+  - [ ] **Direct keyboard keypad input (`keypad_input.rs`):** Hardened in `02418a6` (receiver correlation, `InputError` provenance); live verification pending keypad fixture.
+- [x] **Diagnose & close Wave 3 PengVIn failures (live-verified on DP-2 `1280×720`, `0` log errors, `exit_code = 0`):**
+  - `editorial` pause timing (`first_draw_to_render_ms = 20 ms`).
+  - `pengvin` options list scroll (`scroll_units: 0 -> 50`, `changed_pixels = 8626`, `0.16 s` `Esc` exit).
+  - `photo` continuous slider actuation (`Speed` `100% -> 99%`, `Roll` `0° -> 2°` via verified `H_SET_CONTROL_VALUE_NEXT_FRAME`).
+  - `load_cancel` restoration (`1.32 s`, 1 host `DELETE SAVE` modal, `ui_back` dismiss, 15 slots intact, `pending_canvases = 0`).
+  - `Items` wheel focus & accept (`focus_transfer` + `accept_selected` equipped item; physical wheel cycling requires real mouse wheel outside console injection).
+- [ ] **Live DP-2 (`1280×720`) verification of `v0.4.0` features (partial pass):**
+  - [x] **Standalone addon parity** (`ink-blade`, `survival-cross`) over refactored `viui-core` (`359d729`) with `last_error = null`, `pending_canvases = 0` drain, and clean pack switching.
+  - [ ] **Radio Library & Custom Playlists** (`radio_library.toml`, `PlaylistController`, F10 favorites/playlists tabs, in-car Radio tab toggle, `favorite_radio_song`, replay/retuning guard via `IS_RADIO_RETUNING`) — `radio_logos` and on-foot baseline passed; in-car & playlist tests pending vehicle fixture.
+  - [ ] **`viui-sdk` state/panel/focus interop** (`STATE_SCHEMA_VERSION = 1`, `viui:state_query`/`state_reply`/`state_changed`/`unregister_panel`, `viui:focus_changed`, 32 KiB event-bus caps) — 35 mock-bus tests passing; live probe pending.
+  - [ ] **In-vehicle Quick Select & Radio/HUD controls** (in-vehicle Quick Select, boost, sub-item cycling, headlights, F10 handoff, Q/E tuning, R deck cycling, circular logo refresh, spectrum movement) — pending vehicle fixture.
+- [x] **Fix `/tmp/viui_*` unit-test leaks (`e00cfcb`):** All 43 `temp_dir()` test sites migrated to RAII (`Drop`) guards; `0` `/tmp/viui*` leftovers confirmed on host preflight.
 - [ ] **Release & push `v0.4.0`:** Bump `version = "0.4.0"` across repo and deployed `mod.toml` (keeping repo `enabled = false`), pass `./scripts/preflight.sh`, get explicit user visual + behavioral sign-off, and push `viui`, `viui-pack-ink-blade`, and `pengvin-menu-mouse`.
 
 ---

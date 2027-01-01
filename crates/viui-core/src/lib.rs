@@ -101,6 +101,9 @@ use vehicle_menu::{QuickSelectOwner, VehicleMenuRenderer, VehicleMenuSnapshot};
 use vehicle_panel::VehicleControlPanel;
 use weapon_panel::{QuickSelectAction, WeaponPanel, WeaponStyle};
 
+// ABI verified 0x04BD5E70: group i32, action hash u32, f32 bits in three u64 cells -> BOOL.
+const H_SET_CONTROL_VALUE_NEXT_FRAME: u64 = 0x045C_4FA1_175D_A798;
+
 // Only generation tokens cross callback boundaries. Upgrade the weak reference
 // under the lock and release it before calling any reentrant host service.
 static LIVE_INSTANCE: Mutex<std::sync::Weak<ViuiMod>> = Mutex::new(std::sync::Weak::new());
@@ -1650,9 +1653,9 @@ impl ViuiMod {
         rt.last_photo_dispatch = match drive.tick(&photo, Instant::now()) {
             PhotoSliderTick::WaitForFocus => format!("slider({row}) focusing"),
             PhotoSliderTick::Step(dir) => {
-                let ok = self.hooks.photo_step_row(mem, row, i32::from(dir));
+                let ok = self.hooks.photo_drive_amount(mem, self.host.natives(), dir);
                 if !ok { rt.photo_slider_drive = None; }
-                format!("slider({row},{dir}) ok={ok}")
+                format!("amount({row},{dir}) ok={ok}")
             }
             PhotoSliderTick::Stop(reason) => {
                 rt.photo_slider_drive = None;

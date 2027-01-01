@@ -1,8 +1,34 @@
-//! Photo Studio stateless steppers receive native signed deltas. Only live
+//! Photo Studio sliders request one native amount action per frame. Only live
 //! meter or label changes acknowledge a step, even if the native returns true.
 
 use crate::fwui_hooks::{PhotoRowSnapshot, PhotoTelemetrySnapshot};
+use crate::host::title::NativeBackend;
+use crate::H_SET_CONTROL_VALUE_NEXT_FRAME;
 use std::time::{Duration, Instant};
+
+// ABI verified 0x146191964 / 0x146191960: decrease / increase action hashes (u32).
+const INPUT_GAME_MENU_DECREASE_AMOUNT: u32 = 0xB671_62ED;
+const INPUT_GAME_MENU_INCREASE_AMOUNT: u32 = 0x5909_B64B;
+
+pub(super) fn submit_amount(
+    natives: &dyn NativeBackend,
+    dir: i8,
+    enabled: impl FnOnce(u32) -> bool,
+) -> bool {
+    let action = match dir {
+        -1 => INPUT_GAME_MENU_DECREASE_AMOUNT,
+        1 => INPUT_GAME_MENU_INCREASE_AMOUNT,
+        _ => return false,
+    };
+    if !natives.on_script_thread() || !natives.exists(H_SET_CONTROL_VALUE_NEXT_FRAME) || !enabled(action) {
+        return false;
+    }
+    let args = [2_u64, u64::from(action), u64::from(1.0_f32.to_bits())];
+    let mut result = [0_u64];
+    // ABI verified 0x144bd5e70: group i32 (cell 0), action hash u32 (cell 1), f32 bits (cell 2) -> BOOL; writes pending amount at 0x140a04db0.
+    let ok = unsafe { natives.invoke(H_SET_CONTROL_VALUE_NEXT_FRAME, &args, &mut result) };
+    ok && (result[0] as u32) != 0
+}
 
 const EPSILON: f32 = 1e-4;
 const STALL_TIMEOUT: Duration = Duration::from_millis(800);
@@ -90,7 +116,7 @@ impl PhotoSliderDrive {
                 },
             ) if *dir == next => {
                 *remaining = remaining.saturating_add(extra).min(50);
-                self.last_progress_at = now;
+                // Repeated input is not evidence of meter progress.
             }
             (
                 TargetFrac { target_frac, .. },
@@ -217,6 +243,111 @@ mod tests {
         )
     }
 
+    #[derive(Default)]
+    struct AmountBackend {
+        off_thread: bool,
+        missing: bool,
+        failed: bool,
+        rejected: bool,
+        calls: std::cell::RefCell<Vec<Vec<u64>>>,
+    }
+
+    impl NativeBackend for AmountBackend {
+        fn exists(&self, hash: u64) -> bool {
+            assert_eq!(hash, H_SET_CONTROL_VALUE_NEXT_FRAME);
+            !self.missing
+        }
+
+        fn on_script_thread(&self) -> bool {
+            !self.off_thread
+        }
+
+        unsafe fn invoke(&self, hash: u64, args: &[u64], results: &mut [u64]) -> bool {
+            assert_eq!(hash, H_SET_CONTROL_VALUE_NEXT_FRAME);
+            assert_eq!(results, &[0]);
+            self.calls.borrow_mut().push(args.to_vec());
+            results[0] = if self.rejected { 1 << 32 } else { 1 };
+            !self.failed
+        }
+    }
+
+    #[test]
+    fn unavailable_amount_actions_never_submit() {
+        let mut backend = AmountBackend::default();
+        for dir in [-2, 0, 2] {
+            assert!(!submit_amount(&backend, dir, |_| true));
+        }
+        assert!(!submit_amount(&backend, 1, |_| false));
+        backend.off_thread = true;
+        assert!(!submit_amount(&backend, 1, |_| true));
+        backend.off_thread = false;
+        backend.missing = true;
+        assert!(!submit_amount(&backend, -1, |_| true));
+        assert!(backend.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn amount_requires_both_invocation_and_native_success() {
+        let mut backend = AmountBackend::default();
+        backend.failed = true;
+        assert!(!submit_amount(&backend, 1, |_| true));
+        backend.failed = false;
+        backend.rejected = true;
+        assert!(!submit_amount(&backend, -1, |_| true));
+        assert_eq!(backend.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn speed_and_roll_submit_until_delayed_meter_readback() {
+        let now = Instant::now();
+        for (index, label, min, start, end, dir, action) in [
+            (0, "Speed", 10., 100., 99., -1, 0xB671_62ED_u32),
+            (1, "Roll", 0., 50., 51., 1, 0x5909_B64B_u32),
+        ] {
+            let backend = AmountBackend::default();
+            let mut p = photo();
+            p.selected_row = index;
+            let row = &mut p.rows[0];
+            row.index = index as u32;
+            row.label = label.into();
+            row.meter_start = 0.;
+            row.meter_min = min;
+            row.meter_value = start;
+            row.value = start.to_string();
+            let mut drive = steps(&p, dir, now);
+            for ms in [0, 16, 32] {
+                let Step(direction) = drive.tick(&p, now + Duration::from_millis(ms)) else {
+                    panic!("{label} stopped before readback");
+                };
+                assert!(submit_amount(&backend, direction, |hash| hash == action));
+            }
+            p.rows[0].meter_value = end;
+            assert_eq!(drive.tick(&p, now + Duration::from_millis(48)), Stop("done"));
+            assert_eq!(
+                *backend.calls.borrow(),
+                vec![vec![2, u64::from(action), 0x3f80_0000]; 3]
+            );
+        }
+    }
+
+    #[test]
+    fn successful_amount_submissions_and_hold_repeats_cannot_hide_a_stall() {
+        let backend = AmountBackend::default();
+        let now = Instant::now();
+        let p = photo();
+        let mut drive = steps(&p, 1, now);
+        for ms in [0, 100, 400, 799] {
+            let at = now + Duration::from_millis(ms);
+            drive.update(&p.rows[0], PhotoSliderGoal::steps(1), at);
+            let Step(dir) = drive.tick(&p, at) else {
+                panic!("premature stall at {ms} ms");
+            };
+            assert!(submit_amount(&backend, dir, |_| true));
+        }
+        assert_eq!(drive.tick(&p, now + STALL_TIMEOUT), Stop("stalled"));
+        assert_eq!(backend.calls.borrow().len(), 4);
+    }
+
     #[test]
     fn single_click_stops_before_another_nudge_in_either_direction() {
         let now = Instant::now();
@@ -268,8 +399,9 @@ mod tests {
         d.update(&p.rows[0], PhotoSliderGoal::steps(2), repeat);
         assert_eq!(d.goal, PhotoSliderGoal::steps(3));
         assert_eq!(d.started_at, now);
-        assert_eq!(d.last_progress_at, repeat);
+        assert_eq!(d.last_progress_at, now);
         assert_eq!(d.tick(&p, repeat), Step(1));
+        assert_eq!(d.last_progress_at, repeat);
         assert_eq!(d.goal, PhotoSliderGoal::steps(2));
         d.update(&p.rows[0], PhotoSliderGoal::steps(i32::MAX), repeat);
         assert_eq!(d.goal, PhotoSliderGoal::steps(50));
