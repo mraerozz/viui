@@ -572,7 +572,7 @@ fn draw_money_widget(
         ov.rect(pip_x, pip_y, pip_sz, pip_sz, pip.to_array(), if editorial { 0.0 } else { 1.0 });
 
         let lbl_scale = (row_h * 0.022).clamp(0.48, 0.72);
-        let (_, lh) = ov.measure(label, lbl_scale);
+        let (lw, lh) = ov.measure(label, lbl_scale);
         ov.text(
             pip_x + pip_sz + 7.0,
             row_y + (row_h - lh.max(10.0)) * 0.5,
@@ -582,14 +582,38 @@ fn draw_money_widget(
             0,
         );
 
+        let val_x = pip_x + pip_sz + 7.0 + lw + 10.0;
+        let val_w = (rect.x + rect.w - pad_r - val_x).max(0.0);
+        if val_w == 0.0 {
+            return;
+        }
+        let val_rect = Rect::new(val_x, row_y, val_w, row_h);
         let val_str = format_dollars(amount);
         let val_px = (row_h * 0.60).clamp(13.0, 22.0);
-        let val_rect = Rect::new(rect.x + pad_l, row_y, inner_w, row_h);
+        ov.push_clip(val_rect.x, val_rect.y, val_rect.w, val_rect.h);
         if editorial {
-            crate::ui_kit::display(ov, fonts, val_rect, &val_str, val_px, amount_col, 2);
+            let width = |px| fonts.measure_named(ov, crate::render::DISPLAY, &val_str, px).0;
+            let mut px = val_px;
+            let w = width(px);
+            if w > val_w {
+                // Display uses whole-pixel atlas entries with fixed padding.
+                px = (px * val_w / w).round().max(10.0);
+                while px > 10.0 && width(px) > val_w {
+                    px -= 1.0;
+                }
+            }
+            crate::ui_kit::display(ov, fonts, val_rect, &val_str, px, amount_col, 2);
         } else {
-            let val_scale = (val_px / 18.0).clamp(0.60, 1.25);
-            let (_, vh) = ov.measure(&val_str, val_scale);
+            let mut val_scale = (val_px / 18.0).clamp(0.60, 1.25);
+            let (mut vw, mut vh) = ov.measure(&val_str, val_scale);
+            // Recheck the fitted width because changing scale can switch host font atlases.
+            for _ in 0..2 {
+                if vw <= val_w || val_scale <= 0.55 {
+                    break;
+                }
+                val_scale = (val_scale * (val_w - 1.0) / vw).max(0.55);
+                (vw, vh) = ov.measure(&val_str, val_scale);
+            }
             ov.text(
                 val_rect.x + val_rect.w,
                 val_rect.y + (val_rect.h - vh.max(12.0)) * 0.5,
@@ -599,6 +623,7 @@ fn draw_money_widget(
                 2,
             );
         }
+        ov.pop_clip();
     };
 
     if hud.bank > 0 {
@@ -1308,6 +1333,48 @@ mod tests {
         assert_eq!(HudDisplayMode::AlwaysOn.next(), HudDisplayMode::Off);
         assert_eq!(HudDisplayMode::Off.next(), HudDisplayMode::Dynamic);
         assert_eq!(HudDisplayMode::Dynamic.label(), "Dynamic");
+    }
+
+    #[test]
+    fn minimum_money_widget_fits_large_amounts_with_and_without_bank() {
+        use crate::test_support::{CALLS, Recorder};
+        use crate::theme::ThemePack;
+
+        let recorder = Recorder::scaled(10., 18.);
+        let ov = Overlay::new(&recorder);
+        let mut element = HudLayout::default().find("hud_money").unwrap().clone();
+        element.scale = 0.01;
+        let rect = Rect::from_array(element.screen_rect_px(ov.width, ov.height));
+        assert_eq!((rect.w, rect.h), (156., 44.));
+        for (editorial, theme) in [(true, ThemePack::editorial().resolve()), (false, ThemePack::default().resolve())] {
+            for bank in [0, 999_999_999] {
+                let hud = HudTelemetrySnapshot { bank, cash: 999_999_999, ..Default::default() };
+                let mut fonts = CustomFontCache::default();
+                CALLS.take();
+                draw_money_widget(&ov, &mut fonts, rect, &theme, &hud, true);
+                let calls = CALLS.take();
+                let rows = if bank == 0 { 1 } else { 2 };
+                assert_eq!(calls.quads.len(), if editorial { rows } else { 0 });
+                assert_eq!(calls.texts.len(), if editorial { rows } else { rows * 2 });
+                if editorial {
+                    assert!((10..=22).any(|px| fonts.has_display_label("$999,999,999", px as f32)));
+                }
+                for i in 0..rows {
+                    let (label, bounds) = &calls.texts[if editorial { i } else { i * 2 }];
+                    assert_eq!(label, if i + 1 == rows { "CASH" } else { "BUCKME" });
+                    let (left, right) = if editorial {
+                        let quad = calls.quads[i];
+                        (quad[0].x, quad[1].x)
+                    } else {
+                        let (amount, value) = &calls.texts[i * 2 + 1];
+                        assert_eq!(amount, "$999,999,999");
+                        (value.x, value.x + value.w)
+                    };
+                    assert!(left >= bounds.x + bounds.w + 10. - 0.001, "{label}: {bounds:?} vs {left}");
+                    assert!(left < right && (right - (rect.x + rect.w - 11.)).abs() < 0.001);
+                }
+            }
+        }
     }
 
     #[test]

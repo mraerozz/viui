@@ -1424,7 +1424,8 @@ fn live_receiver(base: usize, runtime: usize) -> Option<Receiver> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct KeypadOwner {
-    receiver: Receiver,
+    thread: u32,
+    module: usize,
     pub k: usize,
     queue: usize,
     limit: usize,
@@ -1434,6 +1435,7 @@ pub(crate) struct KeypadOwner {
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct KeypadSnapshot {
     pub owner: KeypadOwner,
+    pub receiver: u64,
     pub col: u32,
     pub row: u32,
     pub selected: u32,
@@ -1476,8 +1478,10 @@ impl<F: Fn(usize, &mut [u8]) -> bool> Probe<F> {
             return None;
         }
         Some(KeypadSnapshot {
+            receiver: receiver.object as u64,
             owner: KeypadOwner {
-                receiver,
+                thread: receiver.thread,
+                module: receiver.module,
                 k,
                 queue,
                 limit,
@@ -1901,6 +1905,7 @@ mod tests {
         let empty = snapshot(&bytes).unwrap();
         assert_eq!((empty.col, empty.row, empty.selected), (2, 3, 11));
         assert_eq!(empty.limit_len, 4);
+        assert_eq!(empty.receiver, receiver.object as u64);
         assert!(snapshot(&bytes[..0x70e]).is_none());
         for (off, v) in [
             (0xd0, 1),

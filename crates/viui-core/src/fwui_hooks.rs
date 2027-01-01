@@ -2914,7 +2914,8 @@ unsafe fn hk_scene_tree_update_inner(scene: usize) {
             }
         }
 
-        if PENDING_PAUSE_VIS_SYNC.load(Ordering::Acquire) && nodes_arr >= 0x10000 {
+        // Claim before marking so a concurrent transition can request another pass.
+        if nodes_arr >= 0x10000 && PENDING_PAUSE_VIS_SYNC.swap(false, Ordering::AcqRel) {
             let pause_page = PAUSE_PAGE_PTR.load(Ordering::Acquire);
             if pause_page >= 0x10000 {
                 // Alpha-hide/unhide via `hk_update_color` (never call `SetVisible(0)`, which
@@ -2929,11 +2930,9 @@ unsafe fn hk_scene_tree_update_inner(scene: usize) {
                         mark_scene_slot_dirty(scene, i, node, 0x1E);
                     }
                 }
-                if has_pause_nodes {
-                    PENDING_PAUSE_VIS_SYNC.store(false, Ordering::Release);
+                if !has_pause_nodes {
+                    PENDING_PAUSE_VIS_SYNC.store(true, Ordering::Release);
                 }
-            } else {
-                PENDING_PAUSE_VIS_SYNC.store(false, Ordering::Release);
             }
         }
 
@@ -3836,13 +3835,8 @@ unsafe fn hk_update_color_inner(node: usize, disp: usize) {
         // Alpha-hide stock bottom-right instructional prompts scene (0xE8EA_183F) on the UI
         // thread while VIUI renders the themed GPU Prompts Bar OR while Custom Pause / Custom
         // Settings is open (prevents faint stock hints ghosting behind translucent backdrops).
-        let (
-            custom_pause_active,
-            custom_game_active,
-            custom_settings_active,
-            custom_help_active,
-            custom_saveload_active,
-        ) = active_custom_menu_flags();
+        let (_, _, custom_settings_active, custom_help_active, custom_saveload_active) =
+            active_custom_menu_flags();
         if photo_custom_active() && app_hash == PHOTO_APP_HASH
             && !node_has_ancestor_id(node, PHOTO_GRID_OVERLAY_ID)
         {
@@ -3873,27 +3867,7 @@ unsafe fn hk_update_color_inner(node: usize, disp: usize) {
 
         // Keep the stock Pause sidebar suppressed across custom-to-custom transitions
         // and covering custom submenus (never Map, Stock mode, unknown drawer, or unhandled alerts).
-        if app_hash == PAUSE_APP_HASH
-            && (should_hide_pause_app(
-                true,
-                REPLACE_ESC_MENU.load(Ordering::Acquire),
-                PAUSE_PAGE_PTR.load(Ordering::Acquire),
-                transitions::map_open(),
-                custom_pause_active,
-                custom_game_active,
-                custom_settings_active || custom_help_active || custom_saveload_active || photo_custom_active(),
-                transitions::curtain_active(),
-                pause_hidden_under_custom_alert(
-                    alert_custom,
-                    REPLACE_ESC_MENU.load(Ordering::Acquire),
-                    PAUSE_PAGE_PTR.load(Ordering::Acquire),
-                    SETTINGS_PAGE_PTR.load(Ordering::Acquire),
-                    HELP_PAGE_ACTIVE.load(Ordering::Acquire),
-                    SAVELOAD_PAGE_ACTIVE.load(Ordering::Acquire),
-                    PHOTO_PAGE_ACTIVE.load(Ordering::Acquire),
-                ),
-            ) || transitions::closing_active())
-        {
+        if app_hash == PAUSE_APP_HASH && pause_app_hidden_now() {
             apply_color(disp, 0x00FF_FFFF);
             return;
         }
@@ -4058,10 +4032,10 @@ unsafe fn hk_update_color_inner(node: usize, disp: usize) {
 
 // Save/Load and any confirmation above it can outlive the parent Pause page.
 fn reset_pause_pages(pages: &mut Vec<(usize, u64)>) {
-    let save = SAVELOAD_PAGE_PTR.load(Ordering::Acquire);
+    // Keep the entire SaveLoad stack, including pages below the current owner.
     let first = pages
         .iter()
-        .position(|p| p.0 == save)
+        .position(|&(_, id)| id as u32 == SAVELOAD_APP_HASH)
         .unwrap_or(pages.len());
     pages.drain(..first);
 }
@@ -4856,7 +4830,7 @@ unsafe fn hk_page_attach_inner(page: usize) {
             PAUSE_PAGE_PTR.store(page, Ordering::Release);
             // Reset subpage tracking on fresh Pause attach so any pre-existing gameplay/HUD
             // fwuiPage never falsely suppresses our Full Custom ESC Menu.
-            if let Ok(mut pages) = ATTACHED_PAGES.try_lock() {
+            if let Ok(mut pages) = ATTACHED_PAGES.lock() {
                 reset_pause_pages(&mut pages);
                 recompute_subpage_count(&pages);
             }
@@ -4874,7 +4848,7 @@ unsafe fn hk_page_attach_inner(page: usize) {
             if (PAUSE_PAGE_PTR.load(Ordering::Acquire) != 0
                 || SAVELOAD_PAGE_ACTIVE.load(Ordering::Acquire))
                 && id != LANDING_PAGE_ID
-                && let Ok(mut pages) = ATTACHED_PAGES.try_lock()
+                && let Ok(mut pages) = ATTACHED_PAGES.lock()
             {
                 if !pages.iter().any(|p| p.0 == page) {
                     pages.push((page, id));
@@ -4929,7 +4903,7 @@ unsafe fn hk_page_detach_inner(page: usize) {
             PROMPTS_RESTORE_TICKS.store(PROMPTS_RESTORE_DEFAULT_TICKS, Ordering::Release);
             dirty_movies_raw();
         }
-        if let Ok(mut pages) = ATTACHED_PAGES.try_lock() {
+        if let Ok(mut pages) = ATTACHED_PAGES.lock() {
             if was_pause {
                 reset_pause_pages(&mut pages);
             } else {
@@ -6920,7 +6894,7 @@ pub enum PauseDrawerObservation {
     Unknown,
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default, serde::Serialize)]
 struct DrawerEvidence {
     root_visible: bool,
     root_focused: bool,
@@ -8818,15 +8792,19 @@ impl HookBridge {
     }
 
     pub fn observe_pause_drawer(&self) -> PauseDrawerObservation {
+        self.pause_drawer_snapshot().0
+    }
+
+    fn pause_drawer_snapshot(&self) -> (PauseDrawerObservation, Option<DrawerEvidence>) {
         use PauseDrawerObservation::*;
         let generation = transitions::generation();
         let page = PAUSE_PAGE_PTR.load(Ordering::Acquire);
         if page == 0 {
-            return classify_pause_drawer(false, true, false, None);
+            return (Detached, None);
         }
         let base = GAME_BASE.load(Ordering::Acquire);
         let Some(mem) = self.host.as_ref().map(Host::memory).filter(|_| base != 0 && page >= 0x10000) else {
-            return Unknown;
+            return (Unknown, None);
         };
         let current = || generation == transitions::generation()
             && page == PAUSE_PAGE_PTR.load(Ordering::Acquire);
@@ -8838,9 +8816,9 @@ impl HookBridge {
             let uncovered = pause_uncovered();
             let evidence = if uncovered { self.drawer_evidence(mem, base, page) } else { None };
             let stable = current() && uncovered == pause_uncovered();
-            Some(classify_pause_drawer(true, stable, !uncovered, evidence))
+            stable.then(|| (classify_pause_drawer(true, true, !uncovered, evidence), evidence))
         });
-        if current() { observation.unwrap_or(Unknown) } else { Unknown }
+        observation.filter(|_| current()).unwrap_or((Unknown, None))
     }
 
     pub fn is_game_interactive(&self) -> bool {
@@ -8930,7 +8908,7 @@ impl HookBridge {
 
     pub fn attached_page_ids(&self) -> Vec<String> {
         ATTACHED_PAGES
-            .try_lock()
+            .lock()
             .map(|pages| pages.iter().map(|(_, id)| format!("{id:#018x}")).collect())
             .unwrap_or_default()
     }
@@ -9393,6 +9371,8 @@ impl HookBridge {
 
     /// Preserve every grid and its rows, including hidden, Store and unclassified items.
     pub fn pause_diag(&self, mem: Memory) -> serde_json::Value {
+        let generation = transitions::generation();
+        let (observation, evidence) = self.pause_drawer_snapshot();
         let page = PAUSE_PAGE_PTR.load(Ordering::Acquire);
         let provider = read_pause_provider(mem, GAME_BASE.load(Ordering::Acquire));
         let mut grids: Vec<(usize, u64, Vec<serde_json::Value>)> = Vec::new();
@@ -9444,7 +9424,25 @@ impl HookBridge {
         let grids: Vec<_> = grids.into_iter().map(|(ptr, id, items)| serde_json::json!({
             "grid_ptr": format!("{ptr:#x}"), "grid_id": format!("{id:#018x}"), "items": items,
         })).collect();
+        let status = transitions::status();
         serde_json::json!({
+            "generation": generation,
+            "attached_page_ids": self.attached_page_ids(),
+            "subpage_count": SUBPAGE_COUNT.load(Ordering::Acquire),
+            "saveload_page_ptr": format!("{:#x}", SAVELOAD_PAGE_PTR.load(Ordering::Acquire)),
+            "saveload_active": SAVELOAD_PAGE_ACTIVE.load(Ordering::Acquire),
+            "drawer_observation": format!("{observation:?}"),
+            "drawer_evidence": evidence,
+            "pause_yielding": PAUSE_YIELDING.load(Ordering::Acquire),
+            "game_subdrawer_active": self.is_pause_subdrawer_active(),
+            "game_interactive": game_interactive(),
+            "pause_app_hidden_now": pause_app_hidden_now(),
+            "last_pause_hidden_state": LAST_PAUSE_HIDDEN_STATE.load(Ordering::Acquire),
+            "pending_pause_vis_sync": PENDING_PAUSE_VIS_SYNC.load(Ordering::Acquire),
+            "curtain_active": status["curtain_active"],
+            "closing_active": status["closing_active"],
+            "close_handoff_remaining_ms": status["close_handoff_remaining_ms"],
+            "handoff_remaining_ms": status["handoff_remaining_ms"],
             "pause_page_ptr": format!("{page:#x}"), "pause_root_active": self.is_pause_root_active(),
             "subdrawer_active": self.is_pause_subdrawer_active(),
             "provider": provider.map(PauseProviderSnapshot::diagnostic),
@@ -10180,26 +10178,17 @@ fn carousel_click_delta(
     cells: &[vehicle_menu::CarouselCell],
     target_id: usize,
     center_id: Option<usize>,
-) -> i32 {
-    let Some(center_id) = center_id else {
-        return 0;
-    };
-    if center_id == target_id {
-        return 0;
-    }
+) -> Option<i32> {
+    let center_id = center_id?;
     let mut visible: Vec<(usize, f32)> = cells
         .iter()
         .filter(|c| c.intersects_viewport)
         .map(|c| (c.id, c.effective_rect.x + c.effective_rect.w * 0.5))
         .collect();
     visible.sort_by(|a, b| a.1.total_cmp(&b.1));
-    let Some(center_pos) = visible.iter().position(|&(id, _)| id == center_id) else {
-        return 0;
-    };
-    let Some(target_pos) = visible.iter().position(|&(id, _)| id == target_id) else {
-        return 0;
-    };
-    target_pos as i32 - center_pos as i32
+    let center_pos = visible.iter().position(|&(id, _)| id == center_id)?;
+    let target_pos = visible.iter().position(|&(id, _)| id == target_id)?;
+    Some(target_pos as i32 - center_pos as i32)
 }
 
 fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option<usize> {
@@ -10234,6 +10223,23 @@ fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option
     })
 }
 
+    fn prepare_carousel_click(
+        delta: i32,
+        animating: Option<u8>,
+        focus: impl FnOnce() -> bool,
+        shift: impl FnOnce() -> bool,
+    ) -> bool {
+        if delta == 0 {
+            return focus();
+        }
+        if animating != Some(0) {
+            return false;
+        }
+        // Off-center cells move through the list even if focus is still on the old center.
+        focus();
+        shift()
+    }
+
     pub fn vehicle_event(&self, mem: Memory, menu: &VehicleMenuSnapshot, action: vehicle_menu::MenuAction) -> bool {
         use vehicle_menu::MenuAction::*;
         if !menu.allows(action) || self.read_quick_select_header(mem) != Some(vehicle_menu::MAIN_PAGE) {
@@ -10244,13 +10250,17 @@ fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option
             Tab(i) => {
                 if let Some(&tab_hash) = vehicle_menu::TAB_NODES.get(i as usize)
                     && let Some(tab_node) = Self::find_quick_select_tab_node(mem, base, tab_hash)
+                    && !self.focus_quick_select_slot(mem, tab_node)
                 {
-                    let _ = self.focus_quick_select_slot(mem, tab_node);
+                    return false;
                 }
                 ScriptUiEvent::tab(i)
             }
             Primary => ScriptUiEvent::PRIMARY,
             Select(id, _) => {
+                let Some(delta) = Self::carousel_click_delta(&menu.cells, id, menu.centered_cell) else {
+                    return false;
+                };
                 let cell = &menu.cells[id - 1];
                 // Resolve the live list item, never use scene enumeration as a data index.
                 let Some(parent) = diagnostic_ptr(mem, cell.node_ptr + 0x70) else { return false };
@@ -10263,26 +10273,24 @@ fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option
                 }
                 let view = diagnostic_ptr(mem, list + 0x70)
                     .filter(|&v| diagnostic_ptr(mem, v) == Some(base + RVA_RADIO_VIEWPORT_VT));
-                let delta = Self::carousel_click_delta(&menu.cells, id, menu.centered_cell);
                 let data_idx = resolve_quick_select_child(mem, base, list, item)
                     .map(|res| res.data_idx as u32)
                     .or_else(|| read_typed_data_index(mem, base, item).filter(|&i| i >= 0).map(|i| i as u32))
                     .or_else(|| quick_select_position(mem, item).map(|i| i as u32));
-                let focused = self.focus_quick_select_slot(mem, item);
+                let Some(idx) = data_idx else { return false };
                 // ABI verified 0x142a3b6bf: viewport animating flag at +0x4e8 (0 = idle).
-                if delta != 0
-                    && let Some(view) = view
-                    && unsafe { mem.read_val::<u8>(view + 0x4e8) } == Some(0)
-                {
+                let animating = view.and_then(|view| unsafe { mem.read_val::<u8>(view + 0x4e8) });
+                if !Self::prepare_carousel_click(delta, animating, || self.focus_quick_select_slot(mem, item), || {
                     // ABI verified 0x142a31e30: (RCX=fwuiList*, EDX=signed_delta) -> void.
-                    let _ = unsafe {
+                    unsafe {
                         mem.call_win64(
                             base + FN_FWUI_LIST_SHIFT_CAROUSEL_RVA,
                             &[list as u64, (delta as u32) as u64],
                         )
-                    };
+                    }.is_ok()
+                }) {
+                    return false;
                 }
-                let Some(idx) = data_idx else { return focused };
                 ScriptUiEvent::carousel(idx)
             }
         };
@@ -10422,14 +10430,9 @@ fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option
         PENDING_PAUSE_VIS_SYNC.store(true, Ordering::Release);
     }
 
-    /// Requests a UI-thread `SetVisible` sync for the stock Pause page (never mutates off-thread!).
-    pub fn apply_pause_visibility(&self, _mem: Memory) {
-        let hide_stock = u32::from(
-            MOD_ENABLED.load(Ordering::Relaxed)
-                && REPLACE_ESC_MENU.load(Ordering::Acquire)
-                && is_pause_root_active_fast()
-                && PAUSE_PAGE_PTR.load(Ordering::Acquire) != 0,
-        );
+    /// Queue a UI-thread alpha refresh whenever any suppression owner changes visibility.
+    pub fn apply_pause_visibility(&self) {
+        let hide_stock = u32::from(pause_app_hidden_now());
         if LAST_PAUSE_HIDDEN_STATE.swap(hide_stock, Ordering::AcqRel) != hide_stock {
             PENDING_PAUSE_VIS_SYNC.store(true, Ordering::Release);
         }
@@ -10553,7 +10556,7 @@ fn find_quick_select_tab_node(mem: Memory, base: usize, tab_hash: u32) -> Option
             self.set_pengvin_custom_mode(false, mem);
         }
         MOD_ENABLED.store(enabled, Ordering::SeqCst);
-        self.apply_pause_visibility(mem);
+        self.apply_pause_visibility();
         self.dirty_all(mem);
     }
 
@@ -12841,6 +12844,130 @@ mod tests {
 
     static PAGE_STATE_TEST: Mutex<()> = Mutex::new(());
 
+    fn with_yielding_pause(run: impl FnOnce(&HookBridge)) {
+        let _guard = PAGE_STATE_TEST.lock().unwrap();
+        let hooks = HookBridge::default();
+        let page = PAUSE_PAGE_PTR.swap(0x12000, Ordering::AcqRel);
+        let yielding = PAUSE_YIELDING.swap(true, Ordering::AcqRel);
+        let dirty = PENDING_PAUSE_VIS_SYNC.swap(false, Ordering::AcqRel);
+        let hidden = LAST_PAUSE_HIDDEN_STATE.swap(0, Ordering::AcqRel);
+        run(&hooks);
+        transitions::clear_curtain();
+        transitions::cancel_close();
+        LAST_PAUSE_HIDDEN_STATE.store(hidden, Ordering::Release);
+        PENDING_PAUSE_VIS_SYNC.store(dirty, Ordering::Release);
+        PAUSE_PAGE_PTR.store(page, Ordering::Release);
+        PAUSE_YIELDING.store(yielding, Ordering::Release);
+    }
+
+    fn assert_pause_sync(hooks: &HookBridge, hidden: bool, dirty: bool) {
+        hooks.apply_pause_visibility();
+        assert_eq!(LAST_PAUSE_HIDDEN_STATE.load(Ordering::Acquire), u32::from(hidden));
+        assert_eq!(PENDING_PAUSE_VIS_SYNC.swap(false, Ordering::AcqRel), dirty);
+        hooks.apply_pause_visibility();
+        assert!(!PENDING_PAUSE_VIS_SYNC.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn submenu_detach_unknown_curtain_expiry_restores_stock_pause() {
+        with_yielding_pause(|hooks| {
+            track_submenu_attach(0x14000, HELP_PAGE_ID);
+            hooks.set_help_custom_mode(true);
+            assert_pause_sync(hooks, true, true);
+            track_submenu_detach(0x14000);
+            transitions::arm_curtain_for_pause_open();
+            assert_eq!(hooks.observe_pause_drawer(), PauseDrawerObservation::Unknown);
+            assert_pause_sync(hooks, true, false);
+            transitions::expire_curtain();
+            assert_pause_sync(hooks, false, true);
+        });
+    }
+
+    #[test]
+    fn covered_game_drawer_curtain_expiry_restores_stock_pause() {
+        with_yielding_pause(|hooks| {
+            PAUSE_SUBDRAWER_ACTIVE.store(true, Ordering::Release);
+            SUBPAGE_COUNT.store(1, Ordering::Release);
+            transitions::arm_curtain();
+            assert!(!game_interactive());
+            assert_pause_sync(hooks, true, true);
+            transitions::expire_curtain();
+            assert_pause_sync(hooks, false, true);
+            SUBPAGE_COUNT.store(0, Ordering::Release);
+            PAUSE_SUBDRAWER_ACTIVE.store(false, Ordering::Release);
+        });
+    }
+
+    #[test]
+    fn confirmed_root_after_child_detach_remains_suppressed() {
+        with_yielding_pause(|hooks| {
+            track_submenu_attach(0x14000, HELP_PAGE_ID);
+            transitions::arm_curtain();
+            assert_pause_sync(hooks, true, true);
+            track_submenu_detach(0x14000);
+            hooks.update_pause_yielding(false, || {});
+            assert!(is_pause_root_active_fast());
+            assert_pause_sync(hooks, true, true);
+            transitions::expire_curtain();
+            assert_pause_sync(hooks, true, false);
+        });
+    }
+
+    #[test]
+    fn closing_expiry_refreshes_attached_pause() {
+        with_yielding_pause(|hooks| {
+            transitions::with_closing_window(|expire| {
+                assert_pause_sync(hooks, true, true);
+                expire();
+                assert_pause_sync(hooks, false, true);
+            });
+        });
+    }
+
+    #[test]
+    fn stock_mode_and_map_never_retain_custom_suppression() {
+        with_yielding_pause(|hooks| {
+            PAUSE_YIELDING.store(false, Ordering::Release);
+            assert_pause_sync(hooks, true, true);
+            REPLACE_ESC_MENU.store(false, Ordering::Release);
+            assert_pause_sync(hooks, false, true);
+            REPLACE_ESC_MENU.store(true, Ordering::Release);
+            assert_pause_sync(hooks, true, true);
+            transitions::attaching(0x15000, Some(transitions::MAP_PAGE_ID));
+            assert!(transitions::map_open());
+            assert_pause_sync(hooks, false, true);
+            transitions::detaching(0x15000);
+        });
+    }
+
+    #[test]
+    fn saveload_pages_survive_parent_reset_and_detach_in_either_order() {
+        let _guard = PAGE_STATE_TEST.lock().unwrap();
+        for (first, last) in [(0x21000, 0x22000), (0x22000, 0x21000)] {
+            let mut pages = ATTACHED_PAGES.lock().unwrap();
+            for page in [0x21000, 0x22000] {
+                let id = (page as u64) << 32 | u64::from(SAVELOAD_APP_HASH);
+                track_submenu_attach(page, id);
+                pages.push((page, id));
+                recompute_subpage_count(&pages);
+            }
+            reset_pause_pages(&mut pages);
+            recompute_subpage_count(&pages);
+            drop(pages);
+            assert_eq!(SUBPAGE_COUNT.load(Ordering::Acquire), 2);
+            assert_eq!(SAVELOAD_PAGE_PTR.load(Ordering::Acquire), 0x22000);
+            unsafe { hk_page_detach(first) };
+            assert_eq!(SUBPAGE_COUNT.load(Ordering::Acquire), 1);
+            assert_eq!(SAVELOAD_PAGE_PTR.load(Ordering::Acquire), last);
+            assert!(SAVELOAD_PAGE_ACTIVE.load(Ordering::Acquire));
+            assert!(!SAVELOAD_COVERED.load(Ordering::Acquire));
+            unsafe { hk_page_detach(last) };
+            assert_eq!(SUBPAGE_COUNT.load(Ordering::Acquire), 0);
+            assert_eq!(SAVELOAD_PAGE_PTR.load(Ordering::Acquire), 0);
+            assert!(!SAVELOAD_PAGE_ACTIVE.load(Ordering::Acquire));
+        }
+    }
+
     #[test]
     fn confirmed_custom_pause_root_rearms_handoff_once_after_attach() {
         let _guard = PAGE_STATE_TEST.lock().unwrap();
@@ -14397,6 +14524,22 @@ mod tests {
     }
 
     #[test]
+    fn carousel_rejects_busy_missing_and_failed_shifts_before_dispatch() {
+        for flag in [None, Some(1), Some(255)] {
+            assert!(!HookBridge::prepare_carousel_click(
+                1, flag, || panic!("busy focus"), || panic!("busy shift"),
+            ));
+        }
+        assert!(!HookBridge::prepare_carousel_click(-1, Some(0), || true, || false));
+        assert!(HookBridge::prepare_carousel_click(-1, Some(0), || false, || true));
+        for focused in [false, true] {
+            assert_eq!(HookBridge::prepare_carousel_click(
+                0, None, || focused, || panic!("centered shift"),
+            ), focused);
+        }
+    }
+
+    #[test]
     fn carousel_click_delta_follows_visual_horizontal_order() {
         let cell = |id: usize, x: f32, visible: bool| vehicle_menu::CarouselCell {
             id,
@@ -14417,12 +14560,14 @@ mod tests {
             cell(5, 380.0, true),
             cell(6, -120.0, false),
         ];
-        assert_eq!(HookBridge::carousel_click_delta(&cells, 5, Some(5)), 0);
-        assert_eq!(HookBridge::carousel_click_delta(&cells, 1, Some(5)), 1);
-        assert_eq!(HookBridge::carousel_click_delta(&cells, 2, Some(5)), 2);
-        assert_eq!(HookBridge::carousel_click_delta(&cells, 4, Some(5)), -1);
-        assert_eq!(HookBridge::carousel_click_delta(&cells, 3, Some(5)), -2);
-        assert_eq!(HookBridge::carousel_click_delta(&cells, 6, Some(5)), 0);
-        assert_eq!(HookBridge::carousel_click_delta(&cells, 1, None), 0);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 5, Some(5)), Some(0));
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 1, Some(5)), Some(1));
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 2, Some(5)), Some(2));
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 4, Some(5)), Some(-1));
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 3, Some(5)), Some(-2));
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 6, Some(5)), None);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 1, Some(6)), None);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 6, Some(6)), None);
+        assert_eq!(HookBridge::carousel_click_delta(&cells, 1, None), None);
     }
 }

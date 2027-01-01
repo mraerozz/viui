@@ -46,6 +46,7 @@ pub struct Calls {
     pub destroys: Vec<u32>,
     pub quads: Vec<[MeshVertex; 4]>,
     pub images: usize,
+    pub texts: Vec<(String, crate::render::Rect)>,
     pub fills: Vec<(crate::render::Rect, [f32; 4])>,
     pub meshes: Vec<(u32, usize, Vec<u32>)>,
     pub circles: Vec<(f32, f32, [f32; 4], f32)>,
@@ -54,13 +55,18 @@ thread_local! { pub static CALLS: RefCell<Calls> = RefCell::default(); }
 pub struct Recorder {
     pub char_width: f32,
     pub line_height: f32,
+    scale_width: bool,
 }
 impl Recorder {
     pub const fn new(char_width: f32, line_height: f32) -> Self {
         Self {
             char_width,
             line_height,
+            scale_width: false,
         }
+    }
+    pub const fn scaled(char_width: f32, line_height: f32) -> Self {
+        Self { char_width, line_height, scale_width: true }
     }
 }
 pub fn test_overlay() -> Overlay<'static> {
@@ -105,10 +111,14 @@ impl DrawBackend for Recorder {
     ) {
     }
     fn rect_gradient(&self, _x: f32, _y: f32, _w: f32, _h: f32, _corners: &[[f32; 4]; 4]) {}
-    fn text(&self, _x: f32, _y: f32, _text: &str, _scale: f32, _color: [f32; 4], _align: i32) {}
+    fn text(&self, x: f32, y: f32, text: &str, scale: f32, _color: [f32; 4], align: i32) {
+        let (w, h) = self.measure(text, scale);
+        let rect = crate::render::Rect::new(x - w * align as f32 * 0.5, y, w, h);
+        CALLS.with_borrow_mut(|c| c.texts.push((text.to_owned(), rect)));
+    }
     fn measure(&self, text: &str, scale: f32) -> (f32, f32) {
         (
-            text.len() as f32 * self.char_width,
+            text.len() as f32 * self.char_width * if self.scale_width { scale } else { 1. },
             self.line_height * scale,
         )
     }

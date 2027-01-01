@@ -135,7 +135,7 @@ pub struct PauseViewContext<'a> {
 }
 
 /// Snapshot summary exposed via `mod.viui.luau_status`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct LuauStatus {
     pub pack_id: String,
     pub loaded: bool,
@@ -151,6 +151,9 @@ pub struct LuauStatus {
     pub has_alert_hook: bool,
     pub has_photo_hook: bool,
     pub has_settings_hook: bool,
+    pub has_pengvin_hook: bool,
+    pub has_transition_hook: bool,
+    pub pending_canvases: usize,
     pub frames_rendered: u64,
     pub last_error: Option<String>,
 }
@@ -715,6 +718,10 @@ impl LuauRuntime {
             has_alert_hook: self.hooks.alert,
             has_photo_hook: self.hooks.photo,
             has_settings_hook: self.hooks.settings,
+            has_pengvin_hook: self.has_pengvin_hook(),
+            has_transition_hook: self.has_transition_hook(),
+            pending_canvases: self.draw_state.pending_destroy_canvases.lock()
+                .unwrap_or_else(|err| err.into_inner()).len(),
             frames_rendered: self.frames_rendered,
             last_error: self.last_error.clone(),
         }
@@ -5919,12 +5926,17 @@ mod tests {
         );
         rt.load_pack("editorial", Path::new("."), 2, None);
         assert!(rt.lua.is_none());
+        let status = serde_json::to_value(rt.status()).unwrap();
+        assert_eq!(status["pending_canvases"], 1);
+        assert_eq!(status["has_pengvin_hook"], false);
+        assert_eq!(status["has_transition_hook"], false);
         assert_eq!(*rt.draw_state.pending_destroy_canvases.lock().unwrap(), [42]);
         let surface = crate::test_support::test_overlay();
         rt.drain_canvases(&surface);
         rt.drain_canvases(&surface);
         assert_eq!(crate::test_support::CALLS.take().destroys, [42]);
         assert!(rt.draw_state.pending_destroy_canvases.lock().unwrap().is_empty());
+        assert_eq!(serde_json::to_value(rt.status()).unwrap()["pending_canvases"], 0);
     }
 
     #[test]
@@ -6318,6 +6330,9 @@ mod tests {
             1,
             Some(&edited),
         );
+        let status = serde_json::to_value(rt.status()).unwrap();
+        assert_eq!(status["has_pengvin_hook"], true);
+        assert_eq!(status["has_transition_hook"], true);
         assert!(rt.has_transition_hook());
         assert!(rt.has_pause_hook());
         assert!(rt.has_game_hook());

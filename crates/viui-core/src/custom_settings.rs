@@ -402,11 +402,20 @@ fn adjust(item: &SettingItemInfo, dir: i32) -> Option<SettingsMutation> {
     }
 }
 
+#[derive(Default)]
+struct ListDiagnostics {
+    rect: Option<[f32; 4]>,
+    viewport: f32,
+    max_scroll: f32,
+    interactive: bool,
+}
+
 pub struct CustomSettingsMenu {
     tab: Option<usize>,
     pub enabled: bool,
     pub snapshot: SettingsSnapshot,
     scroll_units: f32,
+    list_diagnostics: ListDiagnostics,
     rail_start: usize,
     chip_start: usize,
     thumb_grab: Option<f32>,
@@ -433,6 +442,7 @@ impl Default for CustomSettingsMenu {
             enabled: true,
             snapshot: SettingsSnapshot::default(),
             scroll_units: 0.,
+            list_diagnostics: ListDiagnostics::default(),
             rail_start: 0,
             chip_start: 0,
             thumb_grab: None,
@@ -466,7 +476,12 @@ impl CustomSettingsMenu {
         *self = Self { enabled: self.enabled, ..Self::default() };
     }
 
+    pub(crate) fn clear_list_diagnostics(&mut self) {
+        self.list_diagnostics = ListDiagnostics::default();
+    }
+
     pub(crate) fn cancel_interaction(&mut self) {
+        self.clear_list_diagnostics();
         self.reveal |= self.text.active();
         self.thumb_grab = None;
         self.dragging_ptr = None;
@@ -509,9 +524,16 @@ impl CustomSettingsMenu {
         self.text.active()
     }
 
-    pub(crate) fn diagnostics(&self) -> serde_json::Value {
+    pub(crate) fn diagnostics(&self, window_focused: bool) -> serde_json::Value {
         let view = Projection::new(&self.snapshot, &self.session, self.text.query());
         serde_json::json!({
+            "scroll_units": self.scroll_units,
+            "max_scroll": self.list_diagnostics.max_scroll,
+            "viewport": self.list_diagnostics.viewport,
+            "list_rect": self.list_diagnostics.rect,
+            "interactive": self.list_diagnostics.interactive && window_focused,
+            "window_focused": window_focused,
+            "dragging": self.dragging_ptr.is_some() || self.thumb_grab.is_some(),
             "text_active": self.text.active(),
             "numeric_edit": self.text.numeric(),
             "visible_rows": view.rows.len(),
@@ -698,6 +720,12 @@ impl CustomSettingsMenu {
         }
         let viewport = list.h / s;
         let max_scroll = (view.height - viewport).max(0.);
+        self.list_diagnostics = ListDiagnostics {
+            rect: Some([list.x, list.y, list.w, list.h]),
+            viewport,
+            max_scroll,
+            interactive,
+        };
         let over_list = browsing && self.thumb_grab.is_none() && over(list);
         let mut destination = None;
         if browsing
@@ -2395,6 +2423,17 @@ mod tests {
         let mut p = PointerFrame { x: ctrl.x + 7. * s, y: ctrl.y + 20. * s, wheel: -1, ..Default::default() };
         assert_eq!(draw(&mut menu, p).mutation, None);
         assert_eq!(menu.scroll_units, ROW_PITCH);
+        let info = menu.diagnostics(true);
+        assert_eq!(info["scroll_units"], serde_json::json!(ROW_PITCH));
+        assert!(info["max_scroll"].as_f64().unwrap() > 0.);
+        assert_eq!(info["viewport"], serde_json::json!(layout.list.h / s));
+        let list = layout.list;
+        assert_eq!(info["list_rect"], serde_json::json!([list.x, list.y, list.w, list.h]));
+        assert_eq!(info["interactive"], true);
+        assert_eq!(info["window_focused"], true);
+        assert_eq!(info["dragging"], false);
+        assert_eq!(menu.diagnostics(false)["window_focused"], false);
+        assert_eq!(menu.diagnostics(false)["interactive"], false);
         menu.modifiers(false, false, true);
         assert_eq!(draw(&mut menu, p).mutation, Some(SettingsMutation::SetInt { ptr: 2, value: 5 }));
         assert_eq!(menu.scroll_units, ROW_PITCH);
@@ -2408,12 +2447,16 @@ mod tests {
         assert_eq!(draw(&mut menu, p).text, Some(TextRequest::Numeric(3)));
         p.x = ctrl.x + 5. * s;
         assert_eq!(draw(&mut menu, p).mutation, Some(SettingsMutation::SetInt { ptr: 3, value: 0 }));
+        assert_eq!(menu.diagnostics(true)["dragging"], true);
         p.left_pressed = false;
         p.left_down = false;
         p.left_released = true;
         p.x = ctrl.x + ctrl.w;
         assert_eq!(draw(&mut menu, p).mutation, Some(SettingsMutation::SetInt { ptr: 3, value: 100 }));
         assert!(menu.dragging_ptr.is_none());
+        assert_eq!(menu.diagnostics(true)["dragging"], false);
+        menu.clear_snapshot();
+        assert_eq!(menu.diagnostics(true)["list_rect"], serde_json::Value::Null);
     }
 
     #[test]

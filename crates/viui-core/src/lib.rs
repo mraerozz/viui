@@ -337,6 +337,79 @@ impl<T> Request<T> {
     }
 }
 
+const VEHICLE_RETRIES: u8 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CarouselIdentity {
+    id: usize,
+    node_ptr: usize,
+    widget_hash: u32,
+    texture_key: u64,
+}
+
+impl CarouselIdentity {
+    fn capture(menu: &VehicleMenuSnapshot, id: usize) -> Option<Self> {
+        let cell = menu.cells.get(id.checked_sub(1)?)?;
+        (cell.id == id).then_some(Self {
+            id,
+            node_ptr: cell.node_ptr,
+            widget_hash: cell.widget_hash,
+            texture_key: cell.texture_key,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingVehicle {
+    generation: u64,
+    action: vehicle_menu::MenuAction,
+    item: Option<CarouselIdentity>,
+    station: Option<u32>,
+    retries_left: u8,
+}
+
+impl PendingVehicle {
+    fn new(menu: &VehicleMenuSnapshot, action: vehicle_menu::MenuAction) -> Option<Self> {
+        let (item, station) = match action {
+            vehicle_menu::MenuAction::Select(id, known) => {
+                let bound = menu.carousel_hash.filter(|_| menu.centered_cell == Some(id));
+                (Some(CarouselIdentity::capture(menu, id)?), known.or(bound))
+            }
+            _ => (None, None),
+        };
+        Some(Self { generation: menu.generation, action, item, station, retries_left: VEHICLE_RETRIES })
+    }
+}
+
+fn dispatch_vehicle_action(
+    pending: &mut Option<PendingVehicle>,
+    menu: &VehicleMenuSnapshot,
+    radio: &state::RadioSnapshot,
+    dispatch: impl FnOnce(vehicle_menu::MenuAction) -> bool,
+) -> Option<RadioCommand> {
+    let click = pending.take()?;
+    let action = click.action;
+    if click.generation != menu.generation {
+        return None;
+    }
+    // A live scene can reuse a widget for another item while the list moves.
+    if let vehicle_menu::MenuAction::Select(id, _) = action
+        && (CarouselIdentity::capture(menu, id) != click.item
+            || (menu.centered_cell == Some(id)
+                && click.station.zip(menu.carousel_hash).is_some_and(|(known, live)| known != live)))
+    {
+        return None;
+    }
+    if !dispatch(action) {
+        if click.retries_left > 0 {
+            *pending = Some(PendingVehicle { retries_left: click.retries_left - 1, ..click });
+        }
+        return None;
+    }
+    menu.selection_station(action, radio)
+        .map(|hash| RadioCommand::TuneStation { index: None, hash })
+}
+
 const DRAWER_TIMEOUT: Duration = Duration::from_millis(600);
 
 #[derive(Default, Debug, PartialEq, Eq)]
@@ -498,6 +571,17 @@ fn prepare_pause_root(
     }
 }
 
+fn game_target_compatible(game: bool, action: Option<&PauseAction>, drawer: &DrawerPending) -> bool {
+    if matches!(drawer, DrawerPending::Cancel(_)) {
+        return false;
+    }
+    match action {
+        Some(PauseAction::Enter(_) | PauseAction::Navigate(PauseNavTarget::Game)) => true,
+        None => game || matches!(drawer, DrawerPending::Entry(_)),
+        _ => false,
+    }
+}
+
 fn pause_yielding_focus(pending: &Option<Request<PauseAction>>) -> bool {
     matches!(pending, Some(Request { action: PauseAction::Enter(_), .. }))
 }
@@ -605,6 +689,48 @@ enum BackTarget {
     Help,
     SaveLoad,
     Photo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackIntent {
+    Native,
+    Handoff,
+    Confirmation,
+}
+
+impl BackIntent {
+    fn for_page(target: Option<BackTarget>, confirming: bool) -> Self {
+        match target {
+            Some(BackTarget::SaveLoad) if confirming => Self::Confirmation,
+            Some(_) => Self::Handoff,
+            None => Self::Native,
+        }
+    }
+
+    // Only detach proves a return to Pause. Nested Options may stay attached.
+    fn accepted(self, handoff: impl FnOnce()) -> bool {
+        if self == Self::Handoff {
+            handoff();
+        }
+        self != Self::Native
+    }
+
+    fn diagnostic_press(
+        self, send: impl FnOnce() -> bool, handoff: impl FnOnce(),
+    ) -> bool {
+        if self == Self::Confirmation {
+            return false;
+        }
+        let ok = send();
+        if ok {
+            self.accepted(handoff);
+        }
+        ok
+    }
+}
+
+fn overlay_idle(other_visible: bool, custom_pengvin_vis: bool, pengvin_pill_vis: bool) -> bool {
+    !other_visible && !custom_pengvin_vis && !pengvin_pill_vis
 }
 
 fn guard_back(
@@ -886,11 +1012,13 @@ struct RuntimeState {
     pending_pack_sync: bool,
     pending_theme_broadcast: bool,
     pending_key_release: Option<u8>,
+    diagnostic_escape_held: Option<BackIntent>,
     diagnostic_key: Option<fn(&ViuiMod, u8, bool) -> bool>,
     pending_pause: Option<Request<PauseAction>>,
     pending_game_target: Option<Request<PauseNavTarget>>,
     drawer: PauseDrawer,
     pause_generation: u64,
+    last_custom_renderer: Option<(u64, &'static str)>,
     live_pause_rows: Vec<PauseRowInfo>,
     last_pause_rows_poll: Instant,
     pending_help_select: Option<(u32, u32)>,
@@ -915,7 +1043,7 @@ struct RuntimeState {
     wheel_generation: u64,
     pending_wheel_activate: Option<PendingWheelActivate>,
     pending_wheel: Option<(u64, QuickSelectAction)>,
-    pending_vehicle: Option<(u64, vehicle_menu::MenuAction)>,
+    pending_vehicle: Option<PendingVehicle>,
     pending_replace_esc_sync: bool,
     pending_settings_sidebar_sync: bool,
     pending_custom_settings_sync: bool,
@@ -1644,15 +1772,49 @@ impl ViuiMod {
         guard_back(target, expected, generation == transitions::generation(), covered)
     }
 
-    fn refresh_back_intent(&self, rt: &RuntimeState) -> bool {
-        if let Ok(target) = self.back_target(rt, transitions::generation(), None)
-            && !(target == BackTarget::SaveLoad && rt.custom_saveload.has_confirm())
-        {
-            // Nested PengVIn views can consume Back. Only detach proves a return to Pause.
-            transitions::handoff();
-            return true;
+    fn back_intent(&self, rt: &mut RuntimeState) -> BackIntent {
+        let target = self.back_target(rt, transitions::generation(), None).ok();
+        let confirming = target == Some(BackTarget::SaveLoad)
+            && (rt.custom_saveload.has_confirm() || rt.luau.saveload_has_confirm() != Ok(false));
+        BackIntent::for_page(target, confirming)
+    }
+
+    fn refresh_back_intent(&self, rt: &mut RuntimeState) -> bool {
+        self.back_intent(rt).accepted(transitions::handoff)
+    }
+
+    fn diagnostic_escape(&self, rt: &mut RuntimeState, hold: bool) -> bool {
+        if rt.pending_key_release.is_some() || rt.diagnostic_escape_held.is_some() {
+            return false;
         }
-        false
+        let generation = transitions::generation();
+        let intent = self.back_intent(rt);
+        let send = |m: &ViuiMod, key, down| m.host.input().inject_key(key, down);
+        let ok = if intent == BackIntent::Confirmation {
+            rt.pending_saveload = None;
+            if rt.custom_saveload.has_confirm() {
+                rt.custom_saveload.clear_confirm();
+                true
+            } else {
+                rt.luau.dismiss_saveload_confirm() == Ok(true)
+            }
+        } else {
+            intent.diagnostic_press(
+                || if hold {
+                    send(self, VK_ESCAPE, true)
+                } else {
+                    press_key(&mut rt.pending_key_release, VK_ESCAPE, |key, down| send(self, key, down))
+                },
+                || if generation == transitions::generation() { transitions::handoff(); },
+            )
+        };
+        if ok && hold {
+            // A locally dismissed modal owns repeats and release as well.
+            rt.diagnostic_escape_held = Some(intent);
+        } else if ok && intent != BackIntent::Confirmation {
+            rt.diagnostic_key = Some(send);
+        }
+        ok
     }
 
     fn ui_back(&self, rt: &mut RuntimeState, generation: u64, expected: Option<BackTarget>) -> &'static str {
@@ -1696,10 +1858,11 @@ impl ViuiMod {
         let buttons = self.host.input().pad_state(0).map_or(0, |pad| pad.buttons);
         let cancel = rt.drawer.pad_cancel_edge(buttons);
         let observation = self.hooks.observe_pause_drawer();
-        if cancel && !rt.editor.open && observation == PauseDrawerObservation::Game
-            && self.hooks.is_game_interactive()
-        {
-            self.request_drawer_cancel(rt);
+        if cancel && !rt.editor.open {
+            rt.pending_game_target = None;
+            if observation == PauseDrawerObservation::Game && self.hooks.is_game_interactive() {
+                self.request_drawer_cancel(rt);
+            }
         }
         let owned = self.hooks.is_pause_subdrawer_active();
         let decision = rt.drawer.reconcile(observation, owned, Instant::now());
@@ -1718,22 +1881,10 @@ impl ViuiMod {
     fn tick_pause(&self, rt: &mut RuntimeState, root: bool, game: bool) {
         let generation = transitions::generation();
         let mem = self.host.memory();
-        if !root && !game {
-            rt.live_pause_rows.clear();
-            rt.pause_dashboard.activity = PauseActivitySnapshot::default();
-            rt.pause_dashboard.provider = None;
-            rt.pause_dashboard.reset_focus();
-            rt.pending_pause = None;
-            rt.pending_game_target = None;
-            return;
-        }
-        if rt.editor.open || rt.alert.active {
-            rt.pending_game_target = None;
-        }
         // Never dispatch from the display cache. Reconcile idle rows periodically.
-        if rt.pause_generation != generation
+        if (root || game) && (rt.pause_generation != generation
             || rt.live_pause_rows.is_empty()
-            || rt.last_pause_rows_poll.elapsed() >= Duration::from_millis(75)
+            || rt.last_pause_rows_poll.elapsed() >= Duration::from_millis(75))
         {
             rt.pause_generation = generation;
             rt.pause_dashboard.provider = self.hooks.pause_provider(mem);
@@ -1744,20 +1895,28 @@ impl ViuiMod {
             }
             rt.last_pause_rows_poll = Instant::now();
         }
-        if game && rt.pending_pause.is_none()
-            && let Some(pending) = rt.pending_game_target.take()
-            && Instant::now() < pending.deadline
-        {
-            if let Some(row) = resolve_pending_game_row(&rt.live_pause_rows, pending.action) {
-                if row.actionable() {
-                    rt.pending_pause = Some(Request::new(generation, PauseAction::Row {
-                        row,
-                        from_game: true,
-                    }));
-                }
-            } else {
-                rt.pending_game_target = Some(pending);
+        if rt.pending_game_target.is_some() {
+            // Yielding disables both interaction flags while the same Pause page stays attached.
+            let compatible = !rt.editor.open && !rt.alert.active
+                && self.hooks.is_any_pause_menu_open()
+                && !self.hooks.is_map_open() && !self.hooks.is_settings_open()
+                && !self.hooks.is_saveload_page_active() && !self.hooks.is_help_page_active()
+                && !self.hooks.is_photo_page_active()
+                && game_target_compatible(game, rt.pending_pause.as_ref().map(|req| &req.action), &rt.drawer.pending);
+            if let Some(row) = advance_game_target(
+                &mut rt.pending_game_target, compatible, game && rt.pending_pause.is_none(),
+                &rt.live_pause_rows, Instant::now(),
+            ) {
+                rt.pending_pause = Some(Request::new(generation, PauseAction::Row { row, from_game: true }));
             }
+        }
+        if !root && !game {
+            rt.live_pause_rows.clear();
+            rt.pause_dashboard.activity = PauseActivitySnapshot::default();
+            rt.pause_dashboard.provider = None;
+            rt.pause_dashboard.reset_focus();
+            rt.pending_pause = None;
+            return;
         }
         let Some(mut req) = rt.pending_pause.take() else {
             return;
@@ -1888,7 +2047,9 @@ impl ViuiMod {
                 rt.drawer.pending = DrawerPending::Entry(Instant::now() + DRAWER_TIMEOUT);
                 self.hooks.set_pause_yielding(true);
                 rt.input.set_passive_capture_zone(None);
-                self.hooks.apply_pause_visibility(mem);
+                self.hooks.apply_pause_visibility();
+            } else {
+                rt.pending_game_target = None;
             }
             return;
         }
@@ -2299,11 +2460,13 @@ impl ViuiMod {
                 pending_pack_sync: true,
                 pending_theme_broadcast: true,
                 pending_key_release: None,
+                diagnostic_escape_held: None,
                 diagnostic_key: None,
                 pending_pause: None,
                 pending_game_target: None,
                 drawer: PauseDrawer::default(),
                 pause_generation: 0,
+                last_custom_renderer: None,
                 live_pause_rows: Vec::new(),
                 last_pause_rows_poll: Instant::now() - Duration::from_secs(10),
                 pending_help_select: None,
@@ -2649,6 +2812,11 @@ impl ViuiMod {
     }
 
     pub fn tick(&self, _frame: u32, _dt: f64, player_ready: bool) {
+        self.tick_inner(player_ready);
+        self.hooks.apply_pause_visibility();
+    }
+
+    fn tick_inner(&self, player_ready: bool) {
         let enabled = self.enabled.load(Ordering::Relaxed);
         install_hooks_if_enabled(enabled, || self.hooks.ensure_installed(&self.host));
         if enabled {
@@ -2941,21 +3109,18 @@ impl ViuiMod {
             self.hooks.clear_quick_select_anchors(QuickSelectOwner::Vehicle);
         }
         if menu.is_none() && rt.vehicle_menu.is_some() { rt.input.clear_edges(); }
-        if let Some((generation, action)) = rt.pending_vehicle.take()
-            && let Some(m) = &menu
-            && generation == m.generation && !any_pause && !rt.editor.open && !rt.alert.active
+        if let Some(m) = &menu
+            && !any_pause && !rt.editor.open && !rt.alert.active
         {
-            if self.hooks.quick_select_owner() == QuickSelectOwner::Vehicle {
-                let dispatched = self.hooks.vehicle_event(mem, m, action);
-                if let Some(hash) = m.selection_station(action, &rt.game_state.radio) {
-                    rt.game_state.queue_radio_cmd(RadioCommand::TuneStation { index: None, hash });
-                } else if !dispatched {
-                    // Retry once on the next tick in case a recycled carousel frame just settled.
-                    let _ = dispatched;
-                }
-            } else {
-                rt.pending_vehicle = Some((generation, action));
+            let RuntimeState { pending_vehicle, game_state, .. } = &mut *rt;
+            if let Some(cmd) = dispatch_vehicle_action(pending_vehicle, m, &game_state.radio, |action| {
+                self.hooks.quick_select_owner() == QuickSelectOwner::Vehicle
+                    && self.hooks.vehicle_event(mem, m, action)
+            }) {
+                game_state.queue_radio_cmd(cmd);
             }
+        } else {
+            rt.pending_vehicle = None;
         }
         rt.vehicle_menu = menu;
         {
@@ -3156,8 +3321,7 @@ impl ViuiMod {
                 .set_pengvin_custom_mode(rt.custom_pengvin.enabled, self.host.memory());
         }
 
-        // Keep stock Pause, Settings, and HUD quadrant visibility in sync on the tick thread.
-        self.hooks.apply_pause_visibility(self.host.memory());
+        // Keep HUD quadrant visibility in sync on the tick thread.
         self.hooks
             .sync_modular_hud_visibility(self.host.memory(), effective_modular_hud);
 
@@ -3367,6 +3531,13 @@ impl ViuiMod {
     }
 
     pub fn overlay(&self, surface: &Overlay) {
+        self.hooks.apply_pause_visibility();
+        self.overlay_inner(surface);
+        // Includes idle, alert and photo returns, and curtain settlement during draw.
+        self.hooks.apply_pause_visibility();
+    }
+
+    fn overlay_inner(&self, surface: &Overlay) {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
@@ -3380,6 +3551,7 @@ impl ViuiMod {
         let mut keys = std::mem::take(&mut rt.pending_keys);
         if rt.editor.open { keys = PendingKeys::default(); }
         let menu_generation = transitions::generation();
+        rt.last_custom_renderer = None;
         if self.hooks.is_pause_root_active() {
             transitions::first_overlay_at(menu_generation, enter_ms);
             transitions::first_overlay_lock(menu_generation);
@@ -3550,23 +3722,11 @@ impl ViuiMod {
             (!rt.prompts_bar.entries.is_empty() && (quick_select_vis || hud_vis)) || rt.editor.open;
         let any_plugin_visible = rt.plugins.panels.iter().any(|p| p.visible);
 
-        if !rt.editor.open
-            && !rt.vehicle_panel.open
-            && !rt.radio_panel.open
-            && !weapon_vis
-            && !quick_select_vis
-            && !pause_vis
-            && !wants_submenu
-            && !needs_pack_load
-            && !custom_settings_vis
-            && !settings_pill_vis
-            && !settings_vis
-            && !hud_vis
-            && !curtain_active
-            && minimap.is_none()
-            && !prompts_vis
-            && !any_plugin_visible
-        {
+        let other_visible = rt.editor.open || rt.vehicle_panel.open || rt.radio_panel.open
+            || weapon_vis || quick_select_vis || pause_vis || wants_submenu || needs_pack_load
+            || custom_settings_vis || settings_pill_vis || settings_vis || hud_vis
+            || curtain_active || minimap.is_some() || prompts_vis || any_plugin_visible;
+        if overlay_idle(other_visible, custom_pengvin_vis, pengvin_pill_vis) {
             self.hooks.set_alert_custom_mode(false);
             rt.pending_alert_respond = None;
             self.hooks.set_help_custom_mode(false);
@@ -3656,6 +3816,7 @@ impl ViuiMod {
         let hud_snap = rt.game_state.hud.clone();
 
         let RuntimeState {
+            last_custom_renderer,
             keypad,
             packs,
             input,
@@ -3755,6 +3916,7 @@ impl ViuiMod {
         }
         self.hooks.set_alert_custom_mode(handled);
         if alert_active && !editor.open {
+            if handled { *last_custom_renderer = Some((menu_generation, "alert")); }
             // Suppress both Photo panels behind the native or scripted exit dialog.
             self.hooks.set_photo_custom_mode(photo_active && (handled || alert.is_photo_exit()));
             luau.photo_capture_zone = None;
@@ -3809,6 +3971,9 @@ impl ViuiMod {
                 if let Some(action) = photo_action(output.action) {
                     photo_actions.push((tab, action));
                 }
+            }
+            if handled || custom_photo.enabled {
+                *last_custom_renderer = Some((menu_generation, "photo"));
             }
             self.hooks.set_photo_custom_mode(handled || custom_photo.enabled);
             input.set_passive_capture_zone(*photo_zone);
@@ -4199,12 +4364,15 @@ impl ViuiMod {
         if pause_root_rendered {
             transitions::first_render(menu_generation);
         }
-        let mut custom_menu_rendered = pause_root_rendered
-            || replace_saveload
-            || replace_help
-            || replace_game;
+        let mut renderer = if replace_saveload { Some("saveload") }
+            else if replace_help { Some("help") }
+            else if replace_game { Some("game") }
+            else if pause_root_rendered { Some("pause") }
+            else { None };
+        custom_settings.clear_list_diagnostics();
+        custom_pengvin.clear_list_diagnostics();
         if (custom_settings_vis || custom_pengvin_vis) && !editor.open {
-            custom_menu_rendered = true;
+            renderer = Some(if custom_pengvin_vis { "pengvin" } else { "settings" });
             let host_page = custom_pengvin_vis;
             let menu = if host_page { &mut *custom_pengvin } else { &mut *custom_settings };
             let owner = if host_page { KeyOwner::Pengvin } else { KeyOwner::Settings };
@@ -4286,7 +4454,7 @@ impl ViuiMod {
 
         // Seamless transition curtain during inter-page swaps so raw blurred frames never flash.
         if curtain_active {
-            if custom_menu_rendered {
+            if renderer.is_some() {
                 transitions::settle_curtain(menu_generation, true, pause_root_rendered);
             } else if !luau.render_transition(surface, fonts, svg_atlas, timing, pointer, &theme) {
                 surface.rect(
@@ -4299,6 +4467,9 @@ impl ViuiMod {
                 );
             }
         }
+
+        *last_custom_renderer = renderer.or(curtain_active.then_some("curtain"))
+            .map(|name| (menu_generation, name));
 
         // 2. Interactive Vehicle Control Panel.
         if vehicle_panel.open {
@@ -4336,7 +4507,7 @@ impl ViuiMod {
                 if !actions.iter().any(|a| matches!(a, LuauAction::VehicleMenu(_)))
                     && let Some(a) = menu.pointer_action(pointer, surface.width, surface.height, false)
                 {
-                    *pending_vehicle = Some((menu.generation, a));
+                    *pending_vehicle = PendingVehicle::new(menu, a);
                 }
                 luau_actions_queue.extend(actions);
                 anchors
@@ -4344,7 +4515,7 @@ impl ViuiMod {
                 if let Some(cmd) = menu.favorite_action(pointer, surface.width, surface.height, &radio_snap) {
                     game_state.queue_radio_cmd(cmd);
                 } else if let Some(a) = menu.pointer_action(pointer, surface.width, surface.height, true) {
-                    *pending_vehicle = Some((menu.generation, a));
+                    *pending_vehicle = PendingVehicle::new(menu, a);
                 }
                 VehicleMenuRenderer::render(surface, fonts, &theme, menu, pointer, &radio_snap)
             };
@@ -4465,7 +4636,7 @@ impl ViuiMod {
                     if owner == QuickSelectOwner::Vehicle && let Some(menu) = vehicle_menu
                         && menu.allows(action)
                     {
-                        *pending_vehicle = Some((menu.generation, action));
+                        *pending_vehicle = PendingVehicle::new(menu, action);
                     }
                 }
                 LuauAction::ToggleTab | LuauAction::ActivateItem | LuauAction::UseHealth => {
@@ -4775,9 +4946,9 @@ impl ViuiMod {
     pub fn on_gamepad(&self, slot: u32, connected: bool, pad: &mut Pad) -> u32 {
         if pad_back_edge(&self.pad_back_held, slot, connected, pad.buttons)
             && self.enabled.load(Ordering::Relaxed)
-            && let Ok(rt) = self.rt.lock()
+            && let Ok(mut rt) = self.rt.lock()
         {
-            self.refresh_back_intent(&rt);
+            self.refresh_back_intent(&mut rt);
         }
         0 // Observe the press without masking native Back.
     }
@@ -4835,7 +5006,7 @@ impl ViuiMod {
         if vk == VK_ESCAPE && down && repeats == 0 && !rt.editor.open && !self.hooks.is_map_open()
             && !self.hooks.is_alert_active()
         {
-            if !self.refresh_back_intent(&rt)
+            if !self.refresh_back_intent(&mut rt)
                 && !self.hooks.is_any_pause_menu_open() && !rt.radio_panel.open
                 && !rt.weapon_panel.open && !rt.vehicle_panel.open
             {
@@ -5049,11 +5220,14 @@ impl ViuiMod {
                 return true;
             }
         }
-        if drawer_cancel_key(vk, down, repeats) && !rt.editor.open && self.hooks.is_game_interactive() {
-            // The next tick samples the native owner before dispatch. Never inject or eat Back.
-            transitions::handoff();
-            self.request_drawer_cancel(&mut rt);
-            return false;
+        if drawer_cancel_key(vk, down, repeats) && !rt.editor.open {
+            rt.pending_game_target = None;
+            if self.hooks.is_game_interactive() {
+                // The next tick samples the native owner before dispatch. Never inject or eat Back.
+                transitions::handoff();
+                self.request_drawer_cancel(&mut rt);
+                return false;
+            }
         }
 
         // Direct `0`–`9` weapon slot equip & wheel contextual shortcuts while open.
@@ -5893,24 +6067,7 @@ fn register_console_commands(host: &Host, session: usize) {
                         "is_convertible": v.is_convertible,
                     },
                     "radio_library": r.library_status(),
-                    "radio": {
-                        "has_radio": r.has_radio,
-                        "radio_on": r.radio_on,
-                        "paused": r.paused,
-                        "active_index": r.active_index,
-                        "active_hash": format!("{:#010x}", r.active_hash),
-                        "playing_hash": r.playing_hash.map(|h| format!("{h:#010x}")),
-                        "tuned_hash": r.tuned_hash.map(|h| format!("{h:#010x}")),
-                        "volume": r.volume,
-                        "track_time_s": r.track_time_s,
-                        "track_duration_s": r.track_duration_s,
-                        "track_sound_hash": format!("{:#010x}", r.track_sound_hash),
-                        "now_playing": r.now_playing,
-                        "station_count": r.stations.len(),
-                        "station_names": r.stations.iter().take(12).map(|s| s.name.as_str()).collect::<Vec<_>>(),
-                        "last_tune_debug": r.last_tune_debug,
-                        "favorites_count": rt.radio_panel.favorites().len(),
-                    },
+                    "radio": r.panel_status(rt.radio_panel.favorites().len()),
                     "weapons": {
                         "ready": w.ready,
                         "current_hash": format!("{:#010x}", w.current_hash),
@@ -6382,7 +6539,18 @@ fn register_console_commands(host: &Host, session: usize) {
             with_live(session, |m| {
                 let act = args.first().copied().unwrap_or("on");
                 if act == "diag" {
-                    return Ok(m.hooks.pause_diag(m.host.memory()).to_string());
+                    let generation = transitions::generation();
+                    let mut diag = m.hooks.pause_diag(m.host.memory());
+                    let rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
+                    let mode = rt.input.active_mode();
+                    diag["input_mode"] = serde_json::json!(mode);
+                    diag["cursor_captured"] = m.focus_state(&rt, mode).cursor_captured.into();
+                    diag["last_custom_renderer"] = rt.last_custom_renderer
+                        .filter(|(g, _)| *g == generation).map(|(_, name)| name).into();
+                    if generation != transitions::generation() {
+                        return Err("pause generation changed during snapshot".to_owned());
+                    }
+                    return Ok(diag.to_string());
                 }
                 if act == "diag-tree" {
                     let tree = m.hooks.pause_tree_diag(m.host.memory());
@@ -6447,6 +6615,7 @@ fn register_console_commands(host: &Host, session: usize) {
                             "exit" => PauseNavTarget::ExitGame,
                             other => return Err(format!("unknown pause nav '{other}'")),
                         };
+                        rt.pending_game_target = None;
                         rt.pending_pause = Some(Request::menu(PauseAction::Navigate(target)));
                         return Ok(format!("queued pause nav {target:?}"));
                     }
@@ -6797,6 +6966,18 @@ fn register_console_commands(host: &Host, session: usize) {
                 // Host injection runs *after* mod capture. Offer keypad taps and
                 // holds to the physical edge handler before falling back to the title.
                 if let Some((vk, down)) = diagnostic_hold(name) {
+                    if vk == VK_ESCAPE {
+                        let mut rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
+                        let ok = if down {
+                            m.diagnostic_escape(&mut rt, true)
+                        } else {
+                            let local = matches!(rt.diagnostic_escape_held, None | Some(BackIntent::Confirmation));
+                            let released = local || m.host.input().inject_key(vk, false);
+                            if released { rt.diagnostic_escape_held = None; }
+                            released
+                        };
+                        return Ok(format!("injected {name} ok={ok}"));
+                    }
                     let taken = if keypad_input::mapped(vk) {
                         let mut rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
                         m.keypad_key(&mut rt, vk, down, 0, true)
@@ -6832,6 +7013,10 @@ fn register_console_commands(host: &Host, session: usize) {
                         return Ok(format!("injected vk={vk:#04x} ok=true"));
                     }
                     return Err(format!("keypad queue full for vk={vk:#04x}"));
+                }
+                if vk == VK_ESCAPE {
+                    let ok = m.diagnostic_escape(&mut rt, false);
+                    return Ok(format!("injected vk={vk:#04x} ok={ok}"));
                 }
                 let send = |m: &ViuiMod, key, down| m.host.input().inject_key(key, down);
                 let ok = press_key(&mut rt.pending_key_release, vk, |key, down| send(m, key, down));
@@ -7054,26 +7239,7 @@ fn register_console_commands(host: &Host, session: usize) {
         move |_args| {
             with_live(session, |m| {
                 let rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
-                let st = rt.luau.status();
-                serde_json::to_string(&serde_json::json!({
-                    "pack_id": st.pack_id,
-                    "loaded": st.loaded,
-                    "has_wheel_hook": st.has_wheel_hook,
-                    "has_hud_hook": st.has_hud_hook,
-                    "has_radio_hook": st.has_radio_hook,
-                    "has_minimap_hook": st.has_minimap_hook,
-                    "has_prompts_hook": st.has_prompts_hook,
-                    "has_pause_hook": st.has_pause_hook,
-                    "has_game_hook": st.has_game_hook,
-                    "has_help_hook": st.has_help_hook,
-                    "has_saveload_hook": st.has_saveload_hook,
-                    "has_alert_hook": st.has_alert_hook,
-                    "has_photo_hook": st.has_photo_hook,
-                    "has_settings_hook": st.has_settings_hook,
-                    "frames_rendered": st.frames_rendered,
-                    "last_error": st.last_error,
-                }))
-                .map_err(|e| e.to_string())
+                serde_json::to_string(&rt.luau.status()).map_err(|e| e.to_string())
             })
         },
     );
@@ -7315,11 +7481,8 @@ fn register_console_commands(host: &Host, session: usize) {
         move |_args| {
             with_live(session, |m| {
                 let rt = m.rt.lock().map_err(|_| "lock poisoned".to_owned())?;
-                let snap = if m.hooks.settings_is_pengvin() {
-                    &rt.custom_pengvin.snapshot
-                } else {
-                    &rt.custom_settings.snapshot
-                };
+                let menu = if m.hooks.settings_is_pengvin() { &rt.custom_pengvin } else { &rt.custom_settings };
+                let snap = &menu.snapshot;
                 let tabs: Vec<serde_json::Value> = snap
                     .tabs
                     .iter()
@@ -7364,7 +7527,7 @@ fn register_console_commands(host: &Host, session: usize) {
                     "vm_ptr": format!("{:#x}", snap.vm_ptr),
                     "active_tab": snap.active_tab,
                     "is_pengvin": snap.is_pengvin,
-                    "interaction": if snap.is_pengvin { rt.custom_pengvin.diagnostics() } else { rt.custom_settings.diagnostics() },
+                    "interaction": menu.diagnostics(m.host.input().window_focused()),
                     "tabs": tabs,
                     "sections": sections,
                 })
@@ -7792,6 +7955,76 @@ mod tests {
         assert!(pad_back_edge(&held, 1, true, PAD_B));
         assert!(!pad_back_edge(&held, 0, true, 0));
         assert!(pad_back_edge(&held, 0, true, PAD_B));
+    }
+
+    #[test]
+    fn pengvin_custom_only_frame_reaches_renderer() {
+        assert!(!overlay_idle(false, true, false));
+    }
+
+    #[test]
+    fn pengvin_stock_pill_only_frame_reaches_renderer() {
+        assert!(!overlay_idle(false, false, true));
+    }
+
+    #[test]
+    fn idle_frame_without_visible_surfaces_still_returns() {
+        assert!(overlay_idle(false, false, false));
+        assert!(!overlay_idle(true, false, false));
+    }
+
+    #[test]
+    fn diagnostic_escape_arms_same_submenu_handoff_as_physical() {
+        for target in [BackTarget::Settings, BackTarget::Pengvin, BackTarget::Help,
+            BackTarget::Photo, BackTarget::SaveLoad] {
+            let intent = BackIntent::for_page(Some(target), false);
+            let (mut physical, mut diagnostic) = (0, 0);
+            assert!(intent.accepted(|| physical += 1));
+            assert!(intent.diagnostic_press(|| true, || diagnostic += 1));
+            assert_eq!((physical, diagnostic), (1, 1));
+            assert!(!intent.diagnostic_press(|| false, || diagnostic += 1));
+            assert_eq!(diagnostic, 1);
+        }
+    }
+
+    #[test]
+    fn diagnostic_escape_does_not_double_dispatch() {
+        let mut pending = None;
+        let mut edges = Vec::new();
+        let mut handoffs = 0;
+        let intent = BackIntent::for_page(Some(BackTarget::Help), false);
+        for expected in [true, false] {
+            assert_eq!(intent.diagnostic_press(
+                || press_key(&mut pending, VK_ESCAPE, |key, down| {
+                    edges.push((key, down));
+                    true
+                }),
+                || handoffs += 1,
+            ), expected);
+        }
+        release_key(&mut pending, |key, down| {
+            edges.push((key, down));
+            true
+        });
+        assert_eq!(edges, [(VK_ESCAPE, true), (VK_ESCAPE, false)]);
+        assert_eq!(handoffs, 1);
+    }
+
+    #[test]
+    fn saveload_confirmation_does_not_arm_native_exit() {
+        let intent = BackIntent::for_page(Some(BackTarget::SaveLoad), true);
+        assert!(intent.accepted(|| panic!("unexpected handoff")));
+        assert!(!intent.diagnostic_press(|| panic!("unexpected injection"), || panic!("handoff")));
+    }
+
+    #[test]
+    fn nested_options_back_does_not_force_pause_root() {
+        let intent = BackIntent::for_page(Some(BackTarget::Pengvin), false);
+        let mut handoffs = 0;
+        assert!(intent.diagnostic_press(|| true, || handoffs += 1));
+        assert_eq!(handoffs, 1);
+        let mut drawer = PauseDrawer::default();
+        assert!(drawer.reconcile(PauseDrawerObservation::Covered, false, Instant::now()).yielding);
     }
 
     #[test]
@@ -8464,6 +8697,126 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_tune_requires_dispatch_and_retries_only_within_the_same_scene() {
+        let menu = vehicle_menu::tests::snapshot(vehicle_menu::VehicleMenuTab::Radio);
+        let mut radio = state::RadioSnapshot::default();
+        radio.stations.push(state::RadioStationEntry { index: 0, hash: 42, name: "Test".into() });
+        let cell = menu.cells.iter()
+            .find(|c| c.intersects_viewport && Some(c.id) != menu.centered_cell).unwrap();
+        let action = vehicle_menu::MenuAction::Select(cell.id, Some(42));
+        assert_eq!(menu.selection_station(action, &radio), Some(42));
+        let click = PendingVehicle::new(&menu, action).unwrap();
+        let mut pending = Some(click);
+        for left in (0..VEHICLE_RETRIES).rev() {
+            assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
+            assert_eq!(pending, Some(PendingVehicle { retries_left: left, ..click }));
+        }
+        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
+        assert!(pending.is_none());
+
+        pending = Some(click);
+        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
+        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| true),
+            Some(RadioCommand::TuneStation { index: None, hash: 42 }));
+        assert!(pending.is_none());
+        pending = Some(PendingVehicle { generation: menu.generation + 1, ..click });
+        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| panic!("stale click")), None);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn vehicle_retry_rejects_recycled_cell_in_same_generation() {
+        let mut menu = vehicle_menu::tests::snapshot(vehicle_menu::VehicleMenuTab::Radio);
+        let mut radio = state::RadioSnapshot::default();
+        radio.stations.push(state::RadioStationEntry { index: 0, hash: 42, name: "Test".into() });
+        let id = menu.cells.iter().find(|c| c.intersects_viewport && Some(c.id) != menu.centered_cell).unwrap().id;
+        let action = vehicle_menu::MenuAction::Select(id, Some(42));
+        let mut pending = PendingVehicle::new(&menu, action);
+        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
+        assert_eq!(pending.unwrap().generation, menu.generation);
+        menu.cells[id - 1].texture_key ^= 1;
+        assert_eq!(menu.selection_station(action, &radio), Some(42));
+        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| panic!("recycled item")), None);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn vehicle_retry_rejects_changed_center_binding_without_explicit_station() {
+        let mut menu = vehicle_menu::tests::snapshot(vehicle_menu::VehicleMenuTab::Radio);
+        let radio = state::RadioSnapshot::default();
+        let action = vehicle_menu::MenuAction::Select(menu.centered_cell.unwrap(), None);
+        menu.carousel_hash = Some(42);
+        let mut pending = PendingVehicle::new(&menu, action);
+        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| false), None);
+        assert!(pending.is_some());
+        menu.carousel_hash = Some(43);
+        assert_eq!(dispatch_vehicle_action(&mut pending, &menu, &radio, |_| panic!("changed station")), None);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn game_target_requires_game_or_an_active_entry() {
+        let now = Instant::now();
+        let navigate = PauseAction::Navigate(PauseNavTarget::Game);
+        let enter = PauseAction::Enter(fwui_hooks::test_pause_core(1));
+        for (game, action, drawer, retained) in [
+            (false, None, DrawerPending::None, false),
+            (false, None, DrawerPending::TimedOut, false),
+            (false, Some(&navigate), DrawerPending::None, true),
+            (false, Some(&enter), DrawerPending::None, true),
+            (false, None, DrawerPending::Entry(now + DRAWER_TIMEOUT), true),
+            (true, None, DrawerPending::None, true),
+        ] {
+            let mut pending = Some(Request::new(1, PauseNavTarget::SaveGame));
+            let compatible = game_target_compatible(game, action, &drawer);
+            assert!(advance_game_target(&mut pending, compatible, game, &[], now).is_none());
+            assert_eq!(pending.is_some(), retained);
+        }
+    }
+
+    #[test]
+    fn game_target_survives_yield_and_waits_for_an_actionable_row() {
+        let mut pending = Some(Request::new(1, PauseNavTarget::SaveGame));
+        let now = Instant::now();
+        let deadline = pending.as_ref().unwrap().deadline;
+        let mut save = fwui_hooks::test_pause_core(1);
+        save.kind = PauseRowKind::GameSubdrawer;
+        save.game_action = Some("save");
+        save.event_hash = 1;
+        save.flow_ctx = 0x10000;
+        let rows = std::slice::from_ref(&save);
+        let mut drawer = PauseDrawer { pending: DrawerPending::Entry(now + DRAWER_TIMEOUT), ..Default::default() };
+        use PauseDrawerObservation::*;
+        for observation in [Root, Covered, Unknown] {
+            let decision = drawer.reconcile(observation, false, now);
+            assert!(decision.yielding && !decision.owned);
+            assert!(advance_game_target(&mut pending, true, decision.owned, rows, now).is_none());
+            assert_eq!(pending.as_ref().unwrap().deadline, deadline);
+        }
+        let game = drawer.reconcile(Game, false, now);
+        assert!(game.owned && !game.yielding);
+        assert!(advance_game_target(&mut pending, true, true, &[], now).is_none());
+        save.enabled_153 = false;
+        assert!(advance_game_target(&mut pending, true, true, &[save.clone()], now).is_none());
+        assert_eq!(pending.as_ref().unwrap().deadline, deadline);
+        save.enabled_153 = true;
+        assert_eq!(advance_game_target(&mut pending, true, true, &[save], now).unwrap().id, 1);
+        assert!(pending.is_none());
+    }
+
+    #[test]
+    fn game_target_clears_on_dismissal_or_expiry_even_while_yielding() {
+        let now = Instant::now();
+        for (compatible, ready) in [(false, false), (true, false), (true, true)] {
+            let request = Request::new(1, PauseNavTarget::LoadGame);
+            let tick = if compatible { request.deadline } else { now };
+            let mut pending = Some(request);
+            assert!(advance_game_target(&mut pending, compatible, ready, &[], tick).is_none());
+            assert!(pending.is_none());
+        }
+    }
+
+    #[test]
     fn game_subdrawer_target_chaining_resolves_only_matching_live_row() {
         assert!(is_game_subdrawer_target(PauseNavTarget::SaveGame));
         assert!(is_game_subdrawer_target(PauseNavTarget::LoadGame));
@@ -8498,6 +8851,26 @@ fn game_subdrawer_action(target: PauseNavTarget) -> Option<&'static str> {
 
 fn is_game_subdrawer_target(target: PauseNavTarget) -> bool {
     game_subdrawer_action(target).is_some()
+}
+
+fn advance_game_target(
+    pending: &mut Option<Request<PauseNavTarget>>,
+    compatible: bool,
+    game_ready: bool,
+    rows: &[PauseRowInfo],
+    now: Instant,
+) -> Option<PauseRowInfo> {
+    let target = pending.as_ref()?;
+    if !compatible || now >= target.deadline {
+        *pending = None;
+        return None;
+    }
+    if !game_ready {
+        return None;
+    }
+    let row = resolve_pending_game_row(rows, target.action).filter(PauseRowInfo::actionable)?;
+    *pending = None;
+    Some(row)
 }
 
 fn resolve_pending_game_row(

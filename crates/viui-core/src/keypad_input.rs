@@ -52,11 +52,26 @@ enum State {
     #[default]
     Idle,
     WaitingCommit {
+        receiver: u64,
         selected: u32,
         baseline_mut_cnt: u32,
         ticks_waited: u8,
     },
     ReleaseTick,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputError {
+    Enqueue(&'static str),
+    Commit(&'static str),
+}
+
+impl InputError {
+    fn message(self) -> &'static str {
+        match self {
+            Self::Enqueue(message) | Self::Commit(message) => message,
+        }
+    }
 }
 
 pub(crate) struct KeypadInput {
@@ -71,7 +86,7 @@ pub(crate) struct KeypadInput {
     injected_count: u64,
     completed_count: u64,
     timeout_count: u64,
-    last_error: Option<&'static str>,
+    last_error: Option<InputError>,
 }
 
 impl Default for KeypadInput {
@@ -103,7 +118,7 @@ impl KeypadInput {
 
     fn enqueue(&mut self, value: u32) -> bool {
         if self.queue.len() == CAPACITY {
-            self.last_error = Some("queue full");
+            self.last_error = Some(InputError::Enqueue("queue full"));
             return false;
         }
         self.queue.push_back(value);
@@ -158,6 +173,7 @@ impl KeypadInput {
     fn reset(&mut self) {
         self.active.store(false, Ordering::Release);
         self.snapshot = None;
+        self.last_error = None;
         self.state = State::Idle;
         self.queue.clear();
         // Keep ownership of any already consumed key until its matching release.
@@ -184,7 +200,13 @@ impl KeypadInput {
             self.reset();
             return;
         };
-        if self.snapshot.is_some_and(|s| s.owner != snapshot.owner) {
+        let expected_receiver = match self.state {
+            State::WaitingCommit { receiver, .. } => Some(receiver),
+            _ => self.snapshot.map(|s| s.receiver),
+        };
+        if expected_receiver.is_some_and(|receiver| receiver != snapshot.receiver)
+            || self.snapshot.is_some_and(|s| s.owner != snapshot.owner)
+        {
             self.reset();
         }
         self.active.store(true, Ordering::Release);
@@ -198,14 +220,15 @@ impl KeypadInput {
                             snapshot.col = selected % 3;
                             snapshot.row = selected / 3;
                             self.state = State::WaitingCommit {
+                                receiver: snapshot.receiver,
                                 selected,
                                 baseline_mut_cnt: snapshot.mut_cnt,
                                 ticks_waited: 0,
                             };
                         }
                         Err(error) => {
-                            self.last_error = Some(error);
                             self.reset();
+                            self.last_error = Some(InputError::Commit(error));
                             return;
                         }
                     }
@@ -215,17 +238,21 @@ impl KeypadInput {
                 selected,
                 baseline_mut_cnt,
                 ticks_waited,
+                ..
             } => {
                 *ticks_waited += 1;
                 if snapshot.mut_cnt != *baseline_mut_cnt {
                     self.completed_count += 1;
+                    if matches!(self.last_error, Some(InputError::Commit(_))) {
+                        self.last_error = None;
+                    }
                     self.state = State::ReleaseTick;
                 } else if *ticks_waited >= TIMEOUT {
                     self.timeout_count += 1;
                     if matches!(*selected, BUTTON_BACKSPACE | BUTTON_CLEAR) {
-                        self.last_error = Some("commit timeout (edit key no-op)");
+                        self.last_error = Some(InputError::Commit("commit timeout (edit key no-op)"));
                     } else {
-                        self.last_error = Some("commit timeout (queue cancelled)");
+                        self.last_error = Some(InputError::Commit("commit timeout (queue cancelled)"));
                         self.queue.clear();
                     }
                     self.state = State::ReleaseTick;
@@ -259,7 +286,7 @@ impl KeypadInput {
                 return Err("expected digits, bs or c".into());
             };
             if self.queue.len() + values.len() == CAPACITY {
-                self.last_error = Some("queue full");
+                self.last_error = Some(InputError::Enqueue("queue full"));
                 return Err("queue full".into());
             }
             values.push(button(vk).unwrap());
@@ -295,7 +322,7 @@ impl KeypadInput {
             "last_button_d8": s.map(|s| s.last_button_d8), "limit_len": s.map(|s| s.limit_len),
             "enqueued_count": self.enqueued_count, "injected_count": self.injected_count,
             "completed_count": self.completed_count, "timeout_count": self.timeout_count,
-            "last_error": self.last_error,
+            "last_error": self.last_error.map(InputError::message),
         })
         .to_string())
     }
@@ -488,6 +515,7 @@ mod tests {
 
     fn sample(mut_cnt: u32) -> KeypadSnapshot {
         KeypadSnapshot {
+            receiver: 0x10000,
             mut_cnt,
             limit_len: 4,
             ..Default::default()
@@ -513,6 +541,7 @@ mod tests {
         assert_eq!(
             input.state,
             State::WaitingCommit {
+                receiver: sample(baseline).receiver,
                 selected: expected,
                 baseline_mut_cnt: baseline,
                 ticks_waited: 0
@@ -592,7 +621,7 @@ mod tests {
             observe(&mut input, Some(sample(0)));
         }
         assert_eq!(input.timeout_count, 1);
-        assert_eq!(input.last_error, Some("commit timeout (edit key no-op)"));
+        assert_eq!(input.last_error, Some(InputError::Commit("commit timeout (edit key no-op)")));
         assert_eq!(input.queue.len(), 4);
         assert_eq!(input.state, State::ReleaseTick);
         observe(&mut input, Some(sample(0)));
@@ -642,6 +671,20 @@ mod tests {
     }
 
     #[test]
+    fn commit_completion_preserves_newer_enqueue_error_until_reset() {
+        let mut input = active();
+        input.send("5", true).unwrap();
+        press(&mut input, 0, 4);
+        input.send(&"1".repeat(CAPACITY), true).unwrap();
+        assert!(input.send("2", true).is_err());
+        observe(&mut input, Some(sample(1)));
+        assert_eq!(input.completed_count, 1);
+        assert_eq!(input.last_error, Some(InputError::Enqueue("queue full")));
+        input.reset();
+        assert_eq!(input.last_error, None);
+    }
+
+    #[test]
     fn empty_backspace_timeout_releases_and_allows_next_digit() {
         let mut input = active();
         input.command(&["send", "bs0"], true).unwrap();
@@ -656,6 +699,22 @@ mod tests {
         assert_eq!(input.state, State::ReleaseTick);
         observe(&mut input, Some(sample(0)));
         press(&mut input, 0, 10);
+        assert_eq!(input.last_error, Some(InputError::Commit("commit timeout (edit key no-op)")));
+        observe(&mut input, Some(sample(1)));
+        assert_eq!(input.completed_count, 1);
+        assert_eq!(input.last_error, None);
+    }
+
+    #[test]
+    fn receiver_swap_cancels_an_inflight_commit_even_if_mutation_count_changed() {
+        let mut input = active();
+        input.send("12", true).unwrap();
+        press(&mut input, 0, 0);
+        observe(&mut input, Some(KeypadSnapshot { receiver: 0x20000, ..sample(1) }));
+        assert_eq!(input.completed_count, 0);
+        assert!(input.queue.is_empty());
+        assert_eq!(input.state, State::Idle);
+        assert!(input.accepting(true));
     }
 
     #[test]
@@ -670,7 +729,7 @@ mod tests {
         assert_eq!(input.completed_count, 0);
         assert!(input.queue.is_empty());
         assert_eq!(input.state, State::ReleaseTick);
-        assert_eq!(input.last_error, Some("commit timeout (queue cancelled)"));
+        assert_eq!(input.last_error, Some(InputError::Commit("commit timeout (queue cancelled)")));
     }
 
     #[test]
@@ -730,7 +789,7 @@ mod tests {
         assert_eq!(input.key_with_result(VK_NUMPAD0, true, 0, true, false), (true, false));
         assert_eq!(input.queue.len(), CAPACITY);
         assert_eq!(input.enqueued_count, CAPACITY as u64);
-        assert_eq!(input.last_error, Some("queue full"));
+        assert_eq!(input.last_error, Some(InputError::Enqueue("queue full")));
     }
 
     #[test]
@@ -748,10 +807,12 @@ mod tests {
             writes,
             [(0x78, 10), (0x10, 1), (0x14, 3), (0x10, 0), (0x78, 0)]
         );
-        assert_eq!(input.last_error, Some("selection write failed"));
+        assert_eq!(input.last_error, Some(InputError::Commit("selection write failed")));
         assert!(!input.accepting(true));
         assert!(input.queue.is_empty());
         assert_eq!(input.injected_count, 0);
+        input.reset();
+        assert_eq!(input.last_error, None);
     }
 
     #[test]

@@ -44,6 +44,10 @@ pub struct InputRouter {
 }
 
 impl InputRouter {
+    pub(crate) fn active_mode(&self) -> InputMode {
+        self.active_mode
+    }
+
     /// Check both the last arbitration and any panel that opened between ticks.
     pub fn keypad_available(&self, focused: bool, exclusive: bool, mode: InputMode) -> bool {
         focused

@@ -456,6 +456,7 @@ pub struct RadioSnapshot {
     pub playing_hash: Option<u32>,
     pub tuned_hash: Option<u32>,
     pub retuning: bool,
+    pub retuning_native_available: bool,
     pub volume: f32,
     pub track_time_s: f32,
     pub track_clock_unavailable: bool,
@@ -1452,9 +1453,34 @@ impl RadioSnapshot {
         )
     }
 
+    pub fn panel_status(&self, favorites_count: usize) -> serde_json::Value {
+        serde_json::json!({
+            "has_radio": self.has_radio,
+            "retuning": self.retuning,
+            "retuning_native_available": self.retuning_native_available,
+            "radio_on": self.radio_on,
+            "paused": self.paused,
+            "active_index": self.active_index,
+            "active_hash": format!("{:#010x}", self.active_hash),
+            "playing_hash": self.playing_hash.map(|h| format!("{h:#010x}")),
+            "tuned_hash": self.tuned_hash.map(|h| format!("{h:#010x}")),
+            "volume": self.volume,
+            "track_time_s": self.track_time_s,
+            "track_duration_s": self.track_duration_s,
+            "track_sound_hash": format!("{:#010x}", self.track_sound_hash),
+            "now_playing": self.now_playing,
+            "station_count": self.stations.len(),
+            "station_names": self.stations.iter().take(12).map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            "last_tune_debug": self.last_tune_debug,
+            "favorites_count": favorites_count,
+        })
+    }
+
     pub fn library_status(&self) -> serde_json::Value {
         serde_json::json!({
             "favorites_count": self.library.favorites.len(),
+            "retuning": self.retuning,
+            "retuning_native_available": self.retuning_native_available,
             "playlists_count": self.library.playlists.len(),
             "playback_state": self.playback_state(),
             "playlist_id": self.playlist_id,
@@ -2491,8 +2517,8 @@ impl GameStateProvider {
                 .then(|| call_u32(natives, H_GET_ENTITY_TUNED_RADIO_STATION, &veh))
                 .flatten()
         });
-        let retuning = natives.exists(H_IS_RADIO_RETUNING)
-            && call_bool(natives, H_IS_RADIO_RETUNING, &[]);
+        let retuning_native_available = natives.exists(H_IS_RADIO_RETUNING);
+        let retuning = retuning_native_available && call_bool(natives, H_IS_RADIO_RETUNING, &[]);
         if let Some(veh) = veh {
             if natives.exists(H_GET_ENTITY_RADIO_IS_ON)
                 // ABI verified 0x144bf3ff0: entity [u64; 2], bool raw_state -> bool (virtual +0x68 when false).
@@ -2630,6 +2656,7 @@ impl GameStateProvider {
             playing_hash,
             tuned_hash,
             retuning,
+            retuning_native_available,
             volume,
             track_time_s,
             track_clock_unavailable,
@@ -5782,6 +5809,19 @@ mod tests {
         assert_eq!(c.cursor, Some(1));
         c.advance(&r.library, None, true, false);
         assert_eq!(c.pending, Some(0));
+    }
+
+    #[test]
+    fn radio_status_distinguishes_idle_from_unavailable_retuning() {
+        for (available, retuning) in [(false, false), (true, false), (true, true)] {
+            let radio = RadioSnapshot {
+                retuning, retuning_native_available: available, ..Default::default()
+            };
+            for status in [radio.panel_status(0), radio.library_status()] {
+                assert_eq!(status["retuning"], retuning);
+                assert_eq!(status["retuning_native_available"], available);
+            }
+        }
     }
 
     #[test]

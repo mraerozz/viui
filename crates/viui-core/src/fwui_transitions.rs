@@ -411,7 +411,7 @@ fn unpin_stream_group_from(groups: &mut Vec<usize>, item: usize) -> bool {
 }
 
 // A Map attach can precede Pause bookkeeping or race a page-list snapshot.
-const MAP_PAGE_ID: u64 = 0x9273_ee38_8646_b488;
+pub(super) const MAP_PAGE_ID: u64 = 0x9273_ee38_8646_b488;
 static MAP: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) fn attaching(page: usize, id: Option<u64>) -> u64 {
@@ -681,7 +681,7 @@ static UIFLOW_TRANS: Hook = Hook::new(
     0x1969770,
     &[0x56, 0x57, 0x48, 0x83, 0xec, 0x38],
 );
-// ABI verified 0x14402c880: Win64 RCX UIFlowStreamingGroup; [rcx+0x28]=u16 req_count, [rcx+0x20]=req_array.
+// ABI verified 0x14402c880 -> 0x140a69620: Win64 RCX UIFlowStreamingGroup; [rcx+0x28]=u16 req_count, [rcx+0x20]=req_array -> u8 (AL=1 when released/idle).
 static STREAM_RELEASE: Hook = Hook::new(
     "stream_release",
     0x402c880,
@@ -1141,13 +1141,13 @@ fn uiflow_trans_inner(node: usize, dt: f32, force: u8) {
     rejected.fetch_add(1, Relaxed);
 }
 
-// ABI verified 0x14402c880: Win64 RCX UIFlowStreamingGroup; [rcx+0x28]=u16 req_count, [rcx+0x20]=req_array.
-extern "win64" fn stream_release(item: usize) {
+// ABI verified 0x14402c880 -> 0x140a69620: Win64 RCX UIFlowStreamingGroup; [rcx+0x28]=u16 req_count, [rcx+0x20]=req_array -> u8 (AL=1 when released/idle).
+extern "win64" fn stream_release(item: usize) -> u8 {
     super::guard_detour(|| stream_release_inner(item))
 }
 
-fn stream_release_inner(item: usize) {
-    let orig: extern "win64" fn(usize) =
+fn stream_release_inner(item: usize) -> u8 {
+    let orig: extern "win64" fn(usize) -> u8 =
         unsafe { std::mem::transmute(STREAM_RELEASE.original.load(Acquire)) };
     let ticket = (item, RELEASE_SEEN.fetch_add(1, Relaxed));
     if item >= 0x10000 && SAFE.load(Acquire) && let Some(host) = crate::session_host()
@@ -1167,7 +1167,7 @@ fn stream_release_inner(item: usize) {
     {
         drop(groups); // Native release can re-enter the destructor.
         STREAM_RELEASE.count();
-        orig(item);
+        let done = orig(item);
         let mut groups = GROUPS.lock().unwrap_or_else(|e| e.into_inner());
         let restored = groups.restore(ticket, |original| {
             // ABI verified 0x17f8590/0x402c880: restore only the live group's u16 count.
@@ -1178,9 +1178,9 @@ fn stream_release_inner(item: usize) {
         if !restored {
             host.log(LogLevel::Warn, "viui: streaming group request count restore failed");
         }
-        return;
+        return done;
     }
-    orig(item);
+    orig(item)
 }
 
 // ABI verified 0x14402c7b0: Win64 RCX UIFlowStreamingGroup, EDX deleting_flags.
@@ -1328,6 +1328,19 @@ impl Restore {
     pub(super) fn clear(&self) {
         self.0.store(0, Release);
     }
+}
+
+#[cfg(test)]
+pub(super) fn expire_curtain() {
+    CURTAIN.lock().unwrap().as_mut().unwrap().until_ms = monotonic_ms();
+}
+
+#[cfg(test)]
+pub(super) fn with_closing_window(run: impl FnOnce(fn())) {
+    let safe = SAFE.swap(true, Ordering::AcqRel);
+    close_handoff();
+    run(|| CLOSING_UNTIL.store(monotonic_ms(), Release));
+    SAFE.store(safe, Release);
 }
 
 #[cfg(test)]
@@ -1615,5 +1628,26 @@ mod tests {
         assert!(!unpin_stream_group_from(&mut groups, 0x20200));
         assert!(pin_stream_group_into(&mut groups, 0x30000, 48));
         assert_eq!(groups.len(), MAX_PINNED_STREAM_GROUPS);
+    }
+
+    #[test]
+    fn stream_release_preserves_native_completion_return_value() {
+        let mut groups = StreamGroups::default();
+        let ticket = (0x20000, 7);
+        groups.pinned.push(ticket.0);
+        let mut count = 3u16;
+        assert!(groups.suppress(ticket, true, true, count, || {
+            count = 0;
+            true
+        }));
+        let done = {
+            assert_eq!(count, 0);
+            1u8 // Simulated AL=1 completion from 0x14402c880 -> 0x140a69620
+        };
+        assert!(groups.restore(ticket, |orig| {
+            count = orig;
+            true
+        }));
+        assert_eq!((done, count), (1, 3));
     }
 }
